@@ -4870,6 +4870,9 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     const bool is_custom_mat = false;
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+#endif
     return d;
 }
 
@@ -8517,7 +8520,12 @@ void Engine::load(const Options& o) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (DenseTc::enabled()) dense_tc_ = std::make_unique<DenseTc>();
+    if (DenseTc::enabled()) {
+        // Qwen4 keeps DenseTc's prompt scratch from load (DenseTc::reserve()); STRATA_POLY_DENSE_TC_KEEP=0 turns it off
+        const MetaValue* ga = gg_->get("general.architecture");
+        const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
+        dense_tc_ = std::make_unique<DenseTc>(ga && ga->s == "qwen4exp" && !(keep && keep[0] == '0'));
+    }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(20) << 30)) {
@@ -8757,6 +8765,9 @@ void Engine::load(const Options& o) {
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
     const char* bg = std::getenv("STRATA_BLOCK_GUESS");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->reserve(opt_.prompt_batch);   // before alloc() and the expert cache
+#endif
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
