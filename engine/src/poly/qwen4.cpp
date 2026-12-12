@@ -15,6 +15,7 @@
 #include "hc_fp8.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #endif
 #include "runtime.hpp"
 #include "vram_physical.hpp"
@@ -54,6 +55,17 @@
 #endif
 
 namespace strata::poly {
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+namespace {
+// A prompt batch's HC up projection fused with the gate mean (gr_up_fused()): STRATA_POLY_HC_UP_FUSED=1.
+bool hc_up_fused_switch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_POLY_HC_UP_FUSED"); return e && e[0] == '1'; }();
+    return on;
+}
+}  // namespace
+#endif
+
 namespace {
 #if defined(STRATA_GPU_SYCL)
 // layer_tail()'s deferred FFN residual write for a prompt batch (on unless STRATA_SYCL_Q4_DEFER_GR=0)
@@ -2307,6 +2319,17 @@ void Qwen4::alloc_caches() {
             gr_fused_ssg_ = (float*) dmalloc(sc.ssg_floats * sizeof(float), "GR fused ssg");
         }
     }
+#if !defined(STRATA_USE_HIP)
+    if (hc_fp8_active() && hc_up_fused_switch()) {
+        // gr_up_fused() after --hc-fp8's norm, which writes xn: it reads xn as r with row scales and norm weights of 1
+        const size_t rows1 = (size_t) rows_ * (size_t) hc_, w1 = (size_t) hc_dim_;
+        std::vector<float> ones(std::max(rows1, w1), 1.0f);
+        gr_one_rs_ = (float*) dmalloc(rows1 * sizeof(float), "GR fused up: ones");
+        gr_one_w_ = (float*) dmalloc(w1 * sizeof(float), "GR fused up: ones");
+        h2d(gr_one_rs_, ones.data(), rows1 * sizeof(float));
+        h2d(gr_one_w_, ones.data(), w1 * sizeof(float));
+    }
+#endif
     if (hc_fp8_active()) {
         const size_t pb = hc_fp8::decode_part_bytes(hc_fp8::kMaxDecodeRows, hc_lr_, hc_);
         const size_t cb = hc_fp8::decode_cnt_bytes(hc_lr_, hc_);
@@ -2384,6 +2407,13 @@ void Qwen4::assign_scratch() {
 #endif
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (hc_up_fused_switch()) {   // gr_up_fused()'s, only when it can run
+        gr_inv_ = fbuf(n * (size_t) hc_);
+        gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
+        gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
+    }
+#endif
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
     gr_inj_ffn_ = fbuf(n * (size_t) hc_);
     if (opt_.defer_rank >= 0) {
@@ -2748,7 +2778,7 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 // ---- Fused Gated Residual ----
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                      const float* r_xn) {
+                      const float* r_xn, const float* r_fused) {
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
         return mat_uses_q8_1(d, n);
@@ -2794,12 +2824,12 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     if (!down_done) {
         if (w.down_inject.p) {
             lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
-            q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_);
+            q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         } else {
             lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
             if (w.inject.p && out_inj)
                 lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
-            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_);
+            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         }
     }
 
@@ -2816,6 +2846,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #endif
+    if (r_fused && gr_up_fused(w, r_fused, out_mixed, out_xq, n)) return;
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
 #if defined(STRATA_GPU_SYCL)
     if (r_xn) {
@@ -2826,6 +2857,30 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     (void) r_xn;
 #endif
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+}
+
+// A prompt batch's HC read: the up projection (K = hc_lr) and the gated stream mean in one kernel, so the FP32 gate
+// (rows x hc x n_embd) is never written or read back.  The up matrix is dequantized to BF16 for the call.
+bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return hc_up_fused_switch() && n > 8 && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p && w.up.scale == 1.0f &&
+           w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ && strata::kernels::dequant_bf16_supported((int) w.up.type);
+#else
+    (void) w; (void) n;
+    return false;
+#endif
+}
+
+bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n, const float* rs,
+                        const float* w_norm) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
+    return q4_gr_up_mean_tc(gr_lob_, gr_wup_, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm), out_mixed, out_xq, n,
+                            n_embd_, hc_, hc_lr_, st_);
+#else
+    (void) w; (void) r; (void) out_mixed; (void) out_xq; (void) n; (void) rs; (void) w_norm;
+    return false;
+#endif
 }
 
 bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
@@ -2905,9 +2960,10 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
     hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_);
     const bool q_up = mat_uses_q8_1(w.up, n) && (hc_lr_ % 32 == 0);
     void* lo_xq = q_up ? q8_ : nullptr;
+    const bool up_fused = gr_one_rs_ && gr_up_fusable(w, n);
     if (has_merged) {
         hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_inj_, hc_dim_, hc_lr_ + hc_, n, st_);
-        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_);
+        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
     } else {
         hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_, hc_dim_, hc_lr_, n, st_);
         if (w.inject.p && out_inj) {
@@ -2917,8 +2973,9 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
                 lin(w.inject, gr_xn_, out_inj, n, nullptr);
             }
         }
-        q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_);
+        q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
     }
+    if (up_fused && gr_up_fused(w, gr_xn_, out_mixed, out_xq, n, gr_one_rs_, gr_one_w_)) return true;
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
     return true;
@@ -2964,6 +3021,13 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         return;
     }
 #endif
+    if (gr_up_fusable(w, n)) {
+        float* r = const_cast<float*>(r_in);
+        q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                            rms_eps_, st_);
+        gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
+        return;
+    }
     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
 }
@@ -3018,6 +3082,12 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
         return;
     }
 #endif
+    if (gr_up_fusable(w, n)) {
+        q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
+                            hc_, n, rms_eps_, st_);
+        gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r_io);
+        return;
+    }
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
                            n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);

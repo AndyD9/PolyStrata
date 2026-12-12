@@ -45,6 +45,13 @@ void launched(const char* what) {
 
 __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// FP32 -> BF16, round to nearest even; a NaN stays a (quiet) NaN
+__device__ __forceinline__ uint16_t q4_bf16_rne(float v) {
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return (uint16_t) ((u >> 16) | 0x0040u);
+    return (uint16_t) ((u + 0x00007fffu + ((u >> 16) & 1u)) >> 16);
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = WARP / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, WARP);
@@ -278,7 +285,9 @@ __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
                   float* xn, QB* xq,
-                  int n_embd, int hc, float eps) {
+                  int n_embd, int hc, float eps, float* rs) {
+    // rs (optional): each row's inverse RMS, for q4_gr_up_mean_tc_kernel, which then recomputes xn from r; xn may
+    // then be nullptr (not written).  The quantized rows are the same bits either way.
     pdl_trigger();
     pdl_wait();
     __shared__ float part[8];
@@ -315,6 +324,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         }
         const float total_ss = block_sum_256(ss, part);
         const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+        if (rs && tid == 0) rs[b] = inv;
         QB* q_base = nullptr;
         if constexpr (QUANT) {
             q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
@@ -322,7 +332,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         k = 0;
         for (int i = tid; i < n_embd; i += 256, ++k) {
             const float xi = cached[k] * inv * __ldg(wn + i);
-            xn_row[i] = xi;
+            if (xn) xn_row[i] = xi;
             if constexpr (QUANT) q8_put(q_base, i, xi);
         }
         return;
@@ -338,6 +348,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
     const float total_ss = block_sum_256(ss, part);
     const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+    if (rs && tid == 0) rs[b] = inv;
 
     QB* q_base = nullptr;
     if constexpr (QUANT) {
@@ -345,7 +356,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
     for (int i = tid; i < n_embd; i += 256) {
         const float xi = r_row[i] * inv * __ldg(wn + i);
-        xn_row[i] = xi;
+        if (xn) xn_row[i] = xi;
         if constexpr (QUANT) q8_put(q_base, i, xi);
     }
 }
@@ -369,7 +380,7 @@ q4_gr_write_kernel(float* r, const float* block_out,
 template <bool SPLIT, bool QUANT>
 __global__ void __launch_bounds__(256)
 q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __restrict__ lo_xq,
-                  float* __restrict__ inject, int hc_lr, int hc) {
+                  float* __restrict__ inject, int hc_lr, int hc, uint16_t* __restrict__ lob) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const float inv_hc = 1.0f / float(hc);
@@ -388,10 +399,195 @@ q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __re
             const float v = src[k] * inv_hc;
             const float y = v * q4_sigmoid(v);
             dst[k] = y;
+            if (lob) lob[(size_t) t * hc_lr + k] = q4_bf16_rne(y);
             if constexpr (QUANT) q8_put(q_dst, k, y);
         }
     }
 }
+
+#if !defined(__HIPCC__)
+// The HC read's up projection and gate_mean in one pass, for a prompt batch (hc 4): a CTA computes the gate of 128
+// tokens x 32 positions d of each of the 4 streams (BF16 mma.sync, FP32 accumulate, K = hc_lr in chunks of 32) and
+// reduces it at once with xn recomputed from r (r * inv * w_norm, as q4_gr_norm_kernel computes it), so the
+// n x hc_dim FP32 gate is never written.  lob: silu's rows in BF16; wup: the whole up matrix in BF16.
+//
+// Bound by the latency of the epilogue's r reads (64 KiB a CTA; 128 registers leave no room to hoist them), so r goes
+// through shared memory: quarter tiles (64 tokens x 2 streams), double buffered with cp.async in the main loop's
+// space, the first half prefetched into L2 while the gate is computed.  Each output sums its streams in ascending
+// order, as q4_gr_gate_mean_kernel does.
+template <bool QUANT>
+__global__ void __launch_bounds__(256, 2)
+q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __restrict__ wup, const float* __restrict__ r,
+                        const float* __restrict__ rs, const float* __restrict__ w_norm, float* __restrict__ mixed,
+                        QB* __restrict__ mixed_xq, int n, int n_embd, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int H = 4, BM = 128, BD = 32, NC = H * BD, KC = 32, KS = 40;   // KS: smem row stride (halves)
+    constexpr int RQS = 72;                                                     // r quarter: token stride (floats)
+    __shared__ __align__(16) unsigned char sm[2 * (BM + NC) * KS * 2];          // 40 KiB: 2 stages, then 2 r quarters
+    static_assert(2 * 64 * RQS * 4 <= (int) sizeof(sm), "r quarters fit in the main loop's space");
+    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);                // [2][BM * KS]
+    uint16_t* ws = reinterpret_cast<uint16_t*>(sm) + 2 * BM * KS;  // [2][NC * KS]
+    float* rq = reinterpret_cast<float*>(sm);                       // [2][64 * RQS]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
+    const int t0 = blockIdx.y * BM, d0 = blockIdx.x * BD;
+    auto cp16 = [](void* s, const void* gp, bool ok) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((uint32_t) __cvta_generic_to_shared(s)),
+                     "l"(gp), "r"(ok ? 16 : 0));
+    };
+    // the epilogue's first half (tokens warp*16 + g: one 128-byte line per token and stream) into L2
+    {
+        const int tl = tid >> 2, c = tid & 3, t = t0 + (tl >> 3) * 16 + (tl & 7);
+        if (t < n) asm volatile("prefetch.global.L2 [%0];" ::"l"(r + ((size_t) t * H + c) * n_embd + d0));
+    }
+    float acc[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+
+    auto issue = [&](int s, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // x: 128 rows x 4 x 16 B (rows past n read as zero)
+            const int u = tid + i * 256, row = u >> 2, part = u & 3, t = t0 + row;
+            cp16(xs + s * BM * KS + row * KS + part * 8, lob + (size_t) (t < n ? t : 0) * K + k0 + part * 8, t < n);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // w: 128 gate columns (stream c, position d0 + dl) x 4 x 16 B
+            const int u = tid + i * 256, col = u >> 2, part = u & 3, c = col / BD, dl = col - c * BD;
+            cp16(ws + s * NC * KS + col * KS + part * 8, wup + ((size_t) c * n_embd + d0 + dl) * K + k0 + part * 8, true);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    issue(0, 0);
+    int s = 0;
+    for (int k0 = 0; k0 < K; k0 += KC) {
+        if (k0 + KC < K) {
+            issue(s ^ 1, k0 + KC);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const uint16_t* X = xs + s * BM * KS;
+        const uint16_t* W = ws + s * NC * KS;
+#pragma unroll
+        for (int kk = 0; kk < KC; kk += 16) {
+            uint32_t a0, a1, a2, a3;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                         : "r"((uint32_t) __cvta_generic_to_shared(X + (warp * 16 + (lane & 15)) * KS + kk + (lane >> 4) * 8)));
+#pragma unroll
+            for (int nt = 0; nt < 16; nt += 2) {   // two n tiles: matrices (nt, k lo), (nt, k hi), (nt+1, lo), (nt+1, hi)
+                uint32_t b00, b01, b10, b11;
+                const int m = lane >> 3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11)
+                             : "r"((uint32_t) __cvta_generic_to_shared(W + ((nt + (m >> 1)) * 8 + (lane & 7)) * KS + kk + (m & 1) * 8)));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                             "{%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                             "{%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(acc[nt + 1][0]), "+f"(acc[nt + 1][1]), "+f"(acc[nt + 1][2]), "+f"(acc[nt + 1][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
+            }
+        }
+        __syncthreads();
+        s ^= 1;
+    }
+
+    // acc[c * 4 + dlt][i * 2 + e]: token warp*16 + g + 8i, d = d0 + dlt*8 + 2q + e; a quad (q) holds one q8 block.
+    // r quarter qi = (i, stream pair ch): token tl = warp*8 + g at tl * RQS, stream c = 2ch + cc at cc * 32 floats
+    auto issue_r = [&](int qi) {
+        const int ih = qi >> 1, ch = qi & 1;
+        float* buf = rq + (qi & 1) * 64 * RQS;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u = tid + j * 256, row = u >> 3, part = u & 7, tl = row >> 1, cc = row & 1;
+            const int t = t0 + (tl >> 3) * 16 + 8 * ih + (tl & 7);
+            cp16(buf + tl * RQS + cc * 32 + part * 4, r + ((size_t) (t < n ? t : 0) * H + ch * 2 + cc) * n_embd + d0 + part * 4, t < n);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    issue_r(0);
+    issue_r(1);
+    const float inv_hc = 1.0f / float(H);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int t = t0 + warp * 16 + g + 8 * i;
+        const bool ok = t < n;
+        float rsv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (ok) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(rs + (size_t) t * H));
+            rsv[0] = v.x, rsv[1] = v.y, rsv[2] = v.z, rsv[3] = v.w;
+        }
+        float a[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[j] = 0.0f;
+#pragma unroll
+        for (int ch = 0; ch < 2; ++ch) {
+            const int qi = i * 2 + ch;
+            if (qi < 3) asm volatile("cp.async.wait_group 1;\n" ::);
+            else asm volatile("cp.async.wait_group 0;\n" ::);
+            __syncthreads();
+            const float* buf = rq + (qi & 1) * 64 * RQS + (warp * 8 + g) * RQS;
+#pragma unroll
+            for (int dlt = 0; dlt < 4; ++dlt) {
+                const int d = d0 + dlt * 8 + 2 * q;
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int c = ch * 2 + cc;
+                    const float2 rv = *reinterpret_cast<const float2*>(buf + cc * 32 + dlt * 8 + 2 * q);
+                    const float2 wv = __ldg(reinterpret_cast<const float2*>(w_norm + (size_t) c * n_embd + d));
+                    a[dlt * 2] = fmaf(rv.x * rsv[c] * wv.x, q4_sigmoid(acc[c * 4 + dlt][i * 2]), a[dlt * 2]);
+                    a[dlt * 2 + 1] = fmaf(rv.y * rsv[c] * wv.y, q4_sigmoid(acc[c * 4 + dlt][i * 2 + 1]), a[dlt * 2 + 1]);
+                }
+            }
+            __syncthreads();
+            if (qi + 2 < 4) issue_r(qi + 2);
+        }
+        float y[8];
+        float amax = 0.0f, sum = 0.0f;
+#pragma unroll
+        for (int dlt = 0; dlt < 4; ++dlt) {
+            const float v0 = a[dlt * 2] * inv_hc, v1 = a[dlt * 2 + 1] * inv_hc;
+            y[dlt * 2] = v0, y[dlt * 2 + 1] = v1;
+            if (ok) *reinterpret_cast<float2*>(mixed + (size_t) t * n_embd + d0 + dlt * 8 + 2 * q) = make_float2(v0, v1);
+            amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+            sum += v0;
+            sum += v1;
+        }
+        if constexpr (QUANT) {
+#pragma unroll
+            for (int o = 1; o < 4; o <<= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float dq = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+            // this thread's codes are bytes dlt*8 + 2q + {0,1}; 32-bit word dlt*2 + (q >> 1) takes lanes q&~1 and q|1:
+            // the even lane stores the words of dlt 0, 1 and the odd lane those of dlt 2, 3
+            uint32_t h[4];
+#pragma unroll
+            for (int dlt = 0; dlt < 4; ++dlt)
+                h[dlt] = (uint32_t) (uint8_t) strata::kernels::q8_1_quant(y[dlt * 2], dq, amax) |
+                         ((uint32_t) (uint8_t) strata::kernels::q8_1_quant(y[dlt * 2 + 1], dq, amax) << 8);
+            const bool odd = q & 1;
+            const uint32_t s0 = __shfl_xor_sync(0xffffffffu, odd ? h[0] : h[2], 1);
+            const uint32_t s1 = __shfl_xor_sync(0xffffffffu, odd ? h[1] : h[3], 1);
+            if (ok) {
+                QB* blk = mixed_xq + (size_t) t * (n_embd >> 5) + (d0 >> 5);
+                uint32_t* qw = reinterpret_cast<uint32_t*>(blk->qs);
+                const int qp = q >> 1;
+                if (!odd) qw[qp] = h[0] | (s0 << 16), qw[2 + qp] = h[1] | (s1 << 16);
+                else qw[4 + qp] = s0 | (h[2] << 16), qw[6 + qp] = s1 | (h[3] << 16);
+                if (q == 0) blk->ds = strata::kernels::q8_1_ds(dq, sum);
+            }
+        }
+    }
+#else
+    __trap();   // q4_gr_up_mean_tc() launches it only on sm_80+
+#endif
+}
+#endif
 
 template <bool QUANT, int HC_FIXED = 0>
 __global__ void __launch_bounds__(256)
@@ -3681,11 +3877,11 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
-                   n_embd, hc, eps);
+                   n_embd, hc, eps, (float*) nullptr);
     } else {
         launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
-                   n_embd, hc, eps);
+                   n_embd, hc, eps, (float*) nullptr);
     }
     launched("q4_gr_norm_quant");
 }
@@ -3705,34 +3901,56 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
+                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps, (float*) nullptr);
     } else {
         launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
+                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, (float*) nullptr);
     }
     launched("q4_gr_write_norm_quant");
 }
 
+void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                         float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (xq && n_embd % 32 != 0)
+        throw std::invalid_argument("q4_gr_norm_rs_quant: quantized path requires n_embd % 32 == 0");
+    const dim3 grid(rows * hc), block(256);
+    float* bo = const_cast<float*>(block_out);
+    if (block_out && xq)
+        launch_pdl(q4_gr_norm_kernel<true, true>, grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn, (QB*) xq,
+                   n_embd, hc, eps, rs);
+    else if (block_out)
+        launch_pdl(q4_gr_norm_kernel<true, false>, grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn,
+                   (QB*) nullptr, n_embd, hc, eps, rs);
+    else if (xq)
+        launch_pdl(q4_gr_norm_kernel<false, true>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+                   (const float*) nullptr, w_norm, xn, (QB*) xq, n_embd, hc, eps, rs);
+    else
+        launch_pdl(q4_gr_norm_kernel<false, false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+                   (const float*) nullptr, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, rs);
+    launched("q4_gr_norm_rs_quant");
+}
+
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
-                            int hc_lr, int hc, int rows, void* stream) {
+                            int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
     if (rows <= 0) return;
     if (lo_xq && (hc_lr % 32 != 0))
         throw std::invalid_argument("q4_gr_split_silu_quant: quantized path requires hc_lr % 32 == 0");
     if (lo_xq)
-        q4_gr_silu_kernel<true, true><<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, (QB*) lo_xq, inject, hc_lr, hc);
+        q4_gr_silu_kernel<true, true><<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, (QB*) lo_xq, inject, hc_lr, hc, lo_bf16);
     else
-        q4_gr_silu_kernel<true, false><<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, nullptr, inject, hc_lr, hc);
+        q4_gr_silu_kernel<true, false><<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, nullptr, inject, hc_lr, hc, lo_bf16);
     launched("q4_gr_split_silu_quant");
 }
 
-void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream) {
+void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
     if (rows <= 0) return;
     if (lo_xq && (hc_lr % 32 != 0))
         throw std::invalid_argument("q4_gr_silu_quant: quantized path requires hc_lr % 32 == 0");
     if (lo_xq)
-        q4_gr_silu_kernel<false, true><<<rows, 256, 0, cs(stream)>>>(nullptr, lo, (QB*) lo_xq, nullptr, hc_lr, hc);
+        q4_gr_silu_kernel<false, true><<<rows, 256, 0, cs(stream)>>>(nullptr, lo, (QB*) lo_xq, nullptr, hc_lr, hc, lo_bf16);
     else
-        q4_gr_silu_kernel<false, false><<<rows, 256, 0, cs(stream)>>>(nullptr, lo, nullptr, nullptr, hc_lr, hc);
+        q4_gr_silu_kernel<false, false><<<rows, 256, 0, cs(stream)>>>(nullptr, lo, nullptr, nullptr, hc_lr, hc, lo_bf16);
     launched("q4_gr_silu_quant");
 }
 
@@ -3753,6 +3971,28 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
             q4_gr_gate_mean_kernel<false, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, hc);
     }
     launched("q4_gr_gate_mean_quant");
+}
+
+bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
+                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream) {
+#if defined(__HIPCC__)
+    (void) lo, (void) wup, (void) r, (void) rs, (void) w_norm, (void) mixed, (void) mixed_xq, (void) n, (void) n_embd,
+        (void) hc, (void) k, (void) stream;
+    return false;
+#else
+    const auto a16 = [](const void* p) { return ((uintptr_t) p & 15u) == 0; };
+    const auto a8 = [](const void* p) { return ((uintptr_t) p & 7u) == 0; };
+    if (!q4_device_sm80() || n <= 0 || hc != 4 || n_embd % 32 != 0 || k % 32 != 0 || !lo || !wup || !a16(lo) ||
+        !a16(wup) || !a16(r) || !a16(rs) || !a8(w_norm) || !a8(mixed) || ((uintptr_t) mixed_xq & 3u) != 0)
+        return false;
+    const dim3 grid((unsigned) (n_embd / 32), (unsigned) ((n + 127) / 128));
+    if (mixed_xq)
+        q4_gr_up_mean_tc_kernel<true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
+    else
+        q4_gr_up_mean_tc_kernel<false><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);
+    launched("q4_gr_up_mean_tc");
+    return true;
+#endif
 }
 
 void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidden,
