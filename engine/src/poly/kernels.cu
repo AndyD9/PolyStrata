@@ -3,6 +3,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
+#include "bell_limits.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
@@ -4654,7 +4655,7 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
                                        float* __restrict__ w, int n_expert, int n_used, int skip_from,
                                        int defer_from, int layer, const float* __restrict__ x, float* hx0, float* hx1,
                                        int n, int rows, ExpertBell* bell, uint32_t* seq, bool tail_renorm,
-                                       const float* __restrict__ escale) {
+                                       const float* __restrict__ escale, bool independent) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
     // Keep staging arrays in shared memory (only thread 0 touches them before __syncthreads())
@@ -4712,9 +4713,7 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
             }
             int n_imm = 0, n_def = 0;
             for (int i = 0; i < total_m; ++i) {
-                bool d = defer_from < n_used;
-                for (int j = 0; j < total_m && d; ++j)
-                    if (e_all[j] == e_all[i] && rk_all[j] < defer_from) d = false;
+                const bool d = defer_miss(e_all, rk_all, total_m, i, defer_from, independent);
                 is_def[i] = d ? 1 : 0;
                 if (d) ++n_def;
                 else ++n_imm;
@@ -4792,9 +4791,19 @@ void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int
                      ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
                      const float* escale) {
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
-                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale);
+                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale, false);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
+}
+
+void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
+                          int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                          ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
+                          const float* escale) {
+    bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
+                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale, true);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring_defer_rows: ") + cudaGetErrorString(e));
 }
 
 void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,

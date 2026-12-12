@@ -676,6 +676,9 @@ void native_mmvq_ids_group(const int32_t* ids,int count,void* group_buf,void* s)
     dispatch("poly_quantized",source,"poly_mmvq_ids_group",q,s,{1,1,1},256,{q.p,2,true,nullptr,modes,sizes});
 }
 bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
+    return native_mmvq_ids(t,a,count,ni,no,s,count);
+}
+bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int picks_per_seq) {
     if(!native_mmvq_supported(t)) return false;
     if(!count) return true;
     native_mmvq_weight_bytes(t,ni,no);
@@ -748,7 +751,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         int nr=0,lpr=0;
         if(k1.enabled) {
             if(k1.lpr!=8 || ni%128==0) { nr=k1.nr; lpr=k1.lpr; }
-        } else if(!is_apple10() && uint64_t(no)*count>=nr4_min()) {
+        } else if(!is_apple10() && uint64_t(no)*picks_per_seq>=nr4_min()) {
             nr=4;
             lpr=(ni%512!=0 && ni%128==0 && (ni<=1536 || (t!=20 && t!=40)))?8:32;
         }
