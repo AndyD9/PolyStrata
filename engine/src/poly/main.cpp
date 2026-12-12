@@ -625,10 +625,16 @@ struct CacheFlags {
 };
 
 struct Session {
+    // PrefaultPool calls admit() on its worker while the session polls the same pressure policy.
+    struct RamPolicy : strata::core::HostRamPressurePolicy {
+        using HostRamPressurePolicy::HostRamPressurePolicy;
+        std::mutex mu;
+    };
+
     Engine& engine;
     std::vector<int32_t> eos;
     CacheFlags flags;
-    std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    std::shared_ptr<RamPolicy> ram_policy;
     using ConvWriter = strata::poly::ConvDiskWriterT<strata::core::SessionHasher>;
     uint64_t conv_disk_binds = 0;
     uint64_t shared_prefix_binds = 0;
@@ -722,7 +728,7 @@ struct Session {
 
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
-          ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
+          ram_policy(std::make_shared<RamPolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           conv_disk_binds(f.conv_cache_dir.empty() ? 0 : session_binds(e)),
           shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
           conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
@@ -740,13 +746,14 @@ struct Session {
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
                                    const std::shared_ptr<ConvWriter>& cd_writer,
-                                   const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
+                                   const std::shared_ptr<RamPolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
         o.available = []() { return strata::core::available_host_bytes(); };
         o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
             const auto avail = strata::core::available_host_bytes();
             if (policy && floor > 0) {
+                std::lock_guard<std::mutex> lk(policy->mu);
                 const auto d = policy->evaluate(Clock::now(), avail, true);
                 if (d.active) return false;
             }
@@ -899,10 +906,12 @@ struct Session {
 
     void maybe_shrink_host_ram(bool force = false) {
         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
+        std::unique_lock<std::mutex> lk(ram_policy->mu);
         const Clock::time_point now = Clock::now();
         if (!ram_policy->should_poll(now, force)) return;
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
+        lk.unlock();
         if (!decision.under_pressure) {
             has_mild_shrink_ = false;
             engine.note_host_ram_ok();
