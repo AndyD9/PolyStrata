@@ -80,7 +80,7 @@ struct WarmPinTestAccess {
             bytes += (L.gu2() + L.d_bytes + 63) & ~size_t(63);
         }
         return count == size_t(expected) && bytes == engine.warm_pin_bytes_ &&
-               (!bytes || bytes + engine.pool_bytes_ <= (size_t(engine.opt_.ram_experts_mib) << 20));
+               bytes + engine.pool_bytes_ + engine.cold_lut_reserved_ <= (size_t(engine.opt_.ram_experts_mib) << 20);
     }
 };
 }
@@ -3617,6 +3617,25 @@ int main() {
             return o;
         };
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+        {
+            // The 47 cold experts fill the 1 MiB LUT budget to within less than one raw expert.
+            ScopedEnv cap("STRATA_GPU_EXPERTS", "1"), pin("STRATA_POLY_WARM_PIN_MIB", "1");
+            Options o = make_opts(false);
+            o.batch = 2;
+            o.ram_experts_mib = 1;
+            o.cold_q2_lut = true;
+            for (bool mapped : {false, true}) {
+                o.cold_lut_cache = mapped ? (tmp.path / "warm.tmaclut").string() : "off";
+                auto eng = Engine::open(o);
+                expect(eng->cold_lut_active() && eng->cold_lut_file_backed() == mapped &&
+                           WarmPinTestAccess::packed(*eng, 0),
+                       mapped ? "warm promotions respect the mapped LUT reservation"
+                              : "warm promotions respect the heap LUT allocation");
+            }
+        }
+#endif
+
         // 12a. Baseline (--stage-next 0, default OFF): read() populates KV/GDN state without logits, then
         //      eval(&tail_tok, 1, true) computes real non-zero logits over the entire 96-token prompt state.
         const int32_t tail_tok = 7;
@@ -3772,6 +3791,7 @@ int main() {
             // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (soft-mmap on Windows + pool_ fallback)
             {
 #ifdef _WIN32
+                ScopedEnv uncached("STRATA_POOL_UNCACHED", nullptr);
                 {
                     ScopedEnv mapped("STRATA_COLD_POOL", nullptr);
                     ScopedEnv e1("STRATA_QWEN4_BELL", "1");
@@ -3784,6 +3804,17 @@ int main() {
                     expect(max_abs_diff(ref1, s1) < 1e-4f && max_abs_diff(ref2, s2) < 1e-4f &&
                                max_abs_diff(ref8, s8) < 1e-4f,
                            "Windows soft-mmap (--ram-experts-mib 1) matches baseline");
+                }
+                for (bool via_env : {false, true}) {
+                    ScopedEnv mapped("STRATA_COLD_POOL", nullptr);
+                    ScopedEnv request("STRATA_POOL_UNCACHED", via_env ? "1" : nullptr);
+                    auto opts = make_bell_opts(1, -1, true);
+                    opts.pool_uncached = !via_env;
+                    auto fallback = Engine::open(opts);
+                    expect(!fallback->uses_mapped_cold_experts() && !fallback->pool_uncached() &&
+                               StageNextTestAccess::cold_pool_readers(*fallback) > 0,
+                           via_env ? "Windows STRATA_POOL_UNCACHED=1 falls back to the cached read pool"
+                                   : "Windows --pool-uncached falls back to the cached read pool");
                 }
 #endif
                 ScopedEnv pool("STRATA_COLD_POOL", "1");
