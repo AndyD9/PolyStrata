@@ -350,6 +350,7 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
         (void) cudaGetLastError();
     }
 #else
+    (void) keep_scratch;
     sm80_ = false;
 #endif
 }
