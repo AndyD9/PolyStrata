@@ -56,7 +56,7 @@ strata-poly.exe `
     --leviathan
 ```
 
-Launcher metadata: executable `<POLYSTRATA_ROOT>/engine-poly/strata-poly.exe`, working directory `<POLYSTRATA_ROOT>`, HTTP port `8080`, GPU index `0`, tokenizer `<POLYSTRATA_DATA>/packs/<MODEL_PACK>/tokenizer`. The vision helper is `<POLYSTRATA_ROOT>/engine-poly/strata-vision.exe` and uses `<MODEL_DIR>/mmproj-BF16.gguf`.
+Launcher metadata: executable `<POLYSTRATA_ROOT>/terminal/engine-poly/strata-poly.exe`, working directory `<POLYSTRATA_ROOT>/terminal`, HTTP port `8080`, GPU index `0`, tokenizer `<POLYSTRATA_DATA>/packs/<MODEL_PACK>/tokenizer`. The vision helper is `<POLYSTRATA_ROOT>/terminal/engine-poly/strata-vision.exe` and uses `<MODEL_DIR>/mmproj-BF16.gguf`.
 
 The launcher JSON was supplied by the user. The benchmark connected to an already-running server (`started_server=false`), so its own result JSON does not capture the live process argv (`machine.launch=null`, `machine.config={}`). The endpoint `http://127.0.0.1:8080` was used by the benchmark, but the exact server process command line cannot be independently recovered from `results.json`. The separate engine log available in this conversation belongs to a different benchmark invocation (`polystrata.py benchmark`), so its detailed startup lines are deliberately not used as evidence for this `strata_bench.py` run.
 
