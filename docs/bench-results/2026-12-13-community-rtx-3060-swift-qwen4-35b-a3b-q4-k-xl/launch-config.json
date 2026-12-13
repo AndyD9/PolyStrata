@@ -1,5 +1,5 @@
 {
-  "exe": "<POLYSTRATA_ROOT>/engine-poly/strata-poly.exe",
+  "exe": "<POLYSTRATA_ROOT>/terminal/engine-poly/strata-poly.exe",
   "args": [
     "--model",
     "<MODEL_DIR>/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
@@ -44,7 +44,7 @@
     "--draft-screen",
     "--leviathan"
   ],
-  "cwd": "<POLYSTRATA_ROOT>",
+  "cwd": "<POLYSTRATA_ROOT>/terminal",
   "tokenizer": "<POLYSTRATA_DATA>/packs/<MODEL_PACK>/tokenizer",
   "model_name": "swift-qwen4-35b-a3b-q4_k_xl",
   "display_name": "Swift-Qwen4-35B-A3B-Q4_K_XL",
@@ -57,7 +57,7 @@
   "gpu": 0,
   "gpus_asked": true,
   "vision": {
-    "exe": "<POLYSTRATA_ROOT>/engine-poly/strata-vision.exe",
+    "exe": "<POLYSTRATA_ROOT>/terminal/engine-poly/strata-vision.exe",
     "mmproj": "<MODEL_DIR>/mmproj-BF16.gguf",
     "model": "<MODEL_DIR>/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
     "gpu": false,
