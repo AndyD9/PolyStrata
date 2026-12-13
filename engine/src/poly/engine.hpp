@@ -1680,6 +1680,12 @@ protected:
     void held_is_budget();
     void settle_swaps();
     virtual void clear_arch_graphs() {}
+    /// Additional external reserve requested above the startup reserve via VRAM <mib>.
+    /// Propagated into balanced Metal's small_cap and host_reserve so elastic vision shrinks and restores cleanly.
+    static size_t metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept;
+    static size_t metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept;
+    static size_t metal_effective_host_reserve(size_t base_host_reserve, size_t external_reserve_bytes) noexcept;
+    size_t metal_external_reserve_bytes() const noexcept;
 #if defined(STRATA_GPU_METAL)
     struct MetalVmStats {
         uint64_t wired_bytes = 0;
@@ -2352,6 +2358,7 @@ protected:
     // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.
     friend struct StageNextTestAccess;
     friend struct ColdLutTestAccess;
+    friend struct MetalElasticReserveTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;

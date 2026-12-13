@@ -53,6 +53,26 @@ struct DraftHeadTestAccess {
         return engine.mtp_dvocab_ && !engine.mtp_head_sub_ && !engine.mtp_head_q4_;
     }
 };
+
+struct MetalElasticReserveTestAccess {
+    static void set_reserves(Engine& engine, int asked_reserve_mib, int vram_reserve_mib) {
+        engine.asked_reserve_mib_ = asked_reserve_mib;
+        engine.opt_.vram_reserve_mib = vram_reserve_mib;
+    }
+    static void apply_vram_command(Engine& engine, int mib) {
+        // Matches resize_card_cache(): bare VRAM (-1) restores asked_reserve_mib_.
+        engine.opt_.vram_reserve_mib = mib < 0 ? engine.asked_reserve_mib_ : mib;
+    }
+    static size_t external_reserve_bytes(const Engine& engine) {
+        return engine.metal_external_reserve_bytes();
+    }
+    static size_t effective_small_cap(size_t small_cap, size_t ext) {
+        return Engine::metal_effective_small_cap(small_cap, ext);
+    }
+    static size_t effective_host_reserve(size_t host_reserve, size_t ext) {
+        return Engine::metal_effective_host_reserve(host_reserve, ext);
+    }
+};
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
@@ -1140,6 +1160,61 @@ int main() {
             caught = std::string(e.what()).find("ABI mismatch") != std::string::npos;
         }
         expect(caught, "verify_poly_options_abi rejects shifted Options offsets");
+    }
+
+    // 1b. Balanced Metal external reserve deduction under <= 24 GiB small_cap (VRAM <base+elastic> and bare VRAM).
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        constexpr size_t cap_16g = size_t(7864) * MiB;
+        constexpr size_t cap_24g = size_t(11796) * MiB;
+        constexpr size_t host_res_16g = size_t(1536) * MiB;
+
+        Qwen4 eng;
+        // Default startup (asked_reserve_mib_ = -1 -> base 256 MiB): zero external reserve.
+        MetalElasticReserveTestAccess::set_reserves(eng, -1, -1);
+        size_t ext = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        expect(ext == 0 &&
+               MetalElasticReserveTestAccess::effective_small_cap(cap_16g, ext) == cap_16g &&
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext) == host_res_16g,
+               "metal_external_reserve_bytes is 0 at default startup (-1)");
+
+        // Elastic vision asks VRAM 1280 (base 256 + 1024 MiB) -> eff_small_cap drops by 1024 MiB, host_reserve rises by 1024 MiB.
+        MetalElasticReserveTestAccess::apply_vram_command(eng, 1280);
+        ext = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        expect(ext == size_t(1024) * MiB &&
+               MetalElasticReserveTestAccess::effective_small_cap(cap_16g, ext) == cap_16g - size_t(1024) * MiB &&
+               MetalElasticReserveTestAccess::effective_small_cap(cap_24g, ext) == cap_24g - size_t(1024) * MiB &&
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext) == host_res_16g + size_t(1024) * MiB,
+               "metal_external_reserve_bytes deducts 1024 MiB from small_cap and adds to host_reserve during VRAM 1280");
+
+        // Bare VRAM (-1) restores opt_.vram_reserve_mib = asked_reserve_mib_ -> ext returns to 0 and small_cap restores.
+        MetalElasticReserveTestAccess::apply_vram_command(eng, -1);
+        ext = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        expect(ext == 0 &&
+               MetalElasticReserveTestAccess::effective_small_cap(cap_16g, ext) == cap_16g &&
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext) == host_res_16g,
+               "bare VRAM resets external reserve to 0 and restores small_cap");
+
+        // Explicit startup reserve (512 MiB): base is 512 MiB; VRAM 1536 deducts 1024 MiB; bare VRAM restores to 512 (ext == 0).
+        MetalElasticReserveTestAccess::set_reserves(eng, 512, 512);
+        const size_t ext_start_512 = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        MetalElasticReserveTestAccess::apply_vram_command(eng, 1536);
+        const size_t ext_active_512 = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        MetalElasticReserveTestAccess::apply_vram_command(eng, -1);
+        const size_t ext_restored_512 = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        expect(ext_start_512 == 0 && ext_active_512 == size_t(1024) * MiB && ext_restored_512 == 0,
+               "explicit --vram-reserve-mib 512 keeps base=512, deducts delta on VRAM 1536, restores on bare VRAM");
+
+        // Sub-256 startup reserve (0 or 128 MiB) floors base at 256 MiB; > 24 GiB SIZE_MAX stays uncapped; huge ext floors at 0.
+        MetalElasticReserveTestAccess::set_reserves(eng, 0, 0);
+        const size_t ext_zero_start = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        MetalElasticReserveTestAccess::apply_vram_command(eng, 1280);
+        const size_t ext_zero_active = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
+        expect(ext_zero_start == 0 && ext_zero_active == size_t(1024) * MiB &&
+               MetalElasticReserveTestAccess::effective_small_cap(SIZE_MAX, ext_zero_active) == SIZE_MAX &&
+               MetalElasticReserveTestAccess::effective_small_cap(size_t(512) * MiB, size_t(1024) * MiB) == 0 &&
+               MetalElasticReserveTestAccess::effective_host_reserve(SIZE_MAX - 1024, 4096) == SIZE_MAX,
+               "metal external reserve handles sub-256 floor, uncapped >24 GiB Macs, zero floor, and overflow saturation");
     }
 
     int n_dev = 0;

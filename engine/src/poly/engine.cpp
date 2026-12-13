@@ -2527,6 +2527,28 @@ void Engine::vmm_free(Mapped& m) {
     m.base = 0;
 }
 
+size_t Engine::metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept {
+    const int base_mib = asked_reserve_mib >= 0 ? std::max(asked_reserve_mib, 256) : 256;
+    if (vram_reserve_mib <= base_mib) return 0;
+    const uint64_t delta_mib = uint64_t(vram_reserve_mib) - uint64_t(base_mib);
+    if (delta_mib > (uint64_t(SIZE_MAX) >> 20)) return SIZE_MAX;
+    return size_t(delta_mib) << 20;
+}
+
+size_t Engine::metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept {
+    if (small_cap == SIZE_MAX) return SIZE_MAX;
+    return small_cap > external_reserve_bytes ? small_cap - external_reserve_bytes : 0;
+}
+
+size_t Engine::metal_effective_host_reserve(size_t base_host_reserve, size_t external_reserve_bytes) noexcept {
+    return base_host_reserve > SIZE_MAX - external_reserve_bytes ? SIZE_MAX
+                                                                 : base_host_reserve + external_reserve_bytes;
+}
+
+size_t Engine::metal_external_reserve_bytes() const noexcept {
+    return metal_external_reserve_bytes(opt_.vram_reserve_mib, asked_reserve_mib_);
+}
+
 #if defined(STRATA_GPU_METAL)
 namespace {
 constexpr size_t kMetalHostReserve = size_t(4) << 30;
@@ -2760,8 +2782,10 @@ int Engine::default_stage_mib(bool lend) const {
 }
 
 size_t Engine::metal_host_headroom() {
-    const size_t host_reserve = metal_host_reserve();
+    const size_t ext = metal_external_reserve_bytes();
+    const size_t host_reserve = metal_effective_host_reserve(metal_host_reserve(), ext);
     const size_t small_cap = metal_small_ram_cap();
+    const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
     size_t room = SIZE_MAX;
     const auto memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
     if (memory) {
@@ -2770,18 +2794,18 @@ size_t Engine::metal_host_headroom() {
         std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
         metal_host_warning_ = true;
     }
-    if (small_cap != SIZE_MAX) {
+    if (eff_small_cap != SIZE_MAX) {
         const size_t metal_used = metal_current_allocated_bytes();
         const size_t host_own = metal_host_footprint_bytes();
         const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
-        const size_t cap_room = small_cap > used ? small_cap - used : 0;
+        const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
         if (cap_room < room) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
                              "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
                              "%zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
+                             eff_small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
                              host_own >> 20, cap_room >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
@@ -2826,18 +2850,20 @@ bool Engine::metal_predict_partial_cache() const {
     const size_t reserve = (size_t) res_mib << 20;
     size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
     if (opt_.metal_balanced) {
-        const size_t host_reserve = metal_host_reserve();
+        const size_t ext = metal_external_reserve_bytes();
+        const size_t host_reserve = metal_effective_host_reserve(metal_host_reserve(), ext);
         const size_t small_cap = metal_small_ram_cap();
+        const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
         const auto host_mem = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
         if (host_mem) {
             const size_t host_room = *host_mem > host_reserve ? size_t(*host_mem - host_reserve) : size_t(0);
             avail_for_exp = std::min(avail_for_exp, host_room);
         }
-        if (small_cap != SIZE_MAX) {
+        if (eff_small_cap != SIZE_MAX) {
             const size_t metal_used = metal_current_allocated_bytes();
             const size_t host_own = metal_host_footprint_bytes();
             const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
-            const size_t cap_room = small_cap > used ? small_cap - used : 0;
+            const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
             avail_for_exp = std::min(avail_for_exp, cap_room);
         }
     }
@@ -3067,7 +3093,8 @@ bool Engine::metal_mind_memory() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
-    const size_t host_reserve = metal_host_reserve();
+    const size_t ext = metal_external_reserve_bytes();
+    const size_t host_reserve = metal_effective_host_reserve(metal_host_reserve(), ext);
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
@@ -3076,6 +3103,7 @@ bool Engine::metal_mind_memory() {
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
     }
     const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
+    const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
@@ -3086,20 +3114,20 @@ bool Engine::metal_mind_memory() {
     } else {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
-    if (small_cap != SIZE_MAX) {
+    if (eff_small_cap != SIZE_MAX) {
         const size_t used = metal_current_allocated_bytes();
         const size_t metal_non_cache = used > held ? used - held : 0;
         const size_t host_own = metal_host_footprint_bytes();
         const size_t used_non_cache =
             metal_non_cache > SIZE_MAX - host_own ? SIZE_MAX : metal_non_cache + host_own;
-        const size_t cap_target = small_cap > used_non_cache ? small_cap - used_non_cache : 0;
+        const size_t cap_target = eff_small_cap > used_non_cache ? eff_small_cap - used_non_cache : 0;
         if (cap_target < target) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
                              "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
                              "%zu MiB max cache, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(total_ram >> 20),
+                             eff_small_cap >> 20, size_t(total_ram >> 20),
                              vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
                              metal_non_cache >> 20, host_own >> 20, cap_target >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
@@ -3134,7 +3162,7 @@ bool Engine::metal_mind_memory() {
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
     const size_t growth_delta = target - held;
     if (all_cached() || growth_delta < kMetalGrowthMargin + kMetalRefillCushion ||
-        (host && *host < host_reserve + kMetalGrowthMargin)) {
+        (host && (*host < host_reserve || size_t(*host - host_reserve) < kMetalGrowthMargin))) {
         metal_growth_samples_ = 0;
         return false;
     }
@@ -3143,7 +3171,8 @@ bool Engine::metal_mind_memory() {
     // non-growing samples so we only grow back once swap has genuinely stabilized.
     const bool static_mid_swap = vm.valid && vm.swap_used_bytes >= kMetalSwapPressureBytes;
     const bool severe_underfill = !static_mid_swap &&
-        growth_delta >= kMetalFastGrowthDelta && (!host || *host >= host_reserve + kMetalFastGrowthDelta);
+        growth_delta >= kMetalFastGrowthDelta &&
+        (!host || (*host >= host_reserve && size_t(*host - host_reserve) >= kMetalFastGrowthDelta));
     if (!severe_underfill && ++metal_growth_samples_ < 2) return false;
     metal_growth_samples_ = 0;
     metal_resize_cache(target);
@@ -5431,16 +5460,17 @@ void Engine::fill_expert_cache() {
         arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
         if (arena < all) {
             const size_t small_cap = metal_small_ram_cap();
+            const size_t eff_small_cap = metal_effective_small_cap(small_cap, metal_external_reserve_bytes());
             // Account for the host RAM expert pool that load() will allocate right after fill_expert_cache()
             // against the <= 24 GiB process working-set cap so Metal + pool_ + PLE stays bounded from startup.
-            if (small_cap != SIZE_MAX && !pool_ && metal_cache_limit_ == SIZE_MAX) {
+            if (eff_small_cap != SIZE_MAX && !pool_ && metal_cache_limit_ == SIZE_MAX) {
                 const size_t planned_pool = metal_planned_pool_bytes();
                 if (planned_pool > 0) {
                     const size_t metal_used = metal_current_allocated_bytes();
                     const size_t host_own = metal_host_footprint_bytes();
                     const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
                     const size_t total_used = used > SIZE_MAX - planned_pool ? SIZE_MAX : used + planned_pool;
-                    const size_t cap_after_pool = small_cap > total_used ? small_cap - total_used : 0;
+                    const size_t cap_after_pool = eff_small_cap > total_used ? eff_small_cap - total_used : 0;
                     metal_cap = std::min(metal_cap, cap_after_pool);
                     arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
                 }
