@@ -3863,6 +3863,29 @@ void flush_to_disk_and_bound_batch_slot_cases() {
         check(e2.h == ref_batch.h && e2.at == ref_batch.at, "restored --batch conversation matches fresh state bit-for-bit");
     }
 
+    // 3. P1 regression: stale VRAM (`e_.pos() < end`) must refuse legacy POLYCNV1 flush without calling save_rows.
+    {
+        struct PosFake : Fake {
+            int64_t pos() const { return at; }
+        };
+        PosFake pe;
+        Conversations<PosFake> kept(pe, make_opts(pe));
+        std::vector<int32_t> stale = seq_of(700, 128);
+        const int64_t n = (int64_t) stale.size();
+        check(kept.resume(stale) == 0, "legacy stale guard: fresh resume");
+        for (int64_t i = 0; i < n; ++i) {
+            kept.before(i, i + 1 == n);
+            pe.eval(&stale[(size_t) i], 1);
+            kept.read(&stale[(size_t) i], 1);
+        }
+        kept.prompt_was(n);
+        const int64_t saves_before = pe.save_rows_calls;
+        pe.at = 10;   // simulate seq 0 VRAM reset/truncated below cur_.marks.back().pos (127)
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 0 && fr.skipped == 1, "legacy stale guard: refuses stale VRAM cur_");
+        check(pe.save_rows_calls == saves_before, "legacy stale guard: never calls save_rows on stale VRAM");
+    }
+
     fs::remove_all(tmp, ec);
 }
 
@@ -3982,6 +4005,197 @@ static void flush_to_disk_store_and_bound_batch_slot_cases() {
 
     fs::remove_all(tmp, ec);
 }
+
+static void flush_to_disk_store_review_regressions() {
+    namespace fs = std::filesystem;
+    struct PosFake : Fake {
+        int64_t pos() const { return at; }
+    };
+    auto seq_of = [](int32_t base, size_t n) {
+        std::vector<int32_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t) i;
+        return out;
+    };
+    auto make_opts = [](const fs::path& dir) {
+        CacheOptions o;
+        o.park_slots = 4;
+        o.park_mib = 32;
+        o.park_min = 4;
+        o.checkpoints = 6;
+        o.every = 64;
+        o.disk_dir = dir.string();
+        o.disk_mib = 64;
+        o.disk_min_tokens = 4;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0x6162636465666768ull;
+        o.read_disk_env = false;
+        return o;
+    };
+    auto ask_pos = [](auto& eng, auto& kept, std::vector<int32_t>& ids, int reply) {
+        const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+        for (int64_t i = from; i < n; ++i) {
+            kept.before(i, i + 1 == n);
+            eng.eval(&ids[(size_t) i], 1);
+            kept.read(&ids[(size_t) i], 1);
+        }
+        kept.prompt_was(n);
+        for (int k = 0; k < reply; ++k) {
+            const int32_t t = 9000 + k;
+            eng.eval(&t, 1);
+            kept.read(&t, 1);
+            ids.push_back(t);
+        }
+    };
+
+    const fs::path base = fs::temp_directory_path() / "poly_flush_review_regressions";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+
+    // 1. P1: stale VRAM (`e_.pos() < end`) must be refused without touching save_rows or writing corrupt `.bcs`;
+    //    whereas a `cur_` whose rows [0..end) are already saved in RAM still flushes cleanly from RAM.
+    {
+        const fs::path d = base / "stale_vram";
+        fs::create_directories(d, ec);
+        PosFake e;
+        Conversations<PosFake> kept(e, make_opts(d));
+        std::vector<int32_t> conv = seq_of(100, 160);
+        ask_pos(e, kept, conv, 8);
+        const int64_t saves_before = e.save_rows_calls;
+        e.at = 10;   // stale/truncated VRAM with saved(cur_) == 0
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 0 && fr.skipped == 1, "P1 stale VRAM: flush refuses truncated VRAM cur_");
+        check(e.save_rows_calls == saves_before, "P1 stale VRAM: never calls save_rows on stale VRAM");
+        check(kept.disk_stats().files == 0, "P1 stale VRAM: zero corrupt .bcs files written");
+
+        // Now verify pure-RAM cur_ (parked then resumed back to cur_ with saved(cur_) >= end) still flushes even if e.at == 0.
+        const fs::path d2 = base / "ram_backed_cur";
+        fs::create_directories(d2, ec);
+        PosFake e2;
+        Conversations<PosFake> kept2(e2, make_opts(d2));
+        std::vector<int32_t> c1 = seq_of(200, 128);
+        std::vector<int32_t> c2 = seq_of(400, 128);
+        ask_pos(e2, kept2, c1, 0);   // marks include 127
+        ask_pos(e2, kept2, c2, 0);   // parks c1 (saves rows [0..127) to RAM)
+        // Resume c1 up to its parked end without running new tokens; c1 is now cur_ with saved(cur_) == 127.
+        std::vector<int32_t> c1_probe = c1;
+        c1_probe.push_back(99999);
+        check(kept2.resume(c1_probe) == 127, "P1 pure-RAM cur_: resumes parked c1 into cur_");
+        const int64_t saves_before_ram = e2.save_rows_calls;
+        e2.at = 0;   // even with e2.pos() == 0, cur_ has all rows [0..127) in RAM!
+        const auto fr2 = kept2.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+        check(fr2.flushed == 2 && fr2.skipped == 0, "P1 pure-RAM cur_: flushes RAM-backed cur_ and parked slot");
+        check(e2.save_rows_calls == saves_before_ram, "P1 pure-RAM cur_: flushes purely from RAM without calling save_rows");
+        check(kept2.disk_stats().files == 2, "P1 pure-RAM cur_: wrote both .bcs manifests cleanly");
+    }
+
+    // 2. P2: `current_is_prefix_of` + `flush_to_disk(..., skip_current=true)` skips redundant `--batch` seq 0 prefix.
+    {
+        const fs::path d = base / "skip_current";
+        fs::create_directories(d, ec);
+        PosFake e;
+        Conversations<PosFake> kept(e, make_opts(d));
+        std::vector<int32_t> parked_c = seq_of(10, 128);
+        std::vector<int32_t> prompt_c = seq_of(300, 160);
+        ask_pos(e, kept, parked_c, 0);
+        ask_pos(e, kept, prompt_c, 0);
+        std::vector<int32_t> batch_full = prompt_c;
+        batch_full.push_back(8001);
+        batch_full.push_back(8002);
+        std::vector<int32_t> unrelated = seq_of(700, 200);
+        check(kept.current_is_prefix_of(batch_full), "P2 skip_current: detects cur_ is prefix of batch slot");
+        check(!kept.current_is_prefix_of(unrelated), "P2 skip_current: false for unrelated batch slot");
+        const auto fr = kept.flush_to_disk(5000, /*skip_current=*/true, /*drain_disk_tier=*/true);
+        check(fr.flushed == 1 && fr.skipped == 0 && !fr.timed_out,
+              "P2 skip_current: skips cur_ and flushes only parked RAM slot");
+        check(kept.disk_stats().files == 1, "P2 skip_current: only 1 .bcs manifest written (no redundant prefix)");
+    }
+
+    // 3. P2: low-RAM host admission refusal (`o.admit == false`) bypasses async RAM queue and streams directly.
+    {
+        const fs::path d = base / "low_ram_stream";
+        fs::create_directories(d, ec);
+        bool allow_admit = true;
+        std::vector<int32_t> conv_ram = seq_of(50, 128);
+        std::vector<int32_t> conv_vram = seq_of(500, 160);
+        {
+            PosFake e;
+            CacheOptions o = make_opts(d);
+            o.admit = [&](size_t) { return allow_admit; };
+            o.available = [&]() -> std::optional<uint64_t> { return allow_admit ? (1ULL << 30) : uint64_t(1); };
+            Conversations<PosFake> kept(e, o);
+            ask_pos(e, kept, conv_ram, 0);
+            ask_pos(e, kept, conv_vram, 8);   // parks conv_ram while allow_admit=true
+            check(kept.parked() == 1, "P2 low-RAM: conv_ram parked before tight-RAM flush");
+
+            allow_admit = false;   // simulate WIN-234 tight host RAM at flush time
+            const auto fr = kept.flush_to_disk(5000);
+            check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+                  "P2 low-RAM: streamed direct write persists both VRAM cur_ and RAM parked slot");
+            check(kept.disk_stats().files == 2, "P2 low-RAM: both .bcs manifests persisted directly");
+        }
+        // Cold restart verifies bit-for-bit integrity of both streamed manifests.
+        {
+            PosFake e2;
+            Conversations<PosFake> kept2(e2, make_opts(d));
+            std::vector<int32_t> next_vram = conv_vram;
+            next_vram.push_back(777);
+            check(kept2.resume(next_vram) == (int64_t) conv_vram.size(),
+                  "P2 low-RAM: cold restart restores streamed VRAM cur_ including generated tail");
+            PosFake ref;
+            ref.eval(conv_vram.data(), (int64_t) conv_vram.size());
+            check(e2.h == ref.h && e2.at == ref.at, "P2 low-RAM: streamed VRAM state matches bit-for-bit");
+
+            std::vector<int32_t> next_ram = conv_ram;
+            next_ram.push_back(888);
+            const int64_t got_ram = kept2.resume(next_ram);
+            check(got_ram == (int64_t) conv_ram.size() - 1,
+                  "P2 low-RAM: cold restart restores streamed RAM parked slot");
+            PosFake ref_ram;
+            ref_ram.eval(conv_ram.data(), got_ram);
+            check(e2.h == ref_ram.h && e2.at == ref_ram.at, "P2 low-RAM: streamed RAM state matches bit-for-bit");
+        }
+    }
+
+    // 4. P2: `append_checkpoints` off-by-one when `keep_idx.size() == 1 + kDiskTurnStates` (4) + live end state.
+    {
+        const fs::path d = base / "cp_prune";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> conv = seq_of(900, 250);
+        {
+            PosFake e;
+            CacheOptions o = make_opts(d);
+            o.checkpoints = 4;   // exact 1 + kDiskTurnStates
+            o.every = 64;        // marks at 64, 128, 192, 249 (exact 4 marks, no drop_of)
+            Conversations<PosFake> kept(e, o);
+            ask_pos(e, kept, conv, 12);   // +12 generated tokens -> end=262, need_live_end_state=true -> 4+1 > 4!
+            const auto fr = kept.flush_to_disk(5000);
+            check(fr.flushed == 1 && fr.skipped == 0 && !fr.timed_out,
+                  "P2 cp_prune: flushes 4 existing marks + live end state cleanly");
+        }
+        // Cold restart: pruned to [64 (root), 192, 249, 262 (end)] -> checkpoint 128 MUST be pruned, 192 & 262 intact!
+        {
+            PosFake e2;
+            Conversations<PosFake> kept2(e2, make_opts(d));
+            std::vector<int32_t> div_128(conv.begin(), conv.begin() + 128);
+            div_128.push_back(55555);
+            check(kept2.resume(div_128) == 64,
+                  "P2 cp_prune: 128 checkpoint was pruned to stay within 1 + kDiskTurnStates (4) cap");
+
+            std::vector<int32_t> div_192(conv.begin(), conv.begin() + 192);
+            div_192.push_back(66666);
+            check(kept2.resume(div_192) == 192, "P2 cp_prune: retained tail checkpoint 192");
+
+            std::vector<int32_t> full_next = conv;
+            full_next.push_back(77777);
+            check(kept2.resume(full_next) == (int64_t) conv.size(), "P2 cp_prune: retained live end checkpoint 262");
+            PosFake ref;
+            ref.eval(conv.data(), (int64_t) conv.size());
+            check(e2.h == ref.h && e2.at == ref.at, "P2 cp_prune: end state matches bit-for-bit");
+        }
+    }
+
+    fs::remove_all(base, ec);
+}
 #endif
 
 int main() {
@@ -4026,6 +4240,7 @@ int main() {
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
     flush_to_disk_store_and_bound_batch_slot_cases();
+    flush_to_disk_store_review_regressions();
 #endif
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();

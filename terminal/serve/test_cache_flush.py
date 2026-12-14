@@ -161,6 +161,95 @@ class CacheFlushTests(unittest.TestCase):
         self.assertEqual(body, {"status": "ok", "flushed": 2, "skipped": 0, "timed_out": False, "ms": 9.1})
         self.assertEqual(eng.proc.stdin.writes, ["FLUSH_CACHE timeout_ms=2000\n"])
 
+    def _make_fake_replicas(self, engines: list):
+        class _FakeReplicas:
+            def __init__(self, engs):
+                self.engines = list(engs)
+                self.run_locks = [threading.Lock() for _ in engs]
+                self.unloaded = False
+                self.batch = sum(int(getattr(e, "batch", 0) or 0) for e in engs)
+
+            def alive(self) -> bool:
+                return any(e.alive() for e in self.engines)
+
+        return _FakeReplicas(engines)
+
+    def test_multi_replica_solo_busy_skips_busy_and_flushes_idle(self):
+        eng0 = _make_fake_engine(batch=False, cache_flush=True, reply="FLUSHED 1 0 0 5.0\n")
+        eng1 = _make_fake_engine(batch=False, cache_flush=True, reply="FLUSHED 2 0 0 6.0\n")
+        rep = self._make_fake_replicas([eng0, eng1])
+        port, _ = self._start_http(rep)
+
+        self.assertTrue(rep.run_locks[0].acquire(blocking=False))
+        try:
+            code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 200})
+        finally:
+            rep.run_locks[0].release()
+
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["flushed"], 2)
+        self.assertEqual(body["skipped"], 1)
+        self.assertTrue(body["timed_out"])
+        self.assertEqual(eng0.proc.stdin.writes, [])
+        self.assertEqual(len(eng1.proc.stdin.writes), 1)
+
+    def test_multi_replica_batch_ctl_busy_skips_busy_and_flushes_idle(self):
+        eng0 = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 1 0 0 5.0\n")
+        eng1 = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 3 0 0 7.0\n")
+        rep = self._make_fake_replicas([eng0, eng1])
+        port, _ = self._start_http(rep)
+
+        self.assertTrue(eng0.ctl.acquire(blocking=False))
+        try:
+            code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 200})
+        finally:
+            eng0.ctl.release()
+
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["flushed"], 3)
+        self.assertEqual(body["skipped"], 1)
+        self.assertTrue(body["timed_out"])
+        self.assertEqual(eng0.proc.stdin.writes, [])
+        self.assertEqual(len(eng1.proc.stdin.writes), 1)
+        self.assertFalse(eng1._ctl_held)
+
+    def test_multi_replica_all_busy_returns_200_busy(self):
+        eng0 = _make_fake_engine(batch=False, cache_flush=True, reply="FLUSHED 1 0 0 5.0\n")
+        eng1 = _make_fake_engine(batch=False, cache_flush=True, reply="FLUSHED 2 0 0 6.0\n")
+        rep = self._make_fake_replicas([eng0, eng1])
+        port, _ = self._start_http(rep)
+
+        rep.run_locks[0].acquire()
+        rep.run_locks[1].acquire()
+        try:
+            code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 150})
+        finally:
+            rep.run_locks[0].release()
+            rep.run_locks[1].release()
+
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "busy")
+        self.assertEqual(body["flushed"], 0)
+        self.assertEqual(body["skipped"], 2)
+        self.assertTrue(body["timed_out"])
+        self.assertEqual(eng0.proc.stdin.writes, [])
+        self.assertEqual(eng1.proc.stdin.writes, [])
+
+    def test_multi_replica_err_reply_returns_200_partial_not_400(self):
+        eng0 = _make_fake_engine(batch=True, cache_flush=True, reply="ERR busy\n")
+        eng1 = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 2 0 0 5.0\n")
+        rep = self._make_fake_replicas([eng0, eng1])
+        port, _ = self._start_http(rep)
+
+        code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 500})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["flushed"], 2)
+        self.assertEqual(body["skipped"], 1)
+        self.assertTrue(body["timed_out"])
+
 
 if __name__ == "__main__":
     unittest.main()

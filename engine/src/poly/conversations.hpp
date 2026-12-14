@@ -1396,24 +1396,34 @@ public:
         bool timed_out = false;
     };
 
+    /// Whether `cur_` is non-empty and a token prefix of `seq` (used by `--batch` `FLUSH_CACHE` to avoid
+    /// flushing a redundant pure-prompt prefix on `seq 0` right after flushing a full idle batch slot).
+    bool current_is_prefix_of(const std::vector<int32_t>& seq) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const Slot& s = cur();
+        if (s.seq.empty() || s.seq.size() > seq.size()) return false;
+        return std::equal(s.seq.begin(), s.seq.end(), seq.begin());
+    }
+
     /// Persist completed conversations currently resident in VRAM (`cur_`) and RAM (`parked`) to the
     /// active conversation disk tier (`--conversation-cache-disk-dir` `.bcs` block store and/or
     /// legacy `--conversation-cache-dir` `POLYCNV1` store) without evicting or mutating live state.
     /// Most recently used conversations are saved first so bounded shutdown flushes keep the hottest sessions.
-    FlushResult flush_to_disk(int64_t timeout_ms = 0) {
+    FlushResult flush_to_disk(int64_t timeout_ms = 0, bool skip_current = false, bool drain_disk_tier = true) {
         FlushResult out;
         const bool has_deadline = timeout_ms > 0;
         const Clock::time_point deadline =
             has_deadline ? (Clock::now() + std::chrono::milliseconds(timeout_ms)) : Clock::time_point{};
         const auto expired = [&]() { return has_deadline && Clock::now() >= deadline; };
+#if STRATA_POLY_HAVE_DISK_STORE
         const auto remaining_ms = [&]() -> int64_t {
             if (!has_deadline) return 0;
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
             return left > 0 ? left : 0;
         };
-
-#if STRATA_POLY_HAVE_DISK_STORE
         DiskConversationStore* drain_disk = nullptr;
+#else
+        (void) drain_disk_tier;
 #endif
         {
             std::lock_guard<std::recursive_mutex> lk(m_);
@@ -1432,8 +1442,8 @@ public:
                 return (has_legacy && n >= legacy_min) || (has_disk_store && n >= disk_min);
             };
 
-            // 1. Current VRAM conversation (`cur_`, bound on sequence 0).
-            {
+            // 1. Current VRAM conversation (`cur_`, bound on sequence 0), unless already covered by a flushed batch slot.
+            if (!skip_current) {
                 const Slot& s = cur();
                 const int64_t n = len(s);
                 if (eligible(n)) {
@@ -1486,7 +1496,7 @@ public:
         }
 
 #if STRATA_POLY_HAVE_DISK_STORE
-        if (drain_disk && drain_disk->enabled()) {
+        if (drain_disk_tier && drain_disk && drain_disk->enabled()) {
             if (has_deadline) {
                 if (!drain_disk->flush_for(std::chrono::milliseconds(remaining_ms()))) out.timed_out = true;
             } else {
@@ -2573,6 +2583,9 @@ private:
         if (n < min_tok) return false;
         if (at_end(s)) {
             const int64_t from = saved(s);
+            if constexpr (requires(const E& e) { e.pos(); }) {
+                if (from < n && e_.pos() < n) return false;
+            }
             if constexpr (detail::HasPrepareSaveRows<E>::value) {
                 if (from < n && e_.row_bytes() > 0 && !e_.prepare_save_rows(n)) return false;
             }
@@ -2587,6 +2600,9 @@ private:
             const int64_t end = s.marks.back().pos;
             if (end < min_tok) return false;
             const int64_t from = saved(s);
+            if constexpr (requires(const E& e) { e.pos(); }) {
+                if (from < end && e_.pos() < end) return false;
+            }
             if constexpr (detail::HasPrepareSaveRows<E>::value) {
                 if (from < end && e_.row_bytes() > 0 && !e_.prepare_save_rows(end)) return false;
             }
@@ -3353,31 +3369,50 @@ private:
         }
     }
 
-    // Read-only flush of a parked RAM slot into the `.bcs` DiskConversationStore: tries the
-    // non-blocking async queue first, falling back to synchronous streamed write if the async
-    // queue cap is temporarily full while the disk budget still fits.
-    bool flush_parked_to_disk_store_locked(size_t idx) {
-        if (!disk_ || !disk_->enabled() || idx >= slots_.size()) return false;
-        const Slot& s = slots_[idx];
-        if (s.marks.empty()) return false;
+    // Read-only flush of a slot whose rows [0..end) and checkpoint at `end` are already fully
+    // saved in RAM (`s.rows` + `s.marks`) into `.bcs` DiskConversationStore without touching VRAM.
+    // Tries async enqueue when host RAM admission allows, otherwise streams zero-copy via disk_->write().
+    bool flush_ram_slot_to_disk_store_locked(const Slot& s, size_t slot_idx) {
+        if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
         const int64_t end = s.marks.back().pos;
         if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || saved(s) < end) return false;
-        if (spill_slot_to_disk_async(s, idx)) return true;
-
         std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
         if (disk_->holds(cut_seq)) return true;
+
         const size_t rb = e_.row_bytes(), sb = e_.state_bytes();
         if (rb == 0 || sb == 0) return false;
+
+        // Check host RAM admission BEFORE copying parked RAM blobs into async queue buffers.
+        const uint64_t async_ram_need = (uint64_t) end * rb + (uint64_t) std::min<size_t>(s.marks.size(), (size_t) (1 + kDiskTurnStates)) * sb;
+        bool async_ram_ok = true;
+        if (o_.admit && !o_.admit((size_t) std::min<uint64_t>(async_ram_need, SIZE_MAX))) async_ram_ok = false;
+        if (async_ram_ok && o_.available) {
+            if (const auto avail = o_.available(); avail && async_ram_need >= *avail) async_ram_ok = false;
+        }
+        if (async_ram_ok && spill_slot_to_disk_async(s, slot_idx)) return true;
+
         DiskConversationSnapshot direct;
         direct.tokens = std::move(cut_seq);
         direct.prompt_tokens = std::min(s.prompt, end);
         direct.row_bytes = rb;
         direct.state_bytes = sb;
+        std::vector<size_t> keep_idx;
         for (size_t i = 0; i < s.marks.size(); ++i) {
-            if (s.marks[i].pos > end) break;
-            const uint8_t* p = s.marks[i].state ? s.marks[i].state->data() : nullptr;
+            if (s.marks[i].pos <= end) keep_idx.push_back(i);
+        }
+        const size_t max_cps = (size_t) (1 + kDiskTurnStates);
+        if (keep_idx.size() > max_cps) {
+            std::vector<size_t> pruned;
+            pruned.push_back(keep_idx.front());
+            const size_t start = keep_idx.size() - (size_t) kDiskTurnStates;
+            for (size_t k = std::max<size_t>(start, 1); k < keep_idx.size(); ++k) pruned.push_back(keep_idx[k]);
+            keep_idx = std::move(pruned);
+        }
+        for (size_t i = 0; i < keep_idx.size(); ++i) {
+            const Checkpoint& m = s.marks[keep_idx[i]];
+            const uint8_t* p = m.state ? m.state->data() : nullptr;
             if (!p) return false;
-            direct.checkpoints.push_back({s.marks[i].pos, i == 0, DiskByteSource::from_raw(p, sb)});
+            direct.checkpoints.push_back({m.pos, i == 0, DiskByteSource::from_raw(p, sb)});
         }
         int64_t next_block_row = 0;
         for (const Rows& r : s.rows) {
@@ -3413,6 +3448,11 @@ private:
         return false;
     }
 
+    bool flush_parked_to_disk_store_locked(size_t idx) {
+        if (idx >= slots_.size()) return false;
+        return flush_ram_slot_to_disk_store_locked(slots_[idx], idx);
+    }
+
     // Read-only flush of a completed VRAM sequence currently bound on `e_` (either `cur_` with
     // `opt_slot = &cur()`, or an idle `--batch` slot `1..batch` with `opt_slot = nullptr`) into
     // the `.bcs` DiskConversationStore without mutating live VRAM or `cur_`.
@@ -3446,6 +3486,17 @@ private:
         }
         for (int64_t i = 0; i < end; ++i)
             if (tokens[(size_t) i] < 0) return false;
+
+        // If every row [0..end) and checkpoint at `end` are already in RAM, flush purely from RAM
+        // without touching `e_` (safe even when `e_.pos() < end`).
+        if (opt_slot != nullptr && !need_live_end_state && saved(*opt_slot) >= end) {
+            return flush_ram_slot_to_disk_store_locked(*opt_slot, cur_);
+        }
+
+        // Any path below may call `e_.save_rows()` up to `end`; strictly reject stale/truncated VRAM!
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() < end) return false;
+        }
 
         std::vector<int32_t> cut_tokens(tokens.begin(), tokens.begin() + (std::ptrdiff_t) end);
         if (disk_->holds(cut_tokens)) return true;
@@ -3485,13 +3536,16 @@ private:
                 for (size_t i = 0; i < opt_slot->marks.size(); ++i) {
                     if (opt_slot->marks[i].pos <= end) keep_idx.push_back(i);
                 }
-                if (keep_idx.size() > (size_t) (1 + kDiskTurnStates)) {
+                const size_t max_cps = (size_t) (1 + kDiskTurnStates);
+                const size_t extra =
+                    (need_live_end_state && (keep_idx.empty() || opt_slot->marks[keep_idx.back()].pos < end)) ? 1 : 0;
+                if (keep_idx.size() + extra > max_cps) {
                     std::vector<size_t> pruned;
                     pruned.push_back(keep_idx.front());
-                    const size_t keep_tail = need_live_end_state ? (size_t) (kDiskTurnStates - 1) : (size_t) kDiskTurnStates;
+                    const size_t keep_tail = max_cps > 1 + extra ? (max_cps - 1 - extra) : 0;
                     const size_t start = keep_idx.size() > keep_tail ? keep_idx.size() - keep_tail : 1;
-                    for (size_t k = start; k < keep_idx.size(); ++k) {
-                        if (k != 0) pruned.push_back(keep_idx[k]);
+                    for (size_t k = std::max<size_t>(start, 1); k < keep_idx.size(); ++k) {
+                        pruned.push_back(keep_idx[k]);
                     }
                     keep_idx = std::move(pruned);
                 }
@@ -3523,16 +3577,10 @@ private:
             return nullptr;
         };
 
-        // 1. Try fast non-blocking async queue first (reuse on-disk blocks & RAM blocks when present).
+        // 1. Try fast non-blocking async queue first when host RAM admission allows (avoid multi-GiB RAM spikes
+        //    on tight hosts by falling straight through to the single-4096-cell streamed direct write below).
         for (int pass = 0; pass < 2; ++pass) {
-            DiskConversationSnapshot snap;
-            snap.tokens = cut_tokens;
-            snap.prompt_tokens = std::min(prompt_tokens, end);
-            snap.row_bytes = rb;
-            snap.state_bytes = sb;
-            if (!append_checkpoints(snap, /*detach_blobs=*/true)) break;
-
-            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) snap.checkpoints.size() * sb +
+            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) kept_cp_count * sb +
                                 (uint64_t) tail_n * rb;
             std::vector<uint64_t> reuse_keys((size_t) nb, 0);
             for (int64_t b = 0; b < nb; ++b) {
@@ -3547,7 +3595,21 @@ private:
                 }
                 ram_need += (uint64_t) kDiskBlockCells * rb;
             }
-            if (!disk_->takes(ram_need, qcap)) break;
+            bool async_ram_ok = disk_->takes(ram_need, qcap);
+            if (async_ram_ok && o_.admit && !o_.admit((size_t) std::min<uint64_t>(ram_need, SIZE_MAX))) {
+                async_ram_ok = false;
+            }
+            if (async_ram_ok && o_.available) {
+                if (const auto avail = o_.available(); avail && ram_need >= *avail) async_ram_ok = false;
+            }
+            if (!async_ram_ok) break;
+
+            DiskConversationSnapshot snap;
+            snap.tokens = cut_tokens;
+            snap.prompt_tokens = std::min(prompt_tokens, end);
+            snap.row_bytes = rb;
+            snap.state_bytes = sb;
+            if (!append_checkpoints(snap, /*detach_blobs=*/true)) break;
 
             bool ok_blocks = true;
             snap.blocks.reserve((size_t) nb);
