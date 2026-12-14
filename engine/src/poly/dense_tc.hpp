@@ -23,7 +23,7 @@ struct ThinSeg {
 
 class DenseTc {
 public:
-    /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, STRATA_POLY_DENSE_TC_KEEP;
+    /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, STRATA_POLY_DENSE_TC_KEEP=1;
     /// see reserve()).  Otherwise it is allocated in each read and freed at its end, as before.
     explicit DenseTc(bool keep_scratch = false) noexcept;
     ~DenseTc();

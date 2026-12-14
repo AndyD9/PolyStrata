@@ -8521,10 +8521,10 @@ void Engine::load(const Options& o) {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (DenseTc::enabled()) {
-        // Qwen4 keeps DenseTc's prompt scratch from load (DenseTc::reserve()); STRATA_POLY_DENSE_TC_KEEP=0 turns it off
+        // STRATA_POLY_DENSE_TC_KEEP=1 (opt-in, Qwen4): DenseTc keeps its prompt scratch from load (DenseTc::reserve())
         const MetaValue* ga = gg_->get("general.architecture");
         const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
-        dense_tc_ = std::make_unique<DenseTc>(ga && ga->s == "qwen4exp" && !(keep && keep[0] == '0'));
+        dense_tc_ = std::make_unique<DenseTc>(ga && ga->s == "qwen4exp" && keep && keep[0] == '1');
     }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;
