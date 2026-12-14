@@ -2708,13 +2708,9 @@ size_t Engine::metal_small_ram_cap() const {
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
-    size_t total = pool_bytes_;
-    if (cold_lut_bytes_ <= SIZE_MAX - total) total += cold_lut_bytes_;
-    else return SIZE_MAX;
-    const size_t extra = host_extra_bytes();
-    if (extra <= SIZE_MAX - total) total += extra;
-    else return SIZE_MAX;
-    return total;
+    // Only the preferred pages of a mapped LUT reserve host RAM.
+    const size_t lut = cold_lut_mapped_ ? cold_lut_reserved_ : cold_lut_bytes_;
+    return saturating_add_sz(saturating_add_sz(pool_bytes_, lut), host_extra_bytes());
 }
 
 int64_t Engine::metal_auto_ram_experts_mib(size_t budget_bytes) const {
@@ -7701,9 +7697,9 @@ void Engine::init_warm_swaps() {
     const int mib = env_int("STRATA_POLY_WARM_PIN_MIB", 0, 65536);
     if (!mib || !opt_.expert_swaps || opt_.ram_experts_mib <= 0 || pool_uncached_ || bounded_pinned_ ||
         split_ || ecard_ || !slot_max_ || all_cached()) return;
-    // The cold pool is allocated first. Only the remaining mapped-expert budget is available for packed copies.
-    const size_t room = size_t(opt_.ram_experts_mib) << 20;
-    const size_t asked = std::min(size_t(mib) << 20, room - std::min(room, pool_bytes_));
+    const size_t asked = warm_pin_budget(size_t(mib) << 20, cold_lut_budget(opt_.ram_experts_mib),
+                                         pool_bytes_, cold_lut_reserved_);
+    if (!asked) return;
     const auto budget = compute_pinned_ram_budget(asked, ram_available(), cached_file_bytes(), true);
     if (!budget.avail_known || !budget.budget_bytes) return;
     std::vector<ColdExpertCand> candidates;
@@ -9065,8 +9061,8 @@ void Engine::load(const Options& o) {
 #ifdef _WIN32
     constexpr bool kIsWindows = true;
     const char* cold_pool = std::getenv("STRATA_COLD_POOL");
-    soft_mmap_ = opt_.ram_experts_mib >= 0 && !pool_uncached_ && !bounded_pinned_ &&
-                 !(cold_pool && std::strcmp(cold_pool, "1") == 0);
+    soft_mmap_ = use_windows_soft_mmap(opt_.ram_experts_mib, pool_uncached_, opt_.pool_uncached,
+                                       bounded_pinned_, cold_pool && std::strcmp(cold_pool, "1") == 0);
 #else
     constexpr bool kIsWindows = false;
 #endif
@@ -11176,10 +11172,8 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
-    size_t room = cold_lut_budget(opt_.ram_experts_mib);
-    room -= std::min(room, cold_lut_reserved_);
-    room -= std::min(room, pool_bytes_);
-    room -= std::min(room, warm_pin_bytes_);
+    size_t room = remaining_expert_ram(cold_lut_budget(opt_.ram_experts_mib), pool_bytes_,
+                                        cold_lut_reserved_, warm_pin_bytes_);
     for (const Cand& c : cands) {
         size_t bytes = 0;
         expert_bytes(layers_[c.i / ne], 0, 1, [&](const uint8_t*, size_t n) { bytes += n; });
@@ -11401,11 +11395,12 @@ bool Engine::init_unbounded_cold_pool(bool lazy) {
 #else
     const bool bound_multi_class = false;
 #endif
-    size_t room = cold_lut_budget(opt_.ram_experts_mib);
-    room -= std::min(room, cold_lut_reserved_);
+    // Lazy activation after a VRAM eviction can happen after warm copies have been pinned.
+    const size_t room = remaining_expert_ram(cold_lut_budget(opt_.ram_experts_mib), 0,
+                                              cold_lut_reserved_, warm_pin_bytes_);
     plan_unbounded_cold_pool(room >> 20, pool_uncached_, specs,
-                             (size_t) 2 * kCpuRows * kMaxUsed, planned, slots, alloc_bytes, bound_multi_class);
-    if (slots == 0 || alloc_bytes == 0 || ((opt_.cold_lut || opt_.cold_q2_lut) && alloc_bytes > room)) {
+                             (size_t) 2 * kCpuRows * kMaxUsed, planned, slots, alloc_bytes, bound_multi_class, room);
+    if (slots == 0 || alloc_bytes == 0) {
         pool_bytes_ = 0;
         return false;
     }

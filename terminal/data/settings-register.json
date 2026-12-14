@@ -3931,19 +3931,21 @@
   {
    "name": "STRATA_COLD_LUT_CACHE",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14585,
+     "line": 14653,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
-   "code_default": null,
+   "code_default": "auto",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
