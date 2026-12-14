@@ -20,9 +20,10 @@ record.
 ## Engine and run config
 
 - `strata-poly` built from source at the `v0.2.20-poly.14` tag (`88dcc0ab`) for CUDA architecture 89
-  (`cmake --preset cuda-compile -DCMAKE_CUDA_ARCHITECTURES=89`), inside the `faster-llm-poc:dgpu` container (CUDA 13.4).
-  The benchmark ran in the same container with the host driver 580.196.07. The report's "release build" means the tagged
-  source, not the ready-made package.
+  (`cmake --preset cuda-compile -DCMAKE_CUDA_ARCHITECTURES=89`). The build and the benchmark both ran inside a Docker
+  container, a private Ubuntu 24.04 image on this PC with the CUDA 13.4 toolkit and gcc 13.3 installed (a local image, not published). The container uses
+  the host's NVIDIA driver 580.196.07 and ran on the host network with the GPU passed through. The report's "release build"
+  means the tagged source, not the ready-made package.
 - The run config is the best-performing one found on this PC (the flags are in [config.json](config.json) and in the
   report's track line): `--max-context 262144 --kv q8_0 --threads 8 --vram-reserve-mib 384 --vram-pool
   --ram-experts-mib -1 --stage-next 1 --draft-cache-boost 4 --kv-block-cache --kv-block-stage-above 128000 --ple-direct`,
