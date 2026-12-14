@@ -3971,16 +3971,25 @@ int serve(Session& ss) {
             };
             size_t total_flushed = 0, total_skipped = 0;
             bool timed_out = false;
-            const int64_t min_tok = std::max<int64_t>(ss.flags.o.park_min, 1);
+            bool has_disk_store = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            has_disk_store = ss.kept.disk_enabled();
+#endif
+            const bool has_conv_disk = !ss.conv_cache_dir.empty() || has_disk_store;
+            int64_t batch_min_tok = std::max<int64_t>(ss.flags.o.park_min, 1);
+            if (has_disk_store) {
+                const int64_t disk_min = std::max<int64_t>(ss.flags.o.disk_min_tokens, 1);
+                batch_min_tok = ss.conv_cache_dir.empty() ? disk_min : std::min(batch_min_tok, disk_min);
+            }
             // 1. Flush completed, idle `--batch` VRAM slots (1..batch); never touch active slots.
-            if (!slots.empty() && !ss.conv_cache_dir.empty()) {
+            if (!slots.empty() && has_conv_disk) {
                 for (size_t b = 0; b < slots.size(); ++b) {
                     const Slot& sl = slots[b];
                     if (sl.active) {
                         ++total_skipped;
                         continue;
                     }
-                    if (sl.held.empty() || sl.yielded_unread > 0 || (int64_t) sl.held.size() < min_tok) continue;
+                    if (sl.held.empty() || sl.yielded_unread > 0 || (int64_t) sl.held.size() < batch_min_tok) continue;
                     if (timeout_ms > 0 && remaining_ms() <= 0) {
                         timed_out = true;
                         ++total_skipped;
@@ -4001,7 +4010,7 @@ int serve(Session& ss) {
                 }
             }
             // 2. Flush VRAM `seq 0` (`cur_`) and RAM `parked` conversations in `ss.kept`.
-            if (!ss.conv_cache_dir.empty()) {
+            if (has_conv_disk) {
                 if (!slots.empty()) bind0();
                 try {
                     const auto fr = ss.kept.flush_to_disk(timeout_ms > 0 ? remaining_ms() : 0);
@@ -4025,7 +4034,10 @@ int serve(Session& ss) {
                 ss.drain_completed_prefix_saves();
             }
 #if STRATA_POLY_HAVE_DISK_STORE
-            if (ss.kept.disk_enabled()) ss.kept.flush_disk();
+            if (ss.kept.disk_enabled()) {
+                const int64_t rem = timeout_ms > 0 ? remaining_ms() : 2500;
+                if (!ss.kept.flush_disk_for(std::chrono::milliseconds(rem))) timed_out = true;
+            }
 #endif
             std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
             std::fflush(stdout);

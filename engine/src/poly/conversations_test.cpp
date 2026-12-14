@@ -3866,6 +3866,124 @@ void flush_to_disk_and_bound_batch_slot_cases() {
     fs::remove_all(tmp, ec);
 }
 
+#if STRATA_POLY_HAVE_DISK_STORE
+static void flush_to_disk_store_and_bound_batch_slot_cases() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "poly_flush_disk_store_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto make_opts = [&]() {
+        CacheOptions o;
+        o.park_slots = 4;
+        o.park_mib = 32;
+        o.park_min = 4;
+        o.checkpoints = 4;
+        o.disk_dir = tmp.string();
+        o.disk_mib = 64;
+        o.disk_min_tokens = 4;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0x5152535455565758ull;
+        o.read_disk_env = false;
+        // Explicitly NO legacy POLYCNV1 callbacks (o.spill_disk_conv / o.spill_disk_conv_direct unset).
+        return o;
+    };
+
+    auto seq_of = [](int32_t base, size_t n) {
+        std::vector<int32_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t) i;
+        return out;
+    };
+    std::vector<int32_t> conv_a = seq_of(10, 128);
+    std::vector<int32_t> conv_b = seq_of(200, 160);
+    const std::vector<int32_t> conv_batch = seq_of(500, 140);
+
+    // 1. Flush VRAM cur_ (with generated tail), RAM parked slot, and idle --batch slot into
+    //    `--conversation-cache-disk-dir` (.bcs store) with NO `--conversation-cache-dir` set.
+    {
+        Fake e;
+        Conversations<Fake> kept(e, make_opts());
+        check(kept.disk_enabled(), "disk_store flush test: DiskConversationStore enabled");
+        auto ask_simple = [&](std::vector<int32_t>& ids, int reply) {
+            const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+            for (int64_t i = from; i < n; ++i) {
+                kept.before(i, i + 1 == n);
+                e.eval(&ids[(size_t) i], 1);
+                kept.read(&ids[(size_t) i], 1);
+            }
+            kept.prompt_was(n);
+            for (int k = 0; k < reply; ++k) {
+                const int32_t t = 900 + k;
+                e.eval(&t, 1);
+                kept.read(&t, 1);
+                ids.push_back(t);
+            }
+        };
+        ask_simple(conv_a, 0);
+        ask_simple(conv_b, 8);   // cur_ stays in VRAM with 8 generated tokens past last checkpoint
+        check(kept.parked() == 1, "disk_store flush test: conv_a parked in RAM while conv_b in VRAM cur_");
+
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+              "disk_store flush_to_disk persists both VRAM cur_ and RAM parked slot");
+        check(kept.parked() == 1, "disk_store flush_to_disk is read-only and preserves live RAM parked count");
+
+        // Flush an idle completed --batch sequence bound on a separate engine sequence.
+        Fake batch_e;
+        batch_e.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        Conversations<Fake> batch_kept(batch_e, make_opts());
+        check(batch_kept.flush_bound_sequence_to_disk(conv_batch),
+              "disk_store flush_bound_sequence_to_disk persists idle completed --batch sequence");
+        check(batch_kept.flush_disk_for(std::chrono::milliseconds(5000)),
+              "disk_store flush_disk_for drains queued .bcs writes cleanly");
+    }
+
+    // 2. Cold restart with ONLY `disk_dir` set: all 3 conversations auto-index and restore bit-for-bit.
+    {
+        Fake e2;
+        Conversations<Fake> kept2(e2, make_opts());
+        check(kept2.disk_enabled(), "restarted disk_store enabled");
+        check(kept2.disk_stats().files >= 3, "all 3 flushed .bcs manifests indexed on cold restart");
+
+        // Follow-up on VRAM cur_ (conv_b including its 8 generated tokens) hits disk cache!
+        std::vector<int32_t> conv_b_next = conv_b;
+        conv_b_next.push_back(999);
+        const int64_t got_b = kept2.resume(conv_b_next);
+        check(got_b == (int64_t) conv_b.size(),
+              "disk_store cold restart restores VRAM cur_ including generated tail");
+        Fake ref_b;
+        ref_b.eval(conv_b.data(), (int64_t) conv_b.size());
+        check(e2.h == ref_b.h && e2.at == ref_b.at,
+              "disk_store restored cur_ matches fresh state bit-for-bit");
+
+        // Follow-up on RAM parked conv_a hits disk cache! Note: ask_simple(conv_a, 0) sets the last
+        // checkpoint before token 127 (`before(127, true)`), so parking cut conv_a to 127 tokens.
+        std::vector<int32_t> conv_a_next = conv_a;
+        conv_a_next.push_back(888);
+        const int64_t got_a = kept2.resume(conv_a_next);
+        check(got_a == (int64_t) conv_a.size() - 1, "disk_store cold restart restores parked RAM conv_a");
+        Fake ref_a;
+        ref_a.eval(conv_a.data(), got_a);
+        check(e2.h == ref_a.h && e2.at == ref_a.at,
+              "disk_store restored parked RAM conv_a matches fresh state bit-for-bit");
+
+        // Follow-up on idle --batch conv_batch hits disk cache bit-for-bit!
+        std::vector<int32_t> conv_batch_next = conv_batch;
+        conv_batch_next.push_back(777);
+        const int64_t got_batch = kept2.resume(conv_batch_next);
+        check(got_batch == (int64_t) conv_batch.size(),
+              "disk_store cold restart restores idle --batch conversation");
+        Fake ref_batch;
+        ref_batch.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        check(e2.h == ref_batch.h && e2.at == ref_batch.at,
+              "disk_store restored --batch conversation matches fresh state bit-for-bit");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -3907,6 +4025,7 @@ int main() {
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
+    flush_to_disk_store_and_bound_batch_slot_cases();
 #endif
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();

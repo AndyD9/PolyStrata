@@ -138,6 +138,29 @@ class CacheFlushTests(unittest.TestCase):
         code, _ = self._post(port, "/v1/cache/flush", {"timeout_ms": 10}, {"Authorization": "Bearer secret"})
         self.assertEqual(code, 400)
 
+    def test_disk_dir_only_profile_wires_conv_disk_env_and_flushes(self):
+        """Regression: simplex-localmodels MR !208 configures only `conversation_cache_disk_dir`
+        (not legacy `conversation_cache_dir`). Verify env wiring + POST /v1/cache/flush."""
+        from serve.server import configure_conv_disk_env
+
+        env: dict[str, str] = {}
+        configure_conv_disk_env(
+            env,
+            {
+                "conversation_cache_disk_dir": "/tmp/caches/qwen4/conversation-cache",
+                "conversation_cache_disk_mib": 4096,
+            },
+        )
+        self.assertEqual(env["STRATA_POLY_CONV_DISK_DIR"], "/tmp/caches/qwen4/conversation-cache")
+        self.assertEqual(env["STRATA_POLY_CONV_DISK_MIB"], "4096")
+
+        eng = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 2 0 0 9.1\n")
+        port, _ = self._start_http(eng)
+        code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 2000})
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"status": "ok", "flushed": 2, "skipped": 0, "timed_out": False, "ms": 9.1})
+        self.assertEqual(eng.proc.stdin.writes, ["FLUSH_CACHE timeout_ms=2000\n"])
+
 
 if __name__ == "__main__":
     unittest.main()
