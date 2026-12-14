@@ -149,7 +149,11 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void restore_extra_only(const uint8_t* src, int64_t pos) override;
+#if defined(STRATA_GPU_SYCL)
+    bool can_burst_window() const override { return false; }   // as Engine's on SYCL: a burst's rows are a prompt's
+#else
     bool can_burst_window() const override { return !basinkv_on() && !loop_on(); }
+#endif
     void on_burst_rollback() override;
     void alloc_caches() override;
     void assign_scratch() override;

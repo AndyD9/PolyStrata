@@ -623,7 +623,14 @@ public:
     /// evaluating LM head slices of `wlogits_rows_` and stopping immediately when `on_slice(off, count)` returns false.
     /// Zero extra VRAM allocated. Must be followed by `burst_keep(accepted_n)`.
     int max_burst_window() const;
+    /// SYCL: no burst.  Its rows go through run() as a prompt's do, whose products and attention add in another order
+    /// than a token's alone or a window's: the tokens it keeps would differ in their last bits from the same tokens
+    /// without guesses (strata-poly's rule on SYCL: guesses change the speed, never the bits).
+#if defined(STRATA_GPU_SYCL)
+    virtual bool can_burst_window() const { return false; }
+#else
     virtual bool can_burst_window() const { return !next_ && !split_; }
+#endif
     void burst_window(const int32_t* tokens, int t, bool picks,
                       const std::function<bool(int off, int count)>& on_slice);
     void burst_keep(int n);
