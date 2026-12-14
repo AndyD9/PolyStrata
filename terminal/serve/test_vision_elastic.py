@@ -929,6 +929,191 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
         self.assertFalse(svc._vision_quiescing)
         self.assertEqual(svc.live_reqs, {})
 
+    def test_cached_image_fast_path_skips_quiesce_under_two_active_batch_streams(self):
+        """A cached image (e.g. repeated turn or repeated OCR image) must NOT enter _quiesce_batch() or stall
+        behind active --batch 2 text streams, and Vision.all_cached/encode_cached_all must honor max_size."""
+        import base64
+        import hashlib
+        from PIL import Image as PILImage
+
+        d = Path(tempfile.mkdtemp())
+        tok = ByteTokenizer()
+        eng = BatchQuiesceEngine(tok, batch=2, reserve_mib=512, step_delay_s=0.0)
+        v = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True, "elastic": True}, lazy=True)
+        v.dir = d
+        v.stopped = True
+        v.restart = mock.Mock(side_effect=AssertionError("cached image must not restart vision encoder"))
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: None
+
+        # Pre-populate cache entry for a real data-URL PNG (same key Vision.encode() writes).
+        png_buf = io.BytesIO()
+        PILImage.new("RGB", (8, 8), (120, 40, 200)).save(png_buf, format="PNG")
+        raw = png_buf.getvalue()
+        data_url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        cached_img = {"type": "image", "source": data_url}
+        norm = Vision.normalize(raw)
+        key = hashlib.sha256(norm).hexdigest()[:32]
+        sve = d / f"{key}.sve"
+        sve.write_bytes(b"cached-rows")
+        v.cache[key] = (sve, 4)
+        self.assertTrue(v.all_cached([data_url]))
+
+        # Hold TWO concurrent --batch 2 text streams mid-prompt-eval so live_reqs stays non-empty.
+        gate = threading.Event()
+        eng.bgen_gate = gate
+        t_errors: list[Exception] = []
+
+        def run_text(name: str):
+            try:
+                self._run_text(svc, name)
+            except Exception as e:
+                t_errors.append(e)
+
+        t1 = threading.Thread(target=run_text, args=("stream-1",))
+        t2 = threading.Thread(target=run_text, args=("stream-2",))
+        t1.start()
+        t2.start()
+        deadline = time.monotonic() + 2.0
+        while eng.active_bgen < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(eng.active_bgen, 2)
+        self.assertEqual(len(svc.live_reqs), 2)
+
+        # Cached user image AND cached tool image must both prepare immediately (<0.5s) while 2 batch slots are blocked!
+        t0 = time.monotonic()
+        ids, _, _ = svc.prepare(
+            [{"role": "user", "content": [{"type": "text", "text": "read again"}, cached_img]}], None, {}, max_new=8
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5)
+        self.assertGreater(len(ids), 0)
+        self.assertFalse(svc._vision_quiescing)
+        self.assertEqual(eng.calls, [])
+        v.restart.assert_not_called()
+
+        t0_tool = time.monotonic()
+        svc.prepare(
+            [
+                {"role": "user", "content": "check tool output"},
+                {"role": "tool", "tool_call_id": "c1", "content": [cached_img]},
+            ],
+            None,
+            {},
+            max_new=8,
+        )
+        self.assertLess(time.monotonic() - t0_tool, 0.5)
+        self.assertFalse(svc._vision_quiescing)
+        self.assertEqual(eng.calls, [])
+
+        gate.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(t_errors, [])
+        self.assertEqual(eng.overlaps, [])
+
+        # Verify max_size consistency between Vision.all_cached() and Vision.encode_cached_all().
+        buf = io.BytesIO()
+        PILImage.new("RGB", (64, 64), (10, 20, 30)).save(buf, format="PNG")
+        big_png = buf.getvalue()
+        v_box = Vision(
+            {"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "max_size": [16, 16]},
+            lazy=True,
+        )
+        v_box.dir = d
+        scaled = Vision.normalize(big_png, (16, 16))
+        self.assertNotEqual(scaled, Vision.normalize(big_png))
+        skey = hashlib.sha256(scaled).hexdigest()[:32]
+        v_box.cache[skey] = (d / f"{skey}.sve", 2)
+        self.assertTrue(v_box.all_cached([big_png]))
+        got = v_box.encode_cached_all([big_png])
+        self.assertEqual(got, [(d / f"{skey}.sve", 2)])
+
+    def test_two_active_batch_text_streams_and_uncached_vision_make_forward_progress(self):
+        """Two concurrent --batch 2 text streams plus an incoming uncached vision request must never deadlock
+        or hit a premature 30s timeout: active text streams make uninterrupted progress and vision runs cleanly."""
+        svc, eng, vis = self._make_batch(batch=2, reserve_mib=512, elastic_mib=1024, step_delay_s=0.015, vision_delay_s=0.01)
+        self.assertEqual(svc._quiesce_wait_s(), svc.vram_wait_s)
+        svc.queue_timeout_s = 120.0
+        self.assertEqual(svc._quiesce_wait_s(), 120.0)
+        svc.queue_timeout_s = None
+
+        errors: list[Exception] = []
+        results: dict[str, list] = {}
+
+        def run_text(name: str):
+            try:
+                results[name] = self._run_text(svc, f"prompt-{name}")
+            except Exception as e:
+                errors.append(e)
+
+        def run_vision():
+            try:
+                time.sleep(0.02)
+                ids, thinking, max_new = svc.prepare(
+                    [{"role": "user", "content": [{"type": "text", "text": "describe"}, IMAGE]}], None, {}, max_new=8
+                )
+                results["vision"] = list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+            except Exception as e:
+                errors.append(e)
+
+        t0 = time.monotonic()
+        real_sleep = time.sleep
+        with mock.patch("serve.server.time.sleep", side_effect=lambda s: real_sleep(min(s, 0.015))):
+            threads = [
+                threading.Thread(target=run_text, args=("t1",)),
+                threading.Thread(target=run_text, args=("t2",)),
+                threading.Thread(target=run_vision),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "concurrent --batch 2 text + vision deadlocked")
+
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(eng.overlaps, [])
+        self.assertEqual(eng.vram_errors, [])
+        self.assertEqual(eng.max_concurrent_bgen, 2)
+        for key in ("t1", "t2", "vision"):
+            self.assertTrue(any(k == "done" and v.get("finish") == "stop" for k, v in results.get(key, [])))
+        self.assertEqual(eng.calls, [512 + 1024])
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.encodes, 1)
+        self.assertFalse(svc._vision_quiescing)
+        self.assertEqual(svc.live_reqs, {})
+
+    def test_queued_batch_text_yields_keepalive_pings_during_vision_quiesce(self):
+        """A --batch text stream waiting behind _vision_quiescing must yield SSE keep-alive pings."""
+        import serve.server as S
+
+        svc, eng, _ = self._make_batch(step_delay_s=0.0, vision_delay_s=0.0)
+        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "queued"}], None, {}, max_new=8)
+        events: list = []
+        errors: list[Exception] = []
+
+        def run_waiting():
+            try:
+                events.extend(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+            except Exception as e:
+                errors.append(e)
+
+        with mock.patch.object(S, "QUEUE_BEAT_S", 0.03):
+            with svc._quiesce_batch():
+                t = threading.Thread(target=run_waiting)
+                t.start()
+                time.sleep(0.12)
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(sum(1 for k, _ in events if k == "ping"), 1)
+        self.assertTrue(any(k == "done" and v.get("finish") == "stop" for k, v in events))
+        self.assertEqual(svc.status["queued"], 0)
+        self.assertEqual(svc.live_reqs, {})
+        self.assertFalse(svc._vision_quiescing)
+
 
 if __name__ == "__main__":
     unittest.main()

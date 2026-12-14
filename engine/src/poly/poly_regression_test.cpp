@@ -69,8 +69,11 @@ struct MetalElasticReserveTestAccess {
     static size_t effective_small_cap(size_t small_cap, size_t ext) {
         return Engine::metal_effective_small_cap(small_cap, ext);
     }
-    static size_t effective_host_reserve(size_t host_reserve, size_t ext) {
-        return Engine::metal_effective_host_reserve(host_reserve, ext);
+    static size_t effective_host_reserve(size_t host_reserve,
+                                         size_t ext,
+                                         size_t small_cap = SIZE_MAX,
+                                         bool for_runtime_mind = false) {
+        return Engine::metal_effective_host_reserve(host_reserve, ext, small_cap, for_runtime_mind);
     }
 };
 }
@@ -1178,14 +1181,17 @@ int main() {
                MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext) == host_res_16g,
                "metal_external_reserve_bytes is 0 at default startup (-1)");
 
-        // Elastic vision asks VRAM 1280 (base 256 + 1024 MiB) -> eff_small_cap drops by 1024 MiB, host_reserve rises by 1024 MiB.
+        // Elastic vision asks VRAM 1280 (base 256 + 1024 MiB) -> eff_small_cap drops by 1024 MiB,
+        // <= 24 GiB host_reserve stays un-inflated (no double-deduction), > 24 GiB pre-launch adds 1024 MiB.
         MetalElasticReserveTestAccess::apply_vram_command(eng, 1280);
         ext = MetalElasticReserveTestAccess::external_reserve_bytes(eng);
         expect(ext == size_t(1024) * MiB &&
                MetalElasticReserveTestAccess::effective_small_cap(cap_16g, ext) == cap_16g - size_t(1024) * MiB &&
                MetalElasticReserveTestAccess::effective_small_cap(cap_24g, ext) == cap_24g - size_t(1024) * MiB &&
-               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext) == host_res_16g + size_t(1024) * MiB,
-               "metal_external_reserve_bytes deducts 1024 MiB from small_cap and adds to host_reserve during VRAM 1280");
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext, cap_16g, false) == host_res_16g &&
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext, SIZE_MAX, false) == host_res_16g + size_t(1024) * MiB &&
+               MetalElasticReserveTestAccess::effective_host_reserve(host_res_16g, ext, SIZE_MAX, true) == host_res_16g,
+               "metal_external_reserve_bytes deducts 1024 MiB from small_cap without double-deducting <=24 GiB or runtime host_reserve");
 
         // Bare VRAM (-1) restores opt_.vram_reserve_mib = asked_reserve_mib_ -> ext returns to 0 and small_cap restores.
         MetalElasticReserveTestAccess::apply_vram_command(eng, -1);

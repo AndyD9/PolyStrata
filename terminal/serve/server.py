@@ -4928,12 +4928,41 @@ class Vision:
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
+            box = getattr(self, "max_size", None)
+            keys = []
+            for src in sources:
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(k in self.cache for k in keys)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    def encode_cached_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]] | None:
+        """Return cached (entry, tokens) for every picture of `sources` without starting the encoder or taking
+        the engine turn, or None if any picture is not cached (or unreadable, so encode() reports the error)."""
+        box = getattr(self, "max_size", None)
+        keys: list[str] = []
+        try:
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
+        except (ValueError, OSError):
+            return None
+        with self.lock:
+            self._ensure_dir()
+            if not all(k in self.cache for k in keys):
+                return None
+            out: list[tuple[Path | VisionShmEntry, int]] = []
+            for k in keys:
+                self.cache[k] = self.cache.pop(k)       # keep LRU order fresh
+                out.append(self.cache[k])
+            return out
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -7835,15 +7864,25 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
+    def _quiesce_wait_s(self, timeout: float | None = None) -> float:
+        """How long _quiesce_batch() waits for active --batch slots before raising ModelBusy."""
+        if timeout is not None:
+            return max(0.0, float(timeout))
+        wait_s = max(0.0, float(getattr(self, "vram_wait_s", 300.0)))
+        q_timeout = getattr(self, "queue_timeout_s", None)
+        if q_timeout is not None and q_timeout > 0:
+            wait_s = min(wait_s, float(q_timeout))
+        return wait_s
+
     @contextlib.contextmanager
-    def _quiesce_batch(self, cancel=None, timeout: float = 30.0):
+    def _quiesce_batch(self, cancel=None, timeout: float | None = None):
         """Pause new --batch admissions and wait for active batch slots to finish before GPU vision work
         (VRAM resize, encoder startup, or image encoding).  No-op when batch slots are off, and re-entrant
         when prepare() already holds the quiesce gate around _vision_up() + encode_all()."""
         if not getattr(self.engine, "batch", 0):
             yield
             return
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + self._quiesce_wait_s(timeout)
         with self.status_lock:
             self._vision_quiesce_depth += 1
             self._vision_quiescing = True
@@ -9001,10 +9040,19 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                with self._quiesce_batch(cancel):
-                                    self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
-                                    self.vision.encode(src)
+                            cached_hit = (
+                                self.vision.encode_cached_all([src], cancel) is not None
+                                if hasattr(self.vision, "encode_cached_all")
+                                else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                            )
+                            if not cached_hit:
+                                with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                                    with quiesce_ctx:
+                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                        self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -9143,20 +9191,36 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
         if images:                                      # (pad and start are the model's own marks, from image_marks above)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            self.warm_stop.set()
-            with self._turn(cancel):
-                with self._quiesce_batch(cancel):
-                    if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                        self._vision_up(cancel)
-                    try:
-                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                                   else [self.vision.encode(src) for src in images])
-                    finally:
-                        self.last_image_at = time.time()
+            # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
+            # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
+            encoded = None
+            if hasattr(self.vision, "encode_cached_all"):
+                encoded = self.vision.encode_cached_all(images, cancel)
+            elif hasattr(self.vision, "all_cached") and self.vision.all_cached(images):
+                try:
+                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                               else [self.vision.encode(src) for src in images])
+                except ValueError:
+                    encoded = None
+            if encoded is not None:
+                self.last_image_at = time.time()
+            else:
+                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
+                # run on the GPU at the same time - an encode during a running request left that request stuck at
+                # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+                # same FIFO as the requests.
+                self.warm_stop.set()
+                with self._turn(cancel):
+                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                    with quiesce_ctx:
+                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                            self._vision_up(cancel)
+                        try:
+                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                       else [self.vision.encode(src) for src in images])
+                        finally:
+                            self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
@@ -9875,37 +9939,49 @@ class Service:
                             self.last_request_at = time.time()
                             rate.clear()                # the previous request's samples must not leak into this one
                     else:
+                        last_q_beat = time.monotonic()
                         while True:
                             if not (self.loaded() and not self._vision_down()):
                                 with self._inference_fifo(deadline, cancel):
                                     self.ensure_loaded()
+                            send_ping = False
                             with self.status_lock:
                                 if self._vision_quiescing:
                                     while self._vision_quiescing:
                                         if cancel.is_set():
                                             raise QueueCancelled("the client disconnected while waiting for the engine")
+                                        now_m = time.monotonic()
                                         if deadline is not None:
-                                            left = deadline - time.monotonic()
+                                            left = deadline - now_m
                                             if left <= 0:
                                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                                             wait_s = min(0.1, left)
                                         else:
                                             wait_s = 0.1
-                                        self._vision_cond.wait(timeout=wait_s)
-                                    if not (self.loaded() and not self._vision_down()):
+                                        if now_m - last_q_beat >= QUEUE_BEAT_S:
+                                            last_q_beat = now_m
+                                            send_ping = True
+                                            break
+                                        self._vision_cond.wait(timeout=min(wait_s, max(0.005, QUEUE_BEAT_S - (now_m - last_q_beat))))
+                                    if send_ping:
+                                        pass
+                                    elif not (self.loaded() and not self._vision_down()):
                                         continue
-                                self.status["queued"] -= 1
-                                queued_counted = False
-                                self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
-                                self._terminal_event_locked(request_id, "admitted")
-                                st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                          generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                          max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
-                                self.live_reqs[id(st)] = (st, rate)
-                                self.status.update(st)
-                                self.last_request_at = time.time()
-                                rate.clear()            # the previous request's samples must not leak into this one
-                                break
+                                if not send_ping and not self._vision_quiescing:
+                                    self.status["queued"] -= 1
+                                    queued_counted = False
+                                    self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
+                                    self._terminal_event_locked(request_id, "admitted")
+                                    st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                              generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                              max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                    self.live_reqs[id(st)] = (st, rate)
+                                    self.status.update(st)
+                                    self.last_request_at = time.time()
+                                    rate.clear()            # the previous request's samples must not leak into this one
+                                    break
+                            if send_ping:
+                                yield "ping", None
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
