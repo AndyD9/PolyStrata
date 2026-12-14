@@ -4428,6 +4428,67 @@ class StrataEngine:
         arg = "" if not name else (f"{name} unlink=1" if unlink else name)
         return self.session_file("unpin", arg)
 
+    def flush_cache(self, timeout_ms: int = 2500) -> dict:
+        """Persist completed conversations resident in VRAM/RAM to disk and drain async writers.
+
+        Works in both solo and `--batch` modes; actively decoding `--batch` slots are skipped by
+        the engine rather than interrupted. Older engines without `cache_flush=1` in INFO return
+        `status="unsupported"` cleanly.
+        """
+        if not self.alive():
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+        if not int((self.info or {}).get("cache_flush") or 0):
+            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+        budget_ms = max(100, min(30000, int(timeout_ms)))
+        with self._exclusive_control():
+            return self._flush_cache(budget_ms)
+
+    def _flush_cache(self, timeout_ms: int) -> dict:
+        if not self.alive():
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+        wlock = getattr(self, "wlock", None)
+        try:
+            with (wlock if wlock is not None else contextlib.nullcontext()):
+                self.proc.stdin.write(f"FLUSH_CACHE timeout_ms={int(timeout_ms)}\n")
+                self.proc.stdin.flush()
+        except OSError:
+            raise self._engine_died() from None
+        deadline = time.monotonic() + (timeout_ms / 1000.0) + 5.0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise self._silent(f"the engine did not answer FLUSH_CACHE within {timeout_ms} ms")
+            try:
+                line = self.lines.get(timeout=min(left, 1.0))
+            except queue.Empty:
+                if not self.alive():
+                    raise self._engine_died() from None
+                continue
+            if line is None:
+                raise self._engine_died()
+            text = line.strip()
+            if text.startswith("ERR"):
+                self._raise_if_fatal_gpu(text)
+                raise ValueError(text[4:].strip() or "the engine refused FLUSH_CACHE")
+            if text.startswith("FLUSHED "):
+                parts = text.split()
+                if len(parts) != 5:
+                    raise EngineDied(f"the engine answered FLUSH_CACHE with malformed {text[:120]!r}")
+                try:
+                    flushed = int(parts[1])
+                    skipped = int(parts[2])
+                    timed_out = int(parts[3]) != 0
+                    ms = float(parts[4])
+                except ValueError:
+                    raise EngineDied(f"the engine answered FLUSH_CACHE with malformed {text[:120]!r}") from None
+                return {
+                    "status": "partial" if timed_out else "ok",
+                    "flushed": flushed,
+                    "skipped": skipped,
+                    "timed_out": timed_out,
+                    "ms": round(ms, 1),
+                }
+
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions and named host-RAM pins (`SAVE`, `RESTORE`, `PIN`, `PIN_CUR`, `PIN_LOAD`, `UNPIN`)."""
         send, want = {"save": ("SAVE", "SAVED"), "restore": ("RESTORE", "RESTORED"),
@@ -8121,6 +8182,68 @@ class Service:
                 self.engine._ctl_held = False
                 ctl.release()
             self.fifo.release()
+
+    def flush_cache(self, timeout_ms: int = 2500) -> dict:
+        """POST /v1/cache/flush: flush completed VRAM/RAM conversations and async prefix/conv
+        disk writers within `timeout_ms`. Never interrupts active inference; skips active slots."""
+        budget_ms = max(100, min(30000, int(timeout_ms)))
+        t0 = time.perf_counter()
+        if not self.loaded():
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+        engines = getattr(self.engine, "engines", None)
+        if engines is not None:
+            total_flushed, total_skipped, timed_out = 0, 0, False
+            any_supported = False
+            for eng in engines:
+                if not hasattr(eng, "flush_cache"):
+                    continue
+                rem = max(100, budget_ms - int((time.perf_counter() - t0) * 1000.0))
+                res = eng.flush_cache(rem)
+                if res.get("status") != "unsupported":
+                    any_supported = True
+                total_flushed += int(res.get("flushed") or 0)
+                total_skipped += int(res.get("skipped") or 0)
+                timed_out = timed_out or bool(res.get("timed_out"))
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if not any_supported:
+                return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": ms}
+            return {
+                "status": "partial" if timed_out else "ok",
+                "flushed": total_flushed,
+                "skipped": total_skipped,
+                "timed_out": timed_out,
+                "ms": ms,
+            }
+        if not hasattr(self.engine, "flush_cache"):
+            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+        is_batch = bool(getattr(self.engine, "batch", 0))
+        wait_s = max(0.05, min(budget_ms / 1000.0, 2.0))
+        if not is_batch:
+            if not self.fifo.acquire(timeout=wait_s):
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms}
+            try:
+                if not self.loaded():
+                    return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+                rem = max(100, budget_ms - int((time.perf_counter() - t0) * 1000.0))
+                return self.engine.flush_cache(rem)
+            finally:
+                self.fifo.release()
+        ctl = getattr(self.engine, "ctl", None)
+        if ctl is not None and not ctl.acquire(timeout=wait_s):
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms}
+        if ctl is not None:
+            self.engine._ctl_held = True
+        try:
+            if not self.loaded():
+                return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            rem = max(100, budget_ms - int((time.perf_counter() - t0) * 1000.0))
+            return self.engine.flush_cache(rem)
+        finally:
+            if ctl is not None:
+                self.engine._ctl_held = False
+                ctl.release()
 
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
@@ -11953,6 +12076,21 @@ def make_handler(svc: Service):
                         raise ValueError("device needs an explicit reserve_mib to free")
                     try:
                         self._json(200, svc.vram(r, d))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/cache/flush":
+                    if not self._own_page("cached conversations can be flushed"):
+                        return
+                    raw_timeout = req.get("timeout_ms")
+                    if raw_timeout is None:
+                        timeout_ms = 2500
+                    elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout < 100 or raw_timeout > 30000:
+                        raise ValueError("timeout_ms: a whole number of milliseconds in 100..30000")
+                    else:
+                        timeout_ms = raw_timeout
+                    try:
+                        self._json(200, svc.flush_cache(timeout_ms=timeout_ms))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return

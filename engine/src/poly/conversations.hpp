@@ -1390,6 +1390,132 @@ public:
         return evictions_;
     }
 
+    struct FlushResult {
+        size_t flushed = 0;
+        size_t skipped = 0;
+        bool timed_out = false;
+    };
+
+    /// Persist completed conversations currently resident in VRAM (`cur_`) and RAM (`parked`) to the
+    /// opt-in `POLYCNV1` disk cache without evicting or mutating live state. Most recently used
+    /// conversations are saved first so bounded shutdown flushes keep the hottest sessions.
+    FlushResult flush_to_disk(int64_t timeout_ms = 0) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_disk_convs_locked();
+        FlushResult out;
+        if (!o_.spill_disk_conv && !o_.spill_disk_conv_direct) return out;
+        const bool has_deadline = timeout_ms > 0;
+        const Clock::time_point deadline =
+            has_deadline ? (Clock::now() + std::chrono::milliseconds(timeout_ms)) : Clock::time_point{};
+        const auto expired = [&]() { return has_deadline && Clock::now() >= deadline; };
+
+        const int64_t min_tok = std::max<int64_t>(o_.park_min, 1);
+        // 1. Current VRAM conversation (`cur_`, bound on sequence 0).
+        {
+            const Slot& s = cur();
+            const int64_t n = len(s);
+            if (n >= min_tok) {
+                if (expired()) {
+                    out.timed_out = true;
+                    ++out.skipped;
+                } else if (spill_current_for_flush_sync(s)) {
+                    ++out.flushed;
+                } else {
+                    ++out.skipped;
+                }
+            }
+        }
+
+        // 2. Parked RAM conversations, ordered most-recently-used first.
+        std::vector<size_t> parked_idxs;
+        parked_idxs.reserve(slots_.size());
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i != cur_ && len(slots_[i]) >= min_tok) parked_idxs.push_back(i);
+        }
+        std::sort(parked_idxs.begin(), parked_idxs.end(),
+                  [&](size_t a, size_t b) { return slots_[a].stamp > slots_[b].stamp; });
+        for (size_t idx : parked_idxs) {
+            if (expired()) {
+                out.timed_out = true;
+                ++out.skipped;
+                continue;
+            }
+            if (spill_slot_to_disk(idx, /*sync_heap=*/true, /*nonblocking_io=*/false)) {
+                ++out.flushed;
+            } else {
+                ++out.skipped;
+            }
+        }
+        return out;
+    }
+
+    /// Persist a completed, idle `--batch` sequence currently bound on `e_` (e.g. sequence `b + 1`)
+    /// directly to `POLYCNV1` without mutating `cur_` or VRAM state.
+    bool flush_bound_sequence_to_disk(const std::vector<int32_t>& tokens) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_disk_convs_locked();
+        if (!o_.spill_disk_conv_direct) return false;
+        const int64_t end = (int64_t) tokens.size();
+        const int64_t min_tok = std::max<int64_t>(o_.park_min, 1);
+        if (end < min_tok) return false;
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() != end) return false;
+        }
+        for (int32_t t : tokens)
+            if (t < 0) return false;
+
+        const size_t row = e_.row_bytes(), state = e_.state_bytes();
+        if constexpr (detail::HasPrepareSaveRows<E>::value) {
+            if (row > 0 && !e_.prepare_save_rows(end)) return false;
+        }
+        std::vector<ConvRowSegDesc> segs;
+        uint64_t total_row_count = 0;
+        if (row > 0) {
+            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
+            for (int64_t f = 0; f < end; f += per) {
+                const int64_t m = std::min(per, end - f);
+                segs.push_back({f, m, m});
+                total_row_count += (uint64_t) m;
+            }
+        }
+        if (segs.size() > kConvMaxRowSegs) return false;
+
+        std::vector<uint8_t> end_state(state);
+        if (state > 0) e_.save_state(end_state.data());
+        std::vector<int64_t> mark_pos{end};
+
+        const ConvSavedHeader head{row, state, (uint64_t) end, (uint64_t) end, 1, (uint64_t) segs.size()};
+        const uint64_t body_bytes = sizeof(ConvSavedHeader) + (uint64_t) end * 4 + (8 + state) +
+                                    (uint64_t) segs.size() * sizeof(ConvRowSegDesc) + total_row_count * row;
+        const auto stream_body = [&](const std::function<bool(const void*, size_t)>& put) -> bool {
+            if (!put(&head, sizeof(head))) return false;
+            if (!put(tokens.data(), tokens.size() * sizeof(int32_t))) return false;
+            if (!put(&end, sizeof(end))) return false;
+            if (state > 0 && !put(end_state.data(), state)) return false;
+            for (const ConvRowSegDesc& d : segs)
+                if (!put(&d, sizeof(d))) return false;
+            if (row > 0) {
+                const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
+                const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
+                if (!buf) return false;
+                for (int64_t f = 0; f < end; f += per) {
+                    const int64_t m = std::min(per, end - f);
+                    e_.save_rows(f, m, buf.get());
+                    if (!put(buf.get(), (size_t) m * row)) return false;
+                }
+            }
+            return true;
+        };
+        const std::vector<std::string> prot;
+        const DiskConvSpillOutcome res = o_.spill_disk_conv_direct(head, body_bytes, tokens, stream_body, prot);
+        erase_pruned_disk_convs_locked(res.pruned_fnames);
+        if (res.status == DiskConvSpillStatus::skipped) return false;
+        upsert_disk_conv_locked(res.key, tokens, end, std::move(mark_pos), res.path_utf8,
+                                res.status == DiskConvSpillStatus::queued);
+        ++disk_spills_;
+        return true;
+    }
+
 #if STRATA_POLY_HAVE_DISK_STORE
     bool disk_enabled() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -2356,6 +2482,119 @@ private:
         erase_pruned_disk_convs_locked(res.pruned_fnames);
         if (res.status == DiskConvSpillStatus::skipped) return false;
         upsert_disk_conv_locked(res.key, std::move(tokens), std::min(s.prompt, end), std::move(mark_pos), res.path_utf8,
+                                res.status == DiskConvSpillStatus::queued);
+        ++disk_spills_;
+        return true;
+    }
+
+    // Read-only flush of VRAM `cur_`: preserves existing checkpoints and captures an end-of-sequence
+    // checkpoint on the fly when `e_.pos() == len(s)` (falling back to the last checkpoint otherwise).
+    bool spill_current_for_flush_sync(const Slot& s) {
+        if (!o_.spill_disk_conv_direct) return false;
+        const int64_t n = len(s);
+        const int64_t min_tok = std::max<int64_t>(o_.park_min, 1);
+        if (n < min_tok) return false;
+        if (at_end(s)) {
+            const int64_t from = saved(s);
+            if constexpr (detail::HasPrepareSaveRows<E>::value) {
+                if (from < n && e_.row_bytes() > 0 && !e_.prepare_save_rows(n)) return false;
+            }
+            return spill_current_to_disk_sync(s, n);
+        }
+        bool eng_at_n = true;
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            eng_at_n = (e_.pos() == n);
+        }
+        if (!eng_at_n) {
+            if (s.marks.empty()) return false;
+            const int64_t end = s.marks.back().pos;
+            if (end < min_tok) return false;
+            const int64_t from = saved(s);
+            if constexpr (detail::HasPrepareSaveRows<E>::value) {
+                if (from < end && e_.row_bytes() > 0 && !e_.prepare_save_rows(end)) return false;
+            }
+            return spill_current_to_disk_sync(s, end);
+        }
+        for (int64_t i = 0; i < n; ++i)
+            if (s.seq[(size_t) i] < 0) return false;
+        const size_t row = e_.row_bytes(), state = e_.state_bytes();
+        const int64_t from = saved(s);
+        if (from > n) return false;
+        if constexpr (detail::HasPrepareSaveRows<E>::value) {
+            if (from < n && row > 0 && !e_.prepare_save_rows(n)) return false;
+        }
+        auto marks = conv_marks_to_save(s);
+        if (marks.size() >= kConvMaxMarks) {
+            marks.erase(marks.begin(), marks.begin() + (std::ptrdiff_t) (marks.size() - (kConvMaxMarks - 1)));
+        }
+        std::vector<uint8_t> end_state(state);
+        if (state > 0) e_.save_state(end_state.data());
+
+        std::vector<ConvRowSegDesc> segs;
+        uint64_t total_row_count = 0;
+        if (row > 0) {
+            int64_t covered = 0;
+            for (const Rows& r : s.rows) {
+                if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
+                segs.push_back({r.first, r.count, r.keep});
+                covered += r.keep;
+                total_row_count += (uint64_t) r.count;
+            }
+            if (covered != from) return false;
+            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
+            for (int64_t f = from; f < n; f += per) {
+                const int64_t m = std::min(per, n - f);
+                segs.push_back({f, m, m});
+                total_row_count += (uint64_t) m;
+            }
+        }
+        if (segs.size() > kConvMaxRowSegs) return false;
+
+        std::vector<int32_t> tokens(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) n);
+        std::vector<int64_t> mark_pos;
+        mark_pos.reserve(marks.size() + 1);
+        for (const Checkpoint* m : marks) mark_pos.push_back(m->pos);
+        mark_pos.push_back(n);
+
+        const uint64_t n_marks = (uint64_t) mark_pos.size();
+        const ConvSavedHeader head{row, state, (uint64_t) n, (uint64_t) std::min(s.prompt, n), n_marks,
+                                   (uint64_t) segs.size()};
+        const uint64_t body_bytes = sizeof(ConvSavedHeader) + (uint64_t) n * 4 + n_marks * (8 + state) +
+                                    (uint64_t) segs.size() * sizeof(ConvRowSegDesc) + total_row_count * row;
+        const auto stream_body = [&](const std::function<bool(const void*, size_t)>& put) -> bool {
+            if (!put(&head, sizeof(head))) return false;
+            if (!put(tokens.data(), tokens.size() * sizeof(int32_t))) return false;
+            for (const Checkpoint* m : marks) {
+                const uint8_t* ptr = m->state->data();
+                if (!ptr || !put(&m->pos, sizeof(m->pos)) || !put(ptr, state)) return false;
+            }
+            if (!put(&n, sizeof(n))) return false;
+            if (state > 0 && !put(end_state.data(), state)) return false;
+            for (const ConvRowSegDesc& d : segs)
+                if (!put(&d, sizeof(d))) return false;
+            if (row > 0) {
+                for (const Rows& r : s.rows) {
+                    const uint8_t* ptr = r.blob->data();
+                    if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
+                }
+                if (from < n) {
+                    const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
+                    const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
+                    if (!buf) return false;
+                    for (int64_t f = from; f < n; f += per) {
+                        const int64_t m = std::min(per, n - f);
+                        e_.save_rows(f, m, buf.get());
+                        if (!put(buf.get(), (size_t) m * row)) return false;
+                    }
+                }
+            }
+            return true;
+        };
+        const std::vector<std::string> prot;
+        const DiskConvSpillOutcome res = o_.spill_disk_conv_direct(head, body_bytes, tokens, stream_body, prot);
+        erase_pruned_disk_convs_locked(res.pruned_fnames);
+        if (res.status == DiskConvSpillStatus::skipped) return false;
+        upsert_disk_conv_locked(res.key, std::move(tokens), std::min(s.prompt, n), std::move(mark_pos), res.path_utf8,
                                 res.status == DiskConvSpillStatus::queued);
         ++disk_spills_;
         return true;
