@@ -546,22 +546,27 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
             if (qi + 2 < 4) issue_r(qi + 2);
         }
         float y[8];
-        float amax = 0.0f, sum = 0.0f;
+        float amax = 0.0f;
 #pragma unroll
         for (int dlt = 0; dlt < 4; ++dlt) {
             const float v0 = a[dlt * 2] * inv_hc, v1 = a[dlt * 2 + 1] * inv_hc;
             y[dlt * 2] = v0, y[dlt * 2 + 1] = v1;
             if (ok) *reinterpret_cast<float2*>(mixed + (size_t) t * n_embd + d0 + dlt * 8 + 2 * q) = make_float2(v0, v1);
             amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
-            sum += v0;
-            sum += v1;
         }
         if constexpr (QUANT) {
+            // the block sum in warp_sum's order (block element dlt*8 + 2q + e paired across bit 4, 3, 2, 1, then 0),
+            // so the block is native_quantize_q8_1's bytes
+            float se[2];
 #pragma unroll
-            for (int o = 1; o < 4; o <<= 1) {
+            for (int e = 0; e < 2; ++e) se[e] = (y[e] + y[4 + e]) + (y[2 + e] + y[6 + e]);
+#pragma unroll
+            for (int o = 2; o > 0; o >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                se[0] += __shfl_xor_sync(0xffffffffu, se[0], o);
+                se[1] += __shfl_xor_sync(0xffffffffu, se[1], o);
             }
+            const float sum = se[0] + se[1];
             const float dq = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
             // this thread's codes are bytes dlt*8 + 2q + {0,1}; 32-bit word dlt*2 + (q >> 1) takes lanes q&~1 and q|1:
             // the even lane stores the words of dlt 0, 1 and the odd lane those of dlt 2, 3
