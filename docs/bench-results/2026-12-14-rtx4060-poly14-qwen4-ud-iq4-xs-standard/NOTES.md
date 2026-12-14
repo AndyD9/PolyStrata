@@ -9,6 +9,12 @@ record.
 - The driver names the GPU `NVIDIA GeForce RTX 4060`, 8 GB. The owner states it is the laptop variant of the chip in a mini
   PC. What `nvidia-smi` reports: power limit 120 W (minimum 90 W, maximum 120 W, default 120 W); the card was at 2,760 MHz
   when the run started. Clocks and power draw were not logged during the run, so throttling is not measured.
+- **`gpu_unlock` is loaded.** This card runs the third-party `gpu_unlock` kernel module (version 2.0.0, the
+  `gpu-unlock` project; its README lists the RTX 4060 as "Experimental"). It removes NVIDIA's half-rate cap on FP16, BF16 and
+  TF32 tensor-core math with FP32 accumulation, at boot, before the stock driver loads. `lsmod` shows it loaded after the run;
+  the machine had been up since 08:06 local time and the run started at 14:46 local time (13:46 UTC), with no reboot between. The module's
+  own check of the unlock was not run for this report, and its effect on these numbers was not measured: there is no run with
+  the module off, so the figures may differ on a stock card, mainly in prompt reading if it uses FP16 matrix math.
 - The GPU runs nothing else; the run started on a card with 12 MiB in use.
 
 ## Engine and run config
