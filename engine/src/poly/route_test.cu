@@ -427,9 +427,10 @@ int main() {
     bad += check_degenerate(3, 384, 6, 1.f, true, false, false, 0.f);
 #if defined(STRATA_GPU_SYCL)
     // SYCL has no rank-gated (--cache-bias-from-rank) or consensus routing yet: route_rows() refuses the first and
-    // route_rows_consensus() has no SYCL code.
+    // route_rows_consensus() has no SYCL code.  check_nan_safety() runs both, so it is skipped with them.
     (void) &check_rank_gated_consensus;
-    std::printf("rank-gated and consensus routing: no SYCL code yet, skipped\n");
+    (void) &check_nan_safety;
+    std::printf("rank-gated and consensus routing, and their NaN/inf checks: no SYCL code yet, skipped\n");
 #else
     bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 0.0f, rng);             // Qwen4 rank-gated
     bad += check_rank_gated_consensus(256, 8, 4, 2, 1.0f, 1.0f, rng);              // Qwen4 consensus (R=4)
@@ -470,8 +471,8 @@ int main() {
         std::printf("invalid shapes refused (n_used > n_expert, rank > n_used, negative rank): %s\n", a && b && c ? "ok" : "FAIL");
         bad += a && b && c ? 0 : 1;
     }
-#endif
     bad += check_nan_safety();
+#endif
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");
         return 2;
