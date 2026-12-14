@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (467)
+## Switches you can turn on (468)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -328,6 +328,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_GR_FUSED` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HYBRID_DF2` | on / off | NVIDIA and AMD | - |
+| `STRATA_POLY_INKLING_BELL_MULTI` | on / off | NVIDIA, Mac | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_LEVIATHAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_LM_HEAD_SM120` | on / off | NVIDIA | - |
 | `STRATA_POLY_LOOKUP_AIMD` | on / off | NVIDIA and AMD | - |
@@ -591,7 +592,7 @@ version made it the default.
 | `STRATA_POLY_AUTO_PROFILE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BATCH_KV_F16` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BELL` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |
-| `STRATA_POLY_BELL_MULTI` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_BELL_MULTI` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_BELL_RETAIN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_CPU_IQ8` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_DENSE_TC` | on / off | NVIDIA and AMD | - | - |
