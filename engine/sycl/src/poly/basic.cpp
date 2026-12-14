@@ -1557,6 +1557,10 @@ void route_launch(const float* logits, int n_expert, int n_used, int rows, int g
 
 }  // namespace
 
+// gate 5, Inkling 2's sigmoid: inkling.cpp, at -fp-model=precise (see there)
+void route_rows_gate5(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
+                      const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
                 int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt,
@@ -1569,6 +1573,10 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     if (rows <= 0) return;
     if (n_expert > 16 * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
         throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
+    if (gate == 5) {   // (CUDA's rank gate is gate 4's alone)
+        route_rows_gate5(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        return;
+    }
     const int r = bias_from_rank;
     if (n_expert <= 2 * WARP) route_launch<2>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
     else if (n_expert <= 4 * WARP) route_launch<4>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
