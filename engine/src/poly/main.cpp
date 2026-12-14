@@ -720,6 +720,11 @@ struct Session {
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
     }
 
+    void sync_policy_all_cached() {
+        const int tot = engine.total_experts();
+        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
+    }
+
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
@@ -736,7 +741,9 @@ struct Session {
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
-          conv_disk_stopper{conv_disk_writer} {}
+          conv_disk_stopper{conv_disk_writer} {
+        sync_policy_all_cached();
+    }
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
                                    const std::shared_ptr<ConvWriter>& cd_writer,
@@ -988,6 +995,7 @@ struct Session {
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
+            sync_policy_all_cached();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
@@ -1161,10 +1169,10 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         wide.start();
         if (max_new > 0) {
-            const int sam_burst_cap =
-                (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
-            const int aimd_cap =
-                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
+            const int burst_max = engine.max_burst_window();
+            const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
@@ -1659,6 +1667,10 @@ struct Session {
                         active_tree = nullptr;
                         --use.t;
                         most = std::min(most, use.t);
+                        if (!burst_allowed) {
+                            aimd_cap = std::min(aimd_cap, most);
+                            aimd_win = std::min(aimd_win, most);
+                        }
                         std::fprintf(stderr,
                                      "strata-poly: not enough VRAM left for a %d-token verify window: "
                                      "windows are %d tokens at most from here\n",
@@ -3711,6 +3723,7 @@ int serve(Session& ss) {
                 engine.unfreeze_experts();
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
+                ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -4059,10 +4072,12 @@ int serve(Session& ss) {
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
-                if (engine.mind_vram())
+                if (engine.mind_vram()) {
+                    ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
+                }
                 ss.maybe_shrink_host_ram(false);
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
@@ -5823,7 +5838,7 @@ int main(int argc, char** argv) {
                          "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "
                          "stochastic_mtp=%s, mtp_draw_temp_scale=%.2f)\n",
                          ss.draw_temp_scale, ss.stochastic_mtp ? "on" : "off", ss.mtp_draw_temp_scale);
-        if (want_lookup_aimd && ss.look && engine.can_burst_window())
+        if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
         int rc = 0;
