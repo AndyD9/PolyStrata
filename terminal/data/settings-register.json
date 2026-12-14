@@ -37410,12 +37410,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/inkling2.cpp",
-     "line": 3976,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/poly/engine.cpp",
      "line": 9655,
      "backend": "cuda-hip",
@@ -37429,7 +37423,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13650,
+     "line": 13626,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37455,7 +37449,7 @@
    "last_date": "2026-12-10",
    "status": "rollback",
    "owner": "",
-   "note": "0: Inkling 2's experts outside VRAM go back to the mirror path instead of the CPU doorbell",
+   "note": "0 turns off the doorbell for all requests. nopool turns it off only when the bounded read pool is active, even with multi-row routing enabled.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -344,8 +344,8 @@ The single-token doorbell keeps its own settings.
   convolution update from the previous pass.
 * Use FP16 or FP8 KV and unpruned routing without cache or consensus bias. Draft models, secondary
   expert cards, split layers, AMD and Intel Arc are outside this test. With a bounded read pool, `STRATA_POLY_BELL=nopool`
-  disables the multi-row test path. `STRATA_POLY_BELL_MULTI=0` disables it with any pool setting.
-  `STRATA_POLY_BELL=0` turns off the doorbell for all row counts.
+  turns off the doorbell for both single and parallel requests. `STRATA_POLY_BELL_MULTI=0` turns off
+  the multi-row test with or without a pool. `STRATA_POLY_BELL=0` turns off the doorbell for all requests.
 
 On a 16 GB Apple M4 with macOS 15.7.4, `poly_inkling2_bell_test` ran a small generated looped
 model (IQ3_S and IQ4_NL experts, FP16 KV, 8 or 10 of 24 experts cached). With four workers and

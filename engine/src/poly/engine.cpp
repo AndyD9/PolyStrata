@@ -13621,6 +13621,10 @@ bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& he
 #endif
 
 bool Engine::bell_on(int n) const {
+    // An explicit pool opt-out also covers bell_on(1) in picks_like_alone(),
+    // even when multi-row or model-specific doorbells are enabled.
+    const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
+    if (pool_bell && std::strcmp(pool_bell, "nopool") == 0) return false;
 #if defined(STRATA_GPU_METAL)
     if (const char* v = std::getenv("STRATA_METAL_BELL"); v && std::strcmp(v, "0") == 0) return false;
     // During multi-row step() on lower-core Macs (e.g. 16 GB M4, 7 workers), synchronous non-deferred CPU experts
@@ -13647,16 +13651,14 @@ bool Engine::bell_on(int n) const {
     return false;
 #else
     if (!bell_retain_ && started_all_cached_) return false;
-    const char* v = std::getenv("STRATA_POLY_BELL");
-    const bool bell_pool_force = v && std::strcmp(v, "pool") == 0;
-    const bool bell_pool_off = v && std::strcmp(v, "nopool") == 0;
+    const bool bell_pool_force = pool_bell && std::strcmp(pool_bell, "pool") == 0;
     const int max_rows = bell_multi_ ? std::min(kBellMaxRows, kStageRows - 1) : kCpuRows;
     // Match card_moe() even for a short prefill larger than the decode scratch.
     // Otherwise Inkling skips the router copy and moe() reads stale h_rl_ and h_x_.
     const int max_jobs = bell_multi_ ? bell_cap_jobs_ : kBellJobs;
     const bool multi_ok = (in_step_ || ecard_ || bell_multi_) && n >= 1 && n <= max_rows;
     const bool optin = bell_multi_ || bell_optin();
-    const bool pool_ok = !pool_ || ecard_ || optin || bell_pool_force || (!pool_uncached_ && !bell_pool_off);
+    const bool pool_ok = !pool_ || ecard_ || optin || bell_pool_force || !pool_uncached_;
     const bool filter_ok = !optin || (opt_.skip_weight == 0.f && opt_.route_top == 0);
     const int chunk_rows = std::max(1, kBellJobs / std::max(1, n_used_));
     const bool dual_ok = (n * n_used_ <= kBellJobs) || (h_bell2_ != nullptr && !ecard_ && n <= 2 * chunk_rows);

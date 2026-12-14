@@ -1519,6 +1519,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int e = lane + k * WARP;
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
+    } else if (gate == 5) {
+        // Match Inkling2::route_by. One ulp can change Q8_1 rounding on the next loop pass.
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP < n_expert)
+                p[k] = __fdiv_rn(1.0f, 1.0f + (float) exp(-(double) p[k]));
     } else {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
@@ -1654,7 +1660,10 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         return;
     }
     float v = mine;
-    if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
+    if (norm) {
+        if (gate == 5) v = __fdiv_rn(v, sum + 1e-20f);
+        else v /= fmaxf(sum, 6.103515625e-5f);   // ggml's floor under the gate sum
+    }
     if (escale) v *= escale[my_id];
     if (w_scale != 0.0f) v *= w_scale;
     ids[size_t(row) * n_used + lane] = my_id;

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <set>
 
@@ -23,6 +24,7 @@ struct InklingBellTestAccess {
         }
         return nullptr;
     }
+    static bool solo_bell(const Engine& e) { return e.bell_on(1); }
     static int64_t solo_replays(const Engine& e) { return e.pass_hits_; }
     static uint64_t pool_clock(const Engine& e) { return e.pool_now_; }
     static bool used_pool(const Engine& e, uint64_t before) {
@@ -48,6 +50,13 @@ struct InklingBellTestAccess {
     }
     static int occupied(const Engine& e) {
         return (int) std::count_if(e.pool_who_.begin(), e.pool_who_.end(), [](int64_t x) { return x >= 0; });
+    }
+    static void check_nopool(const Engine& e) {
+        // Zero multi-row serves alone cannot rule out step() copying GPU picks to the host.
+        if (e.bell_on(1) || e.picks_like_alone())
+            throw std::runtime_error("nopool still uses the solo doorbell for routing");
+        if (!e.step_passes_.empty())
+            throw std::runtime_error("nopool recorded a whole step with uncached experts");
     }
     static void check_prompt(const Engine& e) {
         // Exercise the generic capacity guard even though Inkling opts in only
@@ -182,6 +191,8 @@ inline Trace run(const std::string& path, KvFmt kv, int cached, int rank, bool g
     require((rank >= 0) == (deferred > 0), "unexpected deferred CPU work");
     require((rank >= 0 && expect_bell) == (def_serves > 0), "wrong deferred doorbell path");
     if (expect_bell && graphs) require(replays > 0, "no whole-step graph replay");
+    if (pool > 0 && std::strcmp(bell, "nopool") == 0) Access::check_nopool(*e);
+    if (!o.batch && rank < 0 && bell[0] == '1') require(Access::solo_bell(*e), "solo doorbell disabled");
 #if defined(STRATA_GPU_METAL)
     if (!o.batch && graphs && rank < 0 && bell[0] == '1')
         require(solo > 0, "no solo doorbell graph replay");
@@ -240,6 +251,8 @@ inline void check(const std::string& path, KvFmt kv, int cached, int rank) {
             solo[q - 1] = decode({q}, "0", nullptr, false, -1, false)[q - 1];
             compare(solo, decode({q}, "1", "1", true, -1, false), "solo-host");
         }
+        // 13c slot 2 also exercises solo decode without the Inkling multi-row opt-in.
+        if (cached == 8) compare(solo, decode({2}, "1", nullptr, true, -1, false), "default-solo-host");
         // BELL=0 must still win when the model-specific switch is explicitly set.
         const auto host = decode({1, 2, 3}, "0", "1", false, -1, false);
         compare(solo, host, "solo");
@@ -265,7 +278,10 @@ inline void check(const std::string& path, KvFmt kv, int cached, int rank) {
         const auto three = decode({1, 2, 3}, "1", "1", true, pool, enabled);
         compare(solo, three, "solo");
         compare(host, three, "host");
-        if (cached == 8) compare(two, decode({1, 2}, "nopool", "1", true, pool, false), "nopool");
+        if (cached == 8) {
+            compare(two, decode({1, 2}, "nopool", "1", true, pool, false), "nopool");
+            compare(two, decode({1, 2}, "nopool", "1", true, -1, enabled), "nopool-without-pool");
+        }
     }
 }
 

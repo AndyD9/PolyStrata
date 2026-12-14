@@ -3944,7 +3944,14 @@ void Inkling2::slots_moved() {
 void Inkling2::route_by(const float* logits, const float* bias, int* ids, float* w, float* probs) const {
     float* pick = probs + n_expert_;
     for (int e = 0; e < n_expert_; ++e) {
-        probs[e] = 1.f / (1.f + std::exp(-logits[e]));
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        const float ex = std::exp(-logits[e]);
+#else
+        // Host and device expf can each differ by an ulp. Round the double
+        // exponential to float before adding 1, as in CUDA/HIP gate 5.
+        const float ex = (float) std::exp(-(double) logits[e]);
+#endif
+        probs[e] = 1.f / (1.f + ex);
         pick[e] = probs[e] + bias[e];
     }
     float sum = 0.f;
@@ -3974,8 +3981,6 @@ bool Inkling2::bell_on(int n) const {
     if (opt_.tail_skip > 0 || opt_.skip_weight > 0.f || opt_.route_top > 0 ||
         opt_.gpu_skip_weight > 0.f || opt_.gpu_route_top > 0 ||
         opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f) return false;
-    const char* bell = std::getenv("STRATA_POLY_BELL");
-    if (pool_ && bell && std::strcmp(bell, "nopool") == 0) return false;
     // The generic Metal merge adds to fo_ only. A looped step needs the
     // previous pass's f_conv and per-sequence state when deferring.
 #if defined(STRATA_GPU_METAL)
@@ -3998,6 +4003,9 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     // Use the same sigmoid for opt-in solo and step(), including card picks
     // handed to the host. Metal's gate 5 follows route_by's normalization.
     if (inkling_bell_multi_ && !all_cached() && (n == 1 || in_step_)) gate = 5;
+#elif !defined(STRATA_GPU_SYCL)
+    // Solo decode and picks_like_alone() must agree even without the multi-row opt-in.
+    if (!all_cached() && (n == 1 || in_step_ || windowed_)) gate = 5;
 #endif
     route_rows_card(n, gate, 1.f, bias, nullptr, true, w_scale_, ids, w);
     return true;
