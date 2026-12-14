@@ -2843,7 +2843,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3946,6 +3946,109 @@ int serve(Session& ss) {
                 }
             }
             std::printf("UNPINNED %lld %zu\n", (long long) ss.kept.pinned_tokens(), ss.kept.pinned_bytes());
+            std::fflush(stdout);
+            continue;
+        }
+        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
+        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
+        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // Never touches actively decoding `--batch` slots (skips them).
+        if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
+            line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
+            const Clock::time_point t0 = Clock::now();
+            int64_t timeout_ms = 2500;
+            const size_t sp = line.find(' ');
+            if (sp != std::string::npos) {
+                const std::string opt = line.substr(sp + 1);
+                if (opt.rfind("timeout_ms=", 0) == 0) {
+                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                    timeout_ms = parsed > 0 ? parsed : 2500;
+                }
+            }
+            const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
+            const auto remaining_ms = [&]() -> int64_t {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+                return left > 0 ? left : 0;
+            };
+            size_t total_flushed = 0, total_skipped = 0;
+            bool timed_out = false;
+            bool has_disk_store = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            has_disk_store = ss.kept.disk_enabled();
+#endif
+            const bool has_conv_disk = !ss.conv_cache_dir.empty() || has_disk_store;
+            int64_t batch_min_tok = std::max<int64_t>(ss.flags.o.park_min, 1);
+            if (has_disk_store) {
+                const int64_t disk_min = std::max<int64_t>(ss.flags.o.disk_min_tokens, 1);
+                batch_min_tok = ss.conv_cache_dir.empty() ? disk_min : std::min(batch_min_tok, disk_min);
+            }
+            bool skip_cur = false;
+            // 1. Flush completed, idle `--batch` VRAM slots (1..batch); never touch active slots.
+            if (!slots.empty() && has_conv_disk) {
+                for (size_t b = 0; b < slots.size(); ++b) {
+                    const Slot& sl = slots[b];
+                    if (sl.active) {
+                        ++total_skipped;
+                        continue;
+                    }
+                    if (sl.held.empty() || sl.yielded_unread > 0 || (int64_t) sl.held.size() < batch_min_tok) continue;
+                    if (remaining_ms() <= 0) {
+                        timed_out = true;
+                        ++total_skipped;
+                        continue;
+                    }
+                    bool ok = false;
+                    try {
+                        engine.bind((int) b + 1);
+                        ok = ss.kept.flush_bound_sequence_to_disk(sl.held);
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        ok = false;
+                    }
+                    bind0();
+                    if (ok) {
+                        ++total_flushed;
+                        if (!skip_cur && ss.kept.current_is_prefix_of(sl.held)) skip_cur = true;
+                    } else {
+                        ++total_skipped;
+                    }
+                }
+            }
+            // 2. Flush VRAM `seq 0` (`cur_`, unless already covered as a prefix of a flushed batch slot)
+            //    and RAM `parked` conversations in `ss.kept`.
+            if (has_conv_disk) {
+                if (!slots.empty()) bind0();
+                try {
+                    const int64_t rem = remaining_ms();
+                    if (rem <= 0) {
+                        timed_out = true;
+                    } else {
+                        const auto fr = ss.kept.flush_to_disk(rem, skip_cur, /*drain_disk_tier=*/false);
+                        total_flushed += fr.flushed;
+                        total_skipped += fr.skipped;
+                        timed_out = timed_out || fr.timed_out;
+                    }
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    ++total_skipped;
+                }
+            }
+            // 3. Drain in-flight async conversation and shared-prefix disk writers within remaining budget.
+            if (ss.conv_disk_writer) {
+                if (!ss.conv_disk_writer->flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+            if (!ss.shared_prefix_dir.empty()) {
+                if (!ss.shared_prefix_writer.flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+                ss.drain_completed_prefix_saves();
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (ss.kept.disk_enabled()) {
+                if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+#endif
+            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
             std::fflush(stdout);
             continue;
         }

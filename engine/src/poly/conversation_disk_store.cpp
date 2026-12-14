@@ -2759,6 +2759,14 @@ void DiskConversationStore::flush(const std::function<void()>& waiting) {
     }
 }
 
+bool DiskConversationStore::flush_for(std::chrono::milliseconds timeout) {
+    if (!open_.load(std::memory_order_acquire)) return true;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (queue_.empty() && !busy_) return true;
+    if (timeout.count() <= 0) return false;
+    return idle_.wait_for(lk, timeout, [&] { return queue_.empty() && !busy_; });
+}
+
 DiskStoreStats DiskConversationStore::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     DiskStoreStats s = stats_;

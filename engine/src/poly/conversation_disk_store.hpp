@@ -24,6 +24,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -284,6 +285,9 @@ public:
 
     /// Wait until all queued async writes complete and release their snapshot RAM.
     void flush(const std::function<void()>& waiting = {});
+
+    /// Wait up to `timeout` until all queued async writes complete. Returns true if drained.
+    bool flush_for(std::chrono::milliseconds timeout);
 
     uint64_t queued_bytes() const;
     DiskStoreStats stats() const;
