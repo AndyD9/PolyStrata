@@ -5025,6 +5025,265 @@ void same_session_eviction_and_supersede_cases() {
     }
 }
 
+void disk_lazy_named_pins() {
+    namespace fs = std::filesystem;
+    using DiskPrefixLoad = strata::poly::DiskPrefixLoad;
+    using PinDiskInfo = Conversations<Fake>::PinDiskInfo;
+
+    const auto pid_tag = std::to_string(
+        (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmp_dir = fs::temp_directory_path() / ("strata_poly_disk_pin_test_" + pid_tag);
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
+    auto fnv_update = [](uint64_t& h, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+    };
+    auto write_saved_pin = [&](Chat& src, uint64_t binds, const fs::path& out_path) -> uint64_t {
+        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return 0;
+        uint64_t h = 14695981039346656037ull;
+        auto put = [&](const void* p, size_t n) {
+            out.write(reinterpret_cast<const char*>(p), (std::streamsize) n);
+            fnv_update(h, p, n);
+            return out.good();
+        };
+        if (!put(kMagic, sizeof kMagic) || !put(&binds, 8)) return 0;
+        if (!src.kept.save(1024, put)) return 0;
+        out.write(reinterpret_cast<const char*>(&h), 8);
+        out.close();
+        std::error_code sz_ec;
+        return out.good() ? fs::file_size(out_path, sz_ec) : 0;
+    };
+    auto make_loader = [&](uint64_t want_binds, int* calls = nullptr, bool* force_memory = nullptr) {
+        return [=](const std::string& path, const strata::poly::PrefixStreamLoader& load) -> DiskPrefixLoad {
+            if (calls) ++(*calls);
+            if (force_memory && *force_memory) return DiskPrefixLoad::memory;
+            std::error_code e;
+            const fs::path p(path);
+            const uint64_t total = fs::file_size(p, e);
+            if (e || total < 24) return DiskPrefixLoad::corrupt;
+            std::ifstream in(p, std::ios::binary);
+            if (!in.is_open()) return DiskPrefixLoad::corrupt;
+            uint64_t h = 14695981039346656037ull;
+            auto get = [&](void* dst, size_t n) {
+                in.read(reinterpret_cast<char*>(dst), (std::streamsize) n);
+                if ((size_t) in.gcount() != n) return false;
+                fnv_update(h, dst, n);
+                return true;
+            };
+            char magic[8];
+            uint64_t bound = 0;
+            if (!get(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) return DiskPrefixLoad::corrupt;
+            if (!get(&bound, 8) || bound != want_binds) return DiskPrefixLoad::corrupt;
+            const Restored r = load(total - 24, Fake::ctx, 1024, get);
+            if (r == Restored::memory) return DiskPrefixLoad::memory;
+            uint64_t want = 0;
+            if (r != Restored::ok) return DiskPrefixLoad::corrupt;
+            in.read(reinterpret_cast<char*>(&want), 8);
+            return ((size_t) in.gcount() == 8 && want == h) ? DiskPrefixLoad::ok : DiskPrefixLoad::corrupt;
+        };
+    };
+
+    const uint64_t kBinds = 0x55AA123456789ABFull;
+    const std::vector<int32_t> meta_low = text(810, 600);
+    const std::vector<int32_t> meta_high = text(820, 620);
+    const std::vector<int32_t> meta_xhigh = text(830, 640);
+
+    const fs::path f_high = tmp_dir / "linger-meta-high.bin";
+    const fs::path f_xhigh = tmp_dir / "linger-meta-xhigh.bin";
+    {
+        Chat p1(options(0, 0));
+        std::vector<int32_t> a = meta_high;
+        p1.ask(a, 0);
+        check(write_saved_pin(p1, kBinds, f_high) > 0, "disk pin test: wrote meta-high .bin");
+        Chat p2(options(0, 0));
+        std::vector<int32_t> b = meta_xhigh;
+        p2.ask(b, 0);
+        check(write_saved_pin(p2, kBinds, f_xhigh) > 0, "disk pin test: wrote meta-xhigh .bin");
+    }
+
+    // 1. Coexistence of RAM pin (low) + SSD-only lazy disk pins (high, xhigh): 0 extra RAM for disk pins,
+    //    on-demand SSD streaming keeps disk pins disk_lazy=true (0 permanent RAM retention), and tight pin_mib
+    //    never evicts disk_lazy entries.
+    int disk_loads = 0;
+    bool deny_mem = false;
+    CacheOptions o = options(64, 2);
+    o.pin_mib = 1;   // tight RAM pin budget; disk pins hold 0 RAM bytes and must never be evicted
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 4;
+    o.auto_prefix_min = 256;
+    o.load_disk_pin = make_loader(kBinds, &disk_loads, &deny_mem);
+    Chat c(o);
+
+    std::vector<int32_t> low_in = meta_low;
+    c.ask(low_in, 0);
+    check(c.kept.pin_current("linger-meta", /*resident=*/true) == Restored::ok, "disk pin: RAM low pin captured");
+    const size_t ram_bytes_after_low = c.kept.pinned_bytes();
+    check(ram_bytes_after_low > 0 && c.kept.pinned_ram_blobs("linger-meta") > 0, "disk pin: low pin holds RAM bytes");
+
+    const uint64_t high_sz = fs::file_size(f_high, ec);
+    const uint64_t xhigh_sz = fs::file_size(f_xhigh, ec);
+    check(c.kept.register_disk_pin("linger-meta-high", meta_high, f_high.string(), high_sz, 1001, true),
+          "disk pin: register high lazy disk pin");
+    check(c.kept.register_disk_pin("linger-meta-xhigh", meta_xhigh, f_xhigh.string(), xhigh_sz, 1002, true),
+          "disk pin: register xhigh lazy disk pin");
+
+    check(c.kept.pinned_count() == 3 && c.kept.pinned_disk_lazy_count() == 2,
+          "disk pin: 1 RAM pin + 2 lazy disk pins coexist");
+    check(c.kept.pinned_bytes() == ram_bytes_after_low &&
+              c.kept.pinned_bytes("linger-meta-high") == 0 &&
+              c.kept.pinned_bytes("linger-meta-xhigh") == 0 &&
+              c.kept.pinned_ram_blobs("linger-meta-high") == 0 &&
+              c.kept.pinned_ram_blobs("linger-meta-xhigh") == 0,
+          "disk pin: adding disk pins adds 0 RAM bytes");
+    c.kept.release();   // must not dereference null state blobs in disk_lazy pins
+    check(disk_loads == 0, "disk pin: 0 SSD reads before matching request");
+
+    // Normal low request hits RAM pin with 0 SSD reads.
+    std::vector<int32_t> q_low = meta_low + text(840, 20);
+    check(c.ask(q_low) == (int64_t) meta_low.size() && disk_loads == 0,
+          "disk pin: low request hits RAM pin with 0 SSD reads");
+
+    // Cold xhigh request streams from SSD, hits full 640-token prefix, and keeps pin disk_lazy (0 permanent RAM growth).
+    std::vector<int32_t> q_xhigh = meta_xhigh + text(841, 30);
+    check(c.kept.max_reach(q_xhigh) == (int64_t) meta_xhigh.size(), "disk pin: max_reach sees lazy xhigh pin");
+    const int64_t read_before = c.e.read;
+    check(c.ask(q_xhigh, 2, -1, (int64_t) meta_xhigh.size(), false) == (int64_t) meta_xhigh.size(),
+          "disk pin: cold xhigh request resumes from SSD pin");
+    check(c.e.read - read_before == 30 + 2, "disk pin: only suffix + reply read after SSD pin restore");
+    check(disk_loads == 1 && c.kept.pinned_disk_lazy_count() == 2 &&
+              c.kept.pinned_bytes() == ram_bytes_after_low &&
+              c.kept.pinned_bytes("linger-meta-xhigh") == 0,
+          "disk pin: SSD restore retains 0 permanent RAM on pinned_");
+
+    // pin_auto_prefix recognizes disk_lazy explicit pin and does NOT duplicate it into auto_prefixes_.
+    bool cap_new = true, matched_exp = false;
+    check(c.kept.pin_auto_prefix((int64_t) meta_xhigh.size(), &cap_new, nullptr, &matched_exp) == Restored::ok &&
+              matched_exp && !cap_new && c.kept.auto_prefix_count() == 0,
+          "disk pin: pin_auto_prefix recognizes disk_lazy explicit pin");
+
+    // Turn 2 of the same xhigh conversation hits cur_ in VRAM with 0 additional SSD reads!
+    std::vector<int32_t> q_xhigh_t2 = q_xhigh + text(842, 15);
+    check(c.ask(q_xhigh_t2) > (int64_t) meta_xhigh.size() && disk_loads == 1,
+          "disk pin: turn 2 hits cur_ with 0 extra SSD reads");
+
+    // Switching to high loads high from SSD once; pin_bytes still unchanged.
+    std::vector<int32_t> q_high = meta_high + text(843, 25);
+    check(c.ask(q_high) == (int64_t) meta_high.size() && disk_loads == 2 &&
+              c.kept.pinned_bytes() == ram_bytes_after_low,
+          "disk pin: high request loads from SSD with 0 pinned RAM growth");
+
+    // 2. Exact match resume(ids, allow_exact=true) & max_reach(ids, allow_exact=true) for prefill_only re-warmup vs
+    //    allow_exact=false for normal gen, plus disk_verified promotion after CRC-verified restore.
+    c.kept.drop();
+    c.e.reset();
+    check(c.kept.max_reach(meta_xhigh, /*allow_exact=*/false) == 0,
+          "disk pin: normal max_reach does not exact-match single-mark disk pin");
+    check(c.kept.max_reach(meta_xhigh, /*allow_exact=*/true) == (int64_t) meta_xhigh.size(),
+          "disk pin: prefill_only max_reach(allow_exact=true) sees exact disk pin");
+    check(c.kept.pinned_disk_path("linger-meta-xhigh") == f_xhigh.string(),
+          "disk pin: pinned_disk_path returns recorded backing file");
+    check(c.kept.resume(meta_xhigh, /*allow_exact=*/false) == 0 && disk_loads == 2,
+          "disk pin: normal resume leaves last token unread (does not exact-match single-mark disk pin)");
+    // Re-register with disk_verified=false (as startup header-only indexing does), verify restore promotes it to true.
+    check(c.kept.register_disk_pin("linger-meta-xhigh", meta_xhigh, f_xhigh.string(), xhigh_sz, 1002,
+                                   /*disk_verified=*/false),
+          "disk pin: register header-only unverified disk pin");
+    check(c.kept.resume(meta_xhigh, /*allow_exact=*/true) == (int64_t) meta_xhigh.size() && disk_loads == 3,
+          "disk pin: prefill_only resume(allow_exact=true) hits exact full-length disk pin");
+    PinDiskInfo matched_disk;
+    check(c.kept.match_pinned_current("linger-meta-xhigh", &matched_disk) &&
+              matched_disk.verified && matched_disk.path == f_xhigh.string() && matched_disk.size == xhigh_sz,
+          "disk pin: CRC-verified restore promotes disk_verified to true");
+
+    // 3. Dehydrating an existing RAM pin releases its RAM blobs immediately while keeping lazy SSD index.
+    check(c.kept.dehydrate_pinned("linger-meta", f_high.string(), high_sz, 2002, true),
+          "disk pin: dehydrate_pinned converts RAM pin to lazy disk pin");
+    check(c.kept.pinned_bytes() == 0 && c.kept.pinned_ram_blobs("linger-meta") == 0,
+          "disk pin: dehydrate_pinned frees all RAM bytes immediately");
+    // Assigning f_high to linger-meta cleared the duplicate lazy entry linger-meta-high.
+    check(c.kept.pinned_tokens("linger-meta-high") == 0,
+          "disk pin: duplicate disk path claim cleared on older lazy pin");
+
+    // 4. Transient memory refusal preserves lazy disk pin; corrupt checksum resets engine cleanly and drops pin.
+    c.kept.drop();
+    c.e.reset();
+    deny_mem = true;
+    std::vector<int32_t> q_oom = meta_xhigh + text(844, 10);
+    check(c.kept.resume(q_oom) == 0 && c.kept.pinned_tokens("linger-meta-xhigh") == (int64_t) meta_xhigh.size(),
+          "disk pin: transient memory error preserves lazy disk pin entry");
+    deny_mem = false;
+
+    // Corrupt last byte (checksum) of f_xhigh on disk -> resume resets engine cleanly (returns 0) and erases corrupt pin.
+    {
+        std::fstream corrupt(f_xhigh, std::ios::in | std::ios::out | std::ios::binary);
+        corrupt.seekp(-1, std::ios::end);
+        char b = 0;
+        corrupt.read(&b, 1);
+        corrupt.seekp(-1, std::ios::end);
+        b ^= 0x5A;
+        corrupt.write(&b, 1);
+    }
+    check(c.kept.resume(q_oom) == 0 && c.e.at == 0 && c.kept.pinned_tokens("linger-meta-xhigh") == 0,
+          "disk pin: corrupt checksum resets engine cleanly and erases broken lazy pin");
+
+    // 5. invalidate_pinned_disk_path removes a disk_lazy entry whose backing file was unlinked.
+    c.kept.invalidate_pinned_disk_path(f_high.string());
+    check(c.kept.pinned_tokens("linger-meta") == 0 && c.kept.pinned_disk_lazy_count() == 0,
+          "disk pin: invalidate_pinned_disk_path removes unlinked disk_lazy pin");
+
+    // 6. --prompt-cache 0 (checkpoints=0): restore_disk_pin retains 0 checkpoints in RAM (neither in pinned_ nor cur_).
+    {
+        CacheOptions zero_cp = options(0, 0);
+        zero_cp.checkpoints = 0;
+        zero_cp.load_disk_pin = make_loader(kBinds);
+        Chat zc(zero_cp);
+        check(zc.kept.register_disk_pin("zero-cp", meta_high, f_high.string(), high_sz, 3003, false),
+              "disk pin zero-cp: register");
+        std::vector<int32_t> qz = meta_high + text(845, 8);
+        check(zc.ask(qz, 2) == (int64_t) meta_high.size(), "disk pin zero-cp: restores from SSD");
+        zc.kept.unpin_named("zero-cp");
+        // If restore_disk_pin had retained a checkpoint in cur_ at meta_high.size(), a diverging branch sharing
+        // meta_high would reach meta_high.size(); with checkpoints=0, cur_ holds 0 checkpoints so max_reach is 0.
+        std::vector<int32_t> branch = meta_high + text(849, 8);
+        check(zc.kept.max_reach(branch) == 0 && zc.kept.parked_bytes() == 0 && zc.kept.pinned_bytes() == 0,
+              "disk pin zero-cp: retains 0 checkpoint bytes in cur_ or pinned_");
+    }
+
+    // 7. Engine/GPU exception escaping loader propagates cleanly (never swallowed as corrupt) and clears cur_.
+    {
+        struct SyntheticGpuFailure : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
+        CacheOptions exc_o = options(64, 2);
+        exc_o.load_disk_pin = [](const std::string&, const strata::poly::PrefixStreamLoader&) -> DiskPrefixLoad {
+            throw SyntheticGpuFailure("simulated BasinKvBlockLost");
+        };
+        Chat ec_chat(exc_o);
+        check(ec_chat.kept.register_disk_pin("exc-pin", meta_high, f_high.string(), high_sz, 4004, true),
+              "disk pin exc: register");
+        bool caught_gpu = false;
+        try {
+            std::vector<int32_t> qx = meta_high + text(846, 5);
+            (void) ec_chat.kept.resume(qx);
+        } catch (const SyntheticGpuFailure&) {
+            caught_gpu = true;
+        }
+        check(caught_gpu, "disk pin exc: engine/GPU exception propagates to caller");
+        check(ec_chat.kept.pinned_tokens("exc-pin") == (int64_t) meta_high.size(),
+              "disk pin exc: lazy pin entry preserved after propagated engine error");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -5054,6 +5313,7 @@ int main() {
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
     pin_current_idempotent_and_resident_transitions();
+    disk_lazy_named_pins();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

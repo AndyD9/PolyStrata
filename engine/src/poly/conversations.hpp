@@ -135,6 +135,9 @@ struct CacheOptions {
     /// Optional lazy disk-backed auto-prefix loader: given `path`, verifies header/binds, streams body into `load()`,
     /// verifies trailing checksum, and returns DiskPrefixLoad::ok only when intact.
     std::function<DiskPrefixLoad(const std::string& path, const PrefixStreamLoader& load)> load_disk_prefix;
+    /// Optional lazy disk-backed named pin loader (`resident=disk`): same streaming contract as `load_disk_prefix`,
+    /// without mutating file mtime so `PIN_CUR` idempotency checks stay stable.
+    std::function<DiskPrefixLoad(const std::string& path, const PrefixStreamLoader& load)> load_disk_pin;
     /// Optional disk spill/dehydration callbacks for parked conversations (all unset by default = off).
     std::function<DiskConvSpillOutcome(ConvDiskPayload&& payload, size_t pinned_bytes, bool sync_heap,
                                        bool nonblocking_io, const std::vector<std::string>& protected_paths)>
@@ -184,24 +187,27 @@ public:
         return slots_[cur_].seq;
     }
 
-    /// Pure read-only query: the furthest position resume(ids) would reach across slots_, pinned_, and auto_prefixes_.
-    int64_t max_reach(const std::vector<int32_t>& ids) const {
+    /// Pure read-only query: the furthest position resume(ids, allow_exact) would reach across slots_, pinned_, and
+    /// auto_prefixes_.
+    int64_t max_reach(const std::vector<int32_t>& ids, bool allow_exact = false) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         int64_t best = 0;
         for (size_t i = 0; i < slots_.size(); ++i)
-            best = std::max(best, reach(i, common(slots_[i].seq, ids), n));
-        for (const PinnedEntry& p : pinned_)
-            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
+            best = std::max(best, reach(i, common(slots_[i].seq, ids), n, allow_exact));
+        for (const PinnedEntry& p : pinned_) {
+            if (p.disk_lazy && (p.disk_path.empty() || !has_disk_pin_loader())) continue;
+            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n, allow_exact));
+        }
         for (const PinnedEntry& p : auto_prefixes_) {
             if (p.cow_id != 0 && !cow_has(p.cow_id)) {
                 // the pool dropped the snapshot: resume() hydrates a disk-backed entry, and drops one without
                 if (p.disk_path.empty()) continue;
                 const int64_t l = len(p.slot);
-                if (l > 0 && l < n && common(p.slot.seq, ids) == l) best = std::max(best, l);
+                if (l > 0 && (allow_exact ? l <= n : l < n) && common(p.slot.seq, ids) == l) best = std::max(best, l);
                 continue;
             }
-            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
+            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n, allow_exact));
         }
         for (const DiskConvEntry& d : disk_convs_)
             best = std::max(best, marked_positions(d.mark_positions, common(d.seq, ids), n));
@@ -209,10 +215,14 @@ public:
     }
 
     /// Alias of max_reach() for callers checking whether resume() already reaches past a batch slot.
-    int64_t best_reach(const std::vector<int32_t>& ids) const { return max_reach(ids); }
+    int64_t best_reach(const std::vector<int32_t>& ids, bool allow_exact = false) const {
+        return max_reach(ids, allow_exact);
+    }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
-    int64_t resume(const std::vector<int32_t>& ids) {
+    /// When `allow_exact` is true (used only by prefill-only warm-ups that need no next-token logits), an exact
+    /// full-length match (`n`) can be resumed directly without rereading the last token.
+    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
@@ -221,26 +231,37 @@ public:
         drain_disk_convs_locked();
         prune_dead_cow_locked();
         std::vector<uint64_t> skip_disk_keys;
+        std::vector<bool> skip_pin(pinned_.size(), false);
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
         for (;;) {
             size_t best = cur_;
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
-                const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
+                const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n, allow_exact);
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
-            // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins).
+            // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins; ties prefer
+            // RAM-resident entries over lazy disk entries, then longer token match, then newer stamp).
             size_t best_pin = pinned_.size();
             int64_t best_far = at, best_same = 0;
             for (size_t i = 0; i < pinned_.size(); ++i) {
+                if (i < skip_pin.size() && skip_pin[i]) continue;
+                if (pinned_[i].disk_lazy && (pinned_[i].disk_path.empty() || !has_disk_pin_loader())) continue;
                 const int64_t c = common(pinned_[i].slot.seq, ids);
-                const int64_t f = marked(pinned_[i].slot, c, n);
-                if (f > best_far ||
-                    (f == best_far && best_pin < pinned_.size() &&
-                     (c > best_same || (c == best_same && pinned_[i].stamp > pinned_[best_pin].stamp)))) {
+                const int64_t f = marked(pinned_[i].slot, c, n, allow_exact);
+                if (f > best_far) {
                     best_pin = i;
                     best_far = f;
                     best_same = c;
+                } else if (f == best_far && best_pin < pinned_.size()) {
+                    const bool cur_ram = !pinned_[i].disk_lazy;
+                    const bool best_ram = !pinned_[best_pin].disk_lazy;
+                    if ((cur_ram && !best_ram) ||
+                        (cur_ram == best_ram &&
+                         (c > best_same || (c == best_same && pinned_[i].stamp > pinned_[best_pin].stamp)))) {
+                        best_pin = i;
+                        best_same = c;
+                    }
                 } else if (f == at && at > 0 && best_pin == pinned_.size() && (f > 0)) {
                     best_pin = i;
                     best_same = c;
@@ -253,7 +274,7 @@ public:
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
                 const int64_t c = common(auto_prefixes_[i].slot.seq, ids);
-                const int64_t f = marked(auto_prefixes_[i].slot, c, n);
+                const int64_t f = marked(auto_prefixes_[i].slot, c, n, allow_exact);
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
                      (c > best_auto_same ||
@@ -353,6 +374,27 @@ public:
                     }
                 }
 #endif
+                if (pinned_[best_pin].disk_lazy) {
+                    bool erase_corrupt = false;
+                    const DiskConvLoad dr = restore_disk_pin(best_pin, best_far, &erase_corrupt);
+                    if (dr == DiskConvLoad::ok) {
+                        if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
+                            auto_prefixes_[best_auto].stamp = clock_;
+                        return best_far;
+                    }
+                    if (erase_corrupt && best_pin < pinned_.size()) {
+                        pinned_.erase(pinned_.begin() + (std::ptrdiff_t) best_pin);
+                        if (best_pin < skip_pin.size()) skip_pin.erase(skip_pin.begin() + (std::ptrdiff_t) best_pin);
+                    } else if (best_pin < skip_pin.size()) {
+                        skip_pin[best_pin] = true;
+                    }
+                    if (dr == DiskConvLoad::cut) {
+                        slots_[cur_] = Slot{};
+                        e_.reset();
+                        return 0;
+                    }
+                    continue;
+                }
                 pinned_[best_pin].stamp = clock_;
                 if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
                     auto_prefixes_[best_auto].stamp = clock_;
@@ -794,6 +836,7 @@ public:
         int64_t tokens = 0;
         size_t bytes = 0;
         bool resident = true;
+        bool disk_lazy = false;
     };
     struct PinDiskInfo {
         std::string path;
@@ -851,51 +894,60 @@ public:
         if (n < 1) return Restored::other;
         for (PinnedEntry& p : pinned_) {
             if (p.name != name) continue;
-            if (len(p.slot) == n &&
-                std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
-                has_mark(p.slot, n) && saved(p.slot) == n) {
-                if (p.resident == resident) {
-                    p.stamp = ++clock_;
-                    if (reused) *reused = true;
-                    if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
-                    return Restored::ok;
+            if (len(p.slot) == n && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin())) {
+                if (p.disk_lazy) {
+                    if (!resident) {
+                        p.stamp = ++clock_;
+                        if (reused) *reused = true;
+                        if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                        return Restored::ok;
+                    }
+                    break;   // upgrading a disk-lazy pin to RAM: capture cur() into RAM blobs below
                 }
-                if (!p.resident && resident) {
-                    struct PinRollback {
-                        std::vector<const Blob*> blobs;
-                        bool committed = false;
-                        ~PinRollback() {
-                            if (!committed)
-                                for (const Blob* b : blobs) b->unpin_ram();
+                if (has_mark(p.slot, n) && saved(p.slot) == n) {
+                    if (p.resident == resident) {
+                        p.stamp = ++clock_;
+                        if (reused) *reused = true;
+                        if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                        return Restored::ok;
+                    }
+                    if (!p.resident && resident) {
+                        struct PinRollback {
+                            std::vector<const Blob*> blobs;
+                            bool committed = false;
+                            ~PinRollback() {
+                                if (!committed)
+                                    for (const Blob* b : blobs) b->unpin_ram();
+                            }
+                        } guard;
+                        guard.blobs.reserve(p.slot.marks.size() + p.slot.rows.size());
+                        for (const Checkpoint& m : p.slot.marks) {
+                            if (!m.state) continue;
+                            const bool was_pinned = is_resident_pinned(m.state.get());
+                            if (!m.state->pin_ram()) return Restored::memory;
+                            if (!was_pinned) guard.blobs.push_back(m.state.get());
                         }
-                    } guard;
-                    guard.blobs.reserve(p.slot.marks.size() + p.slot.rows.size());
-                    for (const Checkpoint& m : p.slot.marks) {
-                        if (!m.state) continue;
-                        const bool was_pinned = is_resident_pinned(m.state.get());
-                        if (!m.state->pin_ram()) return Restored::memory;
-                        if (!was_pinned) guard.blobs.push_back(m.state.get());
+                        for (const Rows& r : p.slot.rows) {
+                            if (!r.blob) continue;
+                            const bool was_pinned = is_resident_pinned(r.blob.get());
+                            if (!r.blob->pin_ram()) return Restored::memory;
+                            if (!was_pinned) guard.blobs.push_back(r.blob.get());
+                        }
+                        guard.committed = true;
+                        p.resident = true;
+                        p.stamp = ++clock_;
+                        if (reused) *reused = true;
+                        if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                        return Restored::ok;
                     }
-                    for (const Rows& r : p.slot.rows) {
-                        if (!r.blob) continue;
-                        const bool was_pinned = is_resident_pinned(r.blob.get());
-                        if (!r.blob->pin_ram()) return Restored::memory;
-                        if (!was_pinned) guard.blobs.push_back(r.blob.get());
-                    }
-                    guard.committed = true;
-                    p.resident = true;
+                    // p.resident && !resident: downgrade in place without re-saving state/rows.
+                    p.resident = false;
+                    release_unpinned_blobs(p.slot);
                     p.stamp = ++clock_;
                     if (reused) *reused = true;
                     if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
                     return Restored::ok;
                 }
-                // p.resident && !resident: downgrade in place without re-saving state/rows.
-                p.resident = false;
-                release_unpinned_blobs(p.slot);
-                p.stamp = ++clock_;
-                if (reused) *reused = true;
-                if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
-                return Restored::ok;
             }
             break;
         }
@@ -937,6 +989,97 @@ public:
         pinned_.push_back({name, resident, ++clock_, std::move(in)});
         return Restored::ok;
     }
+    /// Return true when named slot `name` already exists with the exact token sequence of `cur()`, filling
+    /// `existing_disk` with its persisted file fingerprint (works for both RAM and lazy disk pins).
+    bool match_pinned_current(const std::string& name, PinDiskInfo* existing_disk = nullptr) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (existing_disk) *existing_disk = PinDiskInfo{};
+        if (name.empty()) return false;
+        const Slot& s = cur();
+        const int64_t n = len(s);
+        if (n < 1) return false;
+        for (const PinnedEntry& p : pinned_) {
+            if (p.name != name) continue;
+            if (len(p.slot) == n && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
+                (p.disk_lazy || (has_mark(p.slot, n) && saved(p.slot) == n))) {
+                if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    /// Register an SSD-only lazy named pin holding ONLY the token sequence index and disk path (0 resident KV/state
+    /// payload bytes).  Replaces any existing pin of the same name (releasing its RAM blobs) and clears duplicate path
+    /// claims.  Note: `disk_size` and `disk_mtime_ns` may be stored alongside `disk_verified = false` for header-only
+    /// startup indexing; `disk_verified` becomes true only after full persistence or CRC-verified restore.
+    bool register_disk_pin(const std::string& name, std::vector<int32_t> tokens, std::string disk_path,
+                           uint64_t disk_size = 0, int64_t disk_mtime_ns = 0, bool disk_verified = false) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (name.empty() || tokens.empty() || disk_path.empty()) return false;
+        for (int32_t t : tokens)
+            if (t < 0) return false;
+        unpin_named(name);
+        clear_duplicate_pinned_disk_path_locked(disk_path, name);
+        const int64_t n = (int64_t) tokens.size();
+        const uint64_t st = ++clock_;
+        Slot lazy_slot;
+        lazy_slot.seq = std::move(tokens);
+        lazy_slot.prompt = n;
+        lazy_slot.marks.push_back({n, nullptr});
+        lazy_slot.stamp = st;
+        PinnedEntry entry;
+        entry.name = name;
+        entry.resident = false;
+        entry.stamp = st;
+        entry.slot = std::move(lazy_slot);
+        entry.disk_path = std::move(disk_path);
+        entry.disk_size = disk_size;
+        entry.disk_mtime_ns = disk_mtime_ns;
+        entry.disk_verified = disk_verified && disk_size > 0;
+        entry.disk_lazy = true;
+        pinned_.push_back(std::move(entry));
+        return true;
+    }
+    /// Return the persisted `.bin` path currently recorded for named pin `name`, or empty if none.
+    std::string pinned_disk_path(const std::string& name) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        for (const PinnedEntry& p : pinned_)
+            if (p.name == name) return p.disk_path;
+        return {};
+    }
+    /// Convert an existing named pin into a lazy SSD-only pin in place, immediately releasing any RAM blobs it held.
+    bool dehydrate_pinned(const std::string& name, std::string disk_path, uint64_t disk_size = 0,
+                          int64_t disk_mtime_ns = 0, bool disk_verified = false) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (name.empty() || disk_path.empty()) return false;
+        for (PinnedEntry& p : pinned_) {
+            if (p.name != name) continue;
+            const int64_t n = len(p.slot);
+            if (n < 1) return false;
+            const bool was_resident = p.resident;
+            Slot old_slot;
+            if (!p.disk_lazy) {
+                old_slot.marks = std::move(p.slot.marks);
+                old_slot.rows = std::move(p.slot.rows);
+            }
+            p.resident = false;
+            p.disk_lazy = true;
+            p.slot.prompt = n;
+            p.slot.marks.clear();
+            p.slot.marks.push_back({n, nullptr});
+            p.slot.rows.clear();
+            p.disk_path = disk_path;
+            p.disk_size = disk_verified ? disk_size : 0;
+            p.disk_mtime_ns = disk_verified ? disk_mtime_ns : 0;
+            p.disk_verified = disk_verified && disk_size > 0;
+            p.stamp = ++clock_;
+            if (was_resident) release_unpinned_blobs(old_slot);
+            clear_duplicate_pinned_disk_path_locked(disk_path, name);
+            return true;
+        }
+        return false;
+    }
     /// Record the persisted `.bin` path and fingerprint on an existing pinned entry so repeated PIN_CUR can skip
     /// redundant disk writes; clears any other pinned entry that previously referenced the same path.
     void set_pinned_disk_path(const std::string& name, const std::string& path, uint64_t size = 0,
@@ -948,26 +1091,35 @@ public:
                 p.disk_size = verified ? size : 0;
                 p.disk_mtime_ns = verified ? mtime_ns : 0;
                 p.disk_verified = verified && !path.empty() && size > 0;
-            } else if (!path.empty() && p.disk_path == path) {
-                p.disk_path.clear();
-                p.disk_size = 0;
-                p.disk_mtime_ns = 0;
-                p.disk_verified = false;
             }
         }
+        if (!path.empty()) clear_duplicate_pinned_disk_path_locked(path, name);
     }
     /// Invalidate persisted disk metadata on any pinned entry referencing `path` (e.g. after SAVE / unlink).
     void invalidate_pinned_disk_path(const std::string& path) {
         if (path.empty()) return;
         std::lock_guard<std::recursive_mutex> lk(m_);
-        for (PinnedEntry& p : pinned_) {
-            if (p.disk_path == path) {
-                p.disk_path.clear();
-                p.disk_size = 0;
-                p.disk_mtime_ns = 0;
-                p.disk_verified = false;
+        for (auto it = pinned_.begin(); it != pinned_.end();) {
+            if (it->disk_path == path) {
+                if (it->disk_lazy) {
+                    it = pinned_.erase(it);
+                    continue;
+                }
+                it->disk_path.clear();
+                it->disk_size = 0;
+                it->disk_mtime_ns = 0;
+                it->disk_verified = false;
             }
+            ++it;
         }
+    }
+    /// Count lazy SSD-only entries currently indexed in `pinned_` (0 resident KV/state payload bytes each).
+    size_t pinned_disk_lazy_count() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        size_t n = 0;
+        for (const PinnedEntry& p : pinned_)
+            if (p.disk_lazy) ++n;
+        return n;
     }
     /// Count blobs in pinned slot `name` currently locked in RAM (for tests and diagnostics).
     size_t pinned_ram_blobs(const std::string& name) const {
@@ -1002,7 +1154,7 @@ public:
         prune_dead_cow_locked();
         for (PinnedEntry& p : pinned_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
-                has_mark(p.slot, at)) {
+                (has_mark(p.slot, at) || (p.disk_lazy && !p.disk_path.empty()))) {
                 p.stamp = ++clock_;
                 if (matched_explicit_pin) *matched_explicit_pin = true;
                 return Restored::ok;
@@ -1105,7 +1257,7 @@ public:
         if (approx_bytes > budget) return false;
         for (const PinnedEntry& p : pinned_)
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), tokens.begin()) &&
-                has_mark(p.slot, at))
+                (has_mark(p.slot, at) || (p.disk_lazy && !p.disk_path.empty())))
                 return false;
         for (PinnedEntry& p : auto_prefixes_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), tokens.begin())) {
@@ -1252,7 +1404,7 @@ public:
         std::vector<PinInfo> out;
         out.reserve(pinned_.size());
         for (const PinnedEntry& p : pinned_)
-            out.push_back({p.name, len(p.slot), slot_bytes(p.slot), p.resident});
+            out.push_back({p.name, len(p.slot), slot_bytes(p.slot), p.resident, p.disk_lazy});
         return out;
     }
 
@@ -1266,16 +1418,16 @@ public:
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_) continue;
             for (const Checkpoint& m : slots_[i].marks)
-                if (!is_resident_pinned(m.state.get())) m.state->release();
+                if (m.state && !is_resident_pinned(m.state.get())) m.state->release();
             for (const Rows& r : slots_[i].rows)
-                if (!is_resident_pinned(r.blob.get())) r.blob->release();
+                if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->release();
         }
         for (const PinnedEntry& p : pinned_) {
-            if (p.resident) continue;
+            if (p.resident || p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
-                if (!is_resident_pinned(m.state.get())) m.state->release();
+                if (m.state && !is_resident_pinned(m.state.get())) m.state->release();
             for (const Rows& r : p.slot.rows)
-                if (!is_resident_pinned(r.blob.get())) r.blob->release();
+                if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->release();
         }
         for (const PinnedEntry& p : auto_prefixes_) {
             if (p.disk_lazy) continue;
@@ -1814,6 +1966,7 @@ private:
     bool is_pinned_blob(const Blob* b) const {
         if (!b) return false;
         for (const PinnedEntry& p : pinned_) {
+            if (p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
                 if (m.state.get() == b) return true;
             for (const Rows& r : p.slot.rows)
@@ -2004,9 +2157,188 @@ private:
         }
         return DiskPrefixLoad::ok;
     }
+    bool has_disk_pin_loader() const { return bool(o_.load_disk_pin || o_.load_disk_prefix); }
+
+    void clear_duplicate_pinned_disk_path_locked(const std::string& path, const std::string& keep_name) {
+        for (auto it = pinned_.begin(); it != pinned_.end();) {
+            if (it->name != keep_name && it->disk_path == path) {
+                if (it->disk_lazy) {
+                    it = pinned_.erase(it);
+                    continue;
+                }
+                it->disk_path.clear();
+                it->disk_size = 0;
+                it->disk_mtime_ns = 0;
+                it->disk_verified = false;
+            }
+            ++it;
+        }
+    }
+
+    // Stream a lazy SSD-only named pin directly from disk into the engine (0 permanent KV/state payload retention on
+    // `pinned_`: the pin stays `disk_lazy = true`, only a bounded piece buffer is used transiently during row loading).
+    // Engine/GPU exceptions (e.g. `BasinKvBlockLost`, `KvFull`, fatal GPU errors) are NOT swallowed — after clearing
+    // `slots_[cur_]`, they propagate to the caller's batch/GPU recovery handlers.
+    DiskConvLoad restore_disk_pin(size_t idx, int64_t need, bool* erase_corrupt = nullptr) {
+        if (erase_corrupt) *erase_corrupt = false;
+        const auto& loader_fn = o_.load_disk_pin ? o_.load_disk_pin : o_.load_disk_prefix;
+        if (idx >= pinned_.size() || !loader_fn) {
+            if (erase_corrupt) *erase_corrupt = true;
+            return DiskConvLoad::corrupt;
+        }
+        const Clock::time_point t0 = Clock::now();
+        const std::string pin_name = pinned_[idx].name;
+        const std::string path = pinned_[idx].disk_path;
+        const std::vector<int32_t> expected_seq = pinned_[idx].slot.seq;
+        const int64_t expected_at = (int64_t) expected_seq.size();
+        if (path.empty() || expected_at < 1 || need < 1 || need > expected_at) {
+            if (erase_corrupt) *erase_corrupt = true;
+            return DiskConvLoad::corrupt;
+        }
+
+        Slot in;
+        bool engine_mutated = false;
+        bool staged_ok = false;
+        const int keep_checkpoints = std::max(o_.checkpoints, 0);
+        const PrefixStreamLoader stream = [&](uint64_t bytes, int64_t most, size_t piece,
+                                              const std::function<bool(void*, size_t)>& get) -> Restored {
+            in = Slot{};
+            staged_ok = false;
+            const size_t row = e_.row_bytes(), state = e_.state_bytes();
+            Saved head{};
+            if (bytes < sizeof head || !get(&head, sizeof head) || head.row_bytes != row || head.state_bytes != state ||
+                head.tokens == 0 || head.tokens != (uint64_t) expected_at || head.tokens > (uint64_t) most ||
+                head.prompt > head.tokens || head.marks == 0 || head.marks > 64 || head.piece_rows == 0 ||
+                head.piece_rows > std::max<uint64_t>(piece / std::max<size_t>(row, 1), 1) ||
+                bytes != sizeof head + head.tokens * 4 + head.marks * (8 + state) + head.tokens * row)
+                return Restored::other;
+            const int64_t n = (int64_t) head.tokens, per = (int64_t) head.piece_rows;
+            try {
+                in.seq.resize((size_t) n);
+            } catch (const std::bad_alloc&) {
+                return Restored::memory;
+            }
+            if (!get(in.seq.data(), (size_t) n * 4)) return Restored::cut;
+            if (in.seq != expected_seq) return Restored::other;
+            std::unique_ptr<uint8_t[]> target_state;
+            std::unique_ptr<uint8_t[]> skip_state;
+            bool found_need = false;
+            int64_t prev_mark_pos = 0;
+            for (uint64_t k = 0; k < head.marks; ++k) {
+                int64_t pos = 0;
+                if (!get(&pos, 8) || pos <= prev_mark_pos || pos > n || (pos == n) != (k + 1 == head.marks))
+                    return Restored::other;
+                prev_mark_pos = pos;
+                if (keep_checkpoints == 0) {
+                    if (pos == need) {
+                        if (state > 0) {
+                            target_state.reset(new (std::nothrow) uint8_t[state]);
+                            if (!target_state) return Restored::memory;
+                            if (!get(target_state.get(), state)) return Restored::cut;
+                        }
+                        found_need = true;
+                    } else if (state > 0) {
+                        if (!skip_state) {
+                            skip_state.reset(new (std::nothrow) uint8_t[state]);
+                            if (!skip_state) return Restored::memory;
+                        }
+                        if (!get(skip_state.get(), state)) return Restored::cut;
+                    }
+                } else {
+                    const BlobPtr b = blob(state);
+                    if (!b) return Restored::memory;
+                    if (!get(b->data(), state)) return Restored::cut;
+                    in.marks.push_back({pos, b});
+                    if (pos == need) found_need = true;
+                }
+            }
+            skip_state.reset();
+            if (!found_need) return Restored::other;
+            const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
+            if (!buf) return Restored::memory;
+
+            // Header, tokens, and checkpoints are validated and allocated before touching the engine.
+            engine_mutated = true;
+            if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+            slots_[cur_] = Slot{};
+            e_.reset();
+            struct SlotRollback {
+                Slot* slot;
+                bool armed = true;
+                ~SlotRollback() {
+                    if (armed) *slot = Slot{};
+                }
+            } rollback{&slots_[cur_]};
+            try {
+                for (int64_t first = 0; first < n; first += per) {
+                    const int64_t m = std::min(per, n - first);
+                    if (!get(buf.get(), (size_t) m * row)) {
+                        e_.reset();
+                        return Restored::cut;
+                    }
+                    if (first < need) {
+                        const int64_t take_n = std::min(m, need - first);
+                        e_.load_rows(buf.get(), first, m, first, take_n);
+                    }
+                }
+                const uint8_t* st_ptr = keep_checkpoints == 0 ? target_state.get() : state_at(in, need);
+                e_.load_state(st_ptr, need);
+            } catch (const std::bad_alloc&) {
+                slots_[cur_] = Slot{};
+                e_.reset();
+                rollback.armed = false;
+                return Restored::memory;
+            }
+            // Note: Engine exceptions (BasinKvBlockLost, KvFull, fatal GPU errors) escape with `slots_[cur_]`
+            // cleared by `rollback` so `main.cpp` runs full GPU/batch recovery without swallowing lost blocks.
+            rollback.armed = false;
+            if (need < n) {
+                in.seq.resize((size_t) need);
+                while (!in.marks.empty() && in.marks.back().pos > need) in.marks.pop_back();
+            }
+            while (!in.marks.empty() && in.marks.size() > (size_t) keep_checkpoints) {
+                std::vector<int64_t> pos;
+                for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
+                in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            }
+            in.prompt = need;
+            in.stamp = clock_;
+            staged_ok = true;
+            return Restored::ok;
+        };
+
+        DiskPrefixLoad res = DiskPrefixLoad::corrupt;
+        try {
+            res = loader_fn(path, stream);
+        } catch (const std::bad_alloc&) {
+            res = DiskPrefixLoad::memory;
+        }
+        if (res != DiskPrefixLoad::ok || !staged_ok) {
+            if (res != DiskPrefixLoad::memory) {
+                if (erase_corrupt) *erase_corrupt = true;
+            }
+            if (engine_mutated) {
+                slots_[cur_] = Slot{};
+                e_.reset();
+                return DiskConvLoad::cut;
+            }
+            return res == DiskPrefixLoad::memory ? DiskConvLoad::memory : DiskConvLoad::corrupt;
+        }
+        slots_[cur_] = std::move(in);
+        for (PinnedEntry& p : pinned_) {
+            if (p.name == pin_name && p.disk_lazy) {
+                p.stamp = clock_;
+                if (p.disk_path == path && p.disk_size > 0) p.disk_verified = true;
+                break;
+            }
+        }
+        say("restored", need, t0, slots_.size(), " (pinned, disk)");
+        return DiskConvLoad::ok;
+    }
+
     bool is_pinned_excluding(const Blob* b, const std::string& exclude) const {
         for (const PinnedEntry& p : pinned_) {
-            if (p.name == exclude) continue;
+            if (p.name == exclude || p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
                 if (m.state.get() == b) return true;
             for (const Rows& r : p.slot.rows)
@@ -2016,7 +2348,7 @@ private:
     }
     bool is_resident_pinned(const Blob* b) const {
         for (const PinnedEntry& p : pinned_) {
-            if (!p.resident) continue;
+            if (!p.resident || p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
                 if (m.state.get() == b) return true;
             for (const Rows& r : p.slot.rows)
@@ -2031,15 +2363,18 @@ private:
             if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->unpin_ram();
     }
     void release_unpinned_blobs(const PinnedEntry& dropped) const {
-        if (!dropped.resident) return;
+        if (!dropped.resident || dropped.disk_lazy) return;
         release_unpinned_blobs(dropped.slot);
     }
     size_t pinned_bytes_excluding(const std::string* exclude) const {
         std::vector<const Blob*> seen;
         for (const PinnedEntry& p : pinned_) {
+            if (p.disk_lazy) continue;
             if (exclude && p.name == *exclude) continue;
-            for (const Checkpoint& m : p.slot.marks) seen.push_back(m.state.get());
-            for (const Rows& r : p.slot.rows) seen.push_back(r.blob.get());
+            for (const Checkpoint& m : p.slot.marks)
+                if (m.state) seen.push_back(m.state.get());
+            for (const Rows& r : p.slot.rows)
+                if (r.blob) seen.push_back(r.blob.get());
         }
         std::sort(seen.begin(), seen.end());
         seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
@@ -2053,7 +2388,8 @@ private:
         while (pinned_bytes_excluding(&keep_name) + need > budget) {
             size_t victim = pinned_.size();
             for (size_t i = 0; i < pinned_.size(); ++i)
-                if (pinned_[i].name != keep_name && (victim == pinned_.size() || pinned_[i].stamp < pinned_[victim].stamp))
+                if (!pinned_[i].disk_lazy && pinned_[i].name != keep_name &&
+                    (victim == pinned_.size() || pinned_[i].stamp < pinned_[victim].stamp))
                     victim = i;
             if (victim == pinned_.size()) return false;
             PinnedEntry gone = std::move(pinned_[victim]);
@@ -2086,16 +2422,18 @@ private:
     }
 
     // How far into a prompt of n tokens slot i gets it, given that they start with `same` tokens alike.
-    int64_t reach(size_t i, int64_t same, int64_t n) const {
+    int64_t reach(size_t i, int64_t same, int64_t n, bool allow_exact = false) const {
         const Slot& s = slots_[i];
-        if (i == cur_ && same > 0 && same == len(s) && n > same) return same;   // the engine is right there
-        return marked(s, same, n);
+        if (i == cur_ && same > 0 && same == len(s) && (allow_exact ? n >= same : n > same))
+            return same;   // the engine is right there
+        return marked(s, same, n, allow_exact);
     }
     // The last checkpoint of s a prompt of n tokens can be taken up from, when they start with `same` tokens alike.
-    static int64_t marked(const Slot& s, int64_t same, int64_t n) {
+    static int64_t marked(const Slot& s, int64_t same, int64_t n, bool allow_exact = false) {
         int64_t at = 0;
+        const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
         for (const Checkpoint& m : s.marks)
-            if (m.pos <= std::min(same, n - 1)) at = m.pos;
+            if (m.pos <= lim) at = m.pos;
         return at;
     }
     static int64_t marked_positions(const std::vector<int64_t>& pos, int64_t same, int64_t n) {

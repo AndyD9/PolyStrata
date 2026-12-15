@@ -535,10 +535,10 @@ def parse_strata_pin(req: dict) -> dict | None:
     if prefill_only is not None and not isinstance(prefill_only, bool):
         raise ValueError("strata_pin.prefill_only must be true or false")
     resident = spec.get("resident", "ram")
-    if resident == "disk":
-        resident = "spill"
-    if resident not in ("ram", "spill"):
-        raise ValueError('strata_pin.resident must be "ram" or "spill"')
+    if resident == "spill":
+        resident = "disk"
+    if resident not in ("ram", "disk"):
+        raise ValueError('strata_pin.resident must be "ram" or "disk"')
     anchor = spec.get("anchor")
     if anchor is not None and not isinstance(anchor, str):
         raise ValueError("strata_pin.anchor must be a string or null")
@@ -4411,8 +4411,13 @@ class StrataEngine:
     def pin_cur(self, name: str, resident: str = "ram", path: str | None = None, save: bool | None = None) -> dict:
         if not isinstance(name, str) or name in (".", "..") or not PIN_NAME_RE.fullmatch(name):
             raise ValueError("invalid pin name")
-        if resident not in ("ram", "spill"):
-            raise ValueError('resident must be "ram" or "spill"')
+        if resident == "spill":
+            resident = "disk"
+        if resident not in ("ram", "disk"):
+            raise ValueError('resident must be "ram" or "disk"')
+        info = getattr(self, "info", None) or {}
+        if resident == "disk" and "version" in info and not int(info.get("disk_pins") or 0):
+            raise ValueError("this engine binary does not support SSD-only disk pins (requires disk_pins=1)")
         parts = [name, f"resident={resident}"]
         if save is not None:
             parts.append(f"save={int(save)}")
@@ -4420,9 +4425,18 @@ class StrataEngine:
             parts.append(f"path={path}")
         return self.session_file("pin_cur", " ".join(parts))
 
-    def pin_load(self, name: str, path: str) -> dict:
+    def pin_load(self, name: str, path: str, resident: str = "ram") -> dict:
         if not isinstance(name, str) or name in (".", "..") or not PIN_NAME_RE.fullmatch(name):
             raise ValueError("invalid pin name")
+        if resident == "spill":
+            resident = "disk"
+        if resident not in ("ram", "disk"):
+            raise ValueError('resident must be "ram" or "disk"')
+        info = getattr(self, "info", None) or {}
+        if resident == "disk":
+            if "version" in info and not int(info.get("disk_pins") or 0):
+                raise ValueError("this engine binary does not support SSD-only disk pins (requires disk_pins=1)")
+            return self.session_file("pin_load", f"{name} resident=disk {path}")
         return self.session_file("pin_load", f"{name} {path}")
 
     def unpin_slot(self, name: str | None = None, unlink: bool = False) -> dict:
@@ -7227,8 +7241,9 @@ class Service:
             return cfg.with_name(cfg.stem + ".pins")
         return None
 
-    def load_saved_pins(self) -> None:
-        """Reload persisted `<name>.bin` named pins when engine starts without `--pin-dir` CLI or after mock setup."""
+    def load_saved_pins(self, *, fifo_held: bool = False) -> None:
+        """Reload persisted `<name>.bin` (RAM) and `disk/<name>.bin` (SSD-only lazy) named pins when engine starts
+        without `--pin-dir` CLI or after an engine restart."""
         info = getattr(self.engine, "info", None) or {}
         if "pinned_tokens" not in info:
             return
@@ -7237,22 +7252,48 @@ class Service:
         d = self.default_pin_dir()
         if d is None or not d.is_dir():
             return
-        loader = getattr(self.engine, "pin_load", None)
-        if loader is None and hasattr(self.engine, "session_file"):
-            loader = lambda name, p: self.engine.session_file("pin_load", f"{name} {p}")
-        if loader is None:
+        pin_load_fn = getattr(self.engine, "pin_load", None)
+        session_file_fn = getattr(self.engine, "session_file", None)
+        if pin_load_fn is None and session_file_fn is None:
             return
+        lock_ctx = contextlib.nullcontext if fifo_held else (lambda: self.fifo)
+        loaded_names: set[str] = set()
         for path in sorted(d.glob("*.bin")):
             name = path.stem
             if name in (".", "..") or not PIN_NAME_RE.fullmatch(name):
                 continue
             try:
-                with self.fifo:
-                    r = loader(name, str(path))
-                print(f"[strata] pinned prefix '{name}' reloaded: {r['tokens']} tokens ({r['bytes'] >> 20} MiB)",
+                with lock_ctx():
+                    r = pin_load_fn(name, str(path)) if pin_load_fn is not None else \
+                        session_file_fn("pin_load", f"{name} {path}")
+                loaded_names.add(name)
+                print(f"[strata] pinned prefix '{name}' reloaded: {r['tokens']} tokens ({r['bytes'] >> 20} MiB, ram)",
                       flush=True)
             except (SessionRefused, EngineDied, ValueError, OSError) as e:
                 print(f"[strata] skipped saved pin {path.name}: {e}", flush=True)
+        disk_dir = d / "disk"
+        if not disk_dir.is_dir():
+            return
+        disk_bins = sorted(disk_dir.glob("*.bin"))
+        if not disk_bins:
+            return
+        if "version" in info and not int(info.get("disk_pins") or 0):
+            print("[strata] skipped disk pins: engine binary does not support SSD-only lazy pins", flush=True)
+            return
+        for path in disk_bins:
+            name = path.stem
+            if name in (".", "..") or not PIN_NAME_RE.fullmatch(name) or name in loaded_names:
+                continue
+            try:
+                with lock_ctx():
+                    if pin_load_fn is not None:
+                        r = pin_load_fn(name, str(path), resident="disk")
+                    else:
+                        r = session_file_fn("pin_load", f"{name} resident=disk {path}")
+                print(f"[strata] disk pin '{name}' indexed: {r['tokens']} tokens (0 MiB KV/state RAM, disk)",
+                      flush=True)
+            except (SessionRefused, EngineDied, ValueError, OSError, TypeError) as e:
+                print(f"[strata] skipped saved disk pin {path.name}: {e}", flush=True)
 
     def start_warm(self) -> None:
         """"warm_start": read the prompt start keep_start() kept when the server ran last, so that the first request
@@ -7535,6 +7576,77 @@ class Service:
         if self.qwen4:
             return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
         return None
+
+    def effective_effort_position(self) -> str:
+        """Effective prompt placement of reasoning_effort ('start' | 'end') for the loaded model."""
+        if self.hy4:
+            return "start"
+        if self.call_format == "inkling":
+            return "end"
+        return "end" if (self.effort_end and self.call_format == "function") else "start"
+
+    def reasoning_effort_info(self) -> dict:
+        """Structured reasoning_effort metadata exposed on GET /v1/status and GET /props.
+
+        `default_effort` mirrors the exact family/template normalization used by `render_prompt()`.
+        """
+        pos = self.effective_effort_position()
+        raw_default = self.effort_default()
+        tpl_src = getattr(self.template, "source", "") or ""
+        is_bundled_q38 = (
+            not self.hy4
+            and not self.qwen4
+            and self.call_format == "function"
+            and "resolved_reasoning_effort = reasoning_effort|default('xhigh')" in tpl_src
+        )
+        supported = self.supported_reasoning_efforts()
+        if self.hy4:
+            norm = hy4_dialect.normalize_effort(raw_default)
+            default_effort: str | None = "none" if norm == "no_think" else norm
+        elif self.call_format == "inkling":
+            if raw_default in (None, ""):
+                raw = self.inkling_default_effort()
+                default_effort = "medium" if raw == 0.4 else str(raw)
+            else:
+                low = str(raw_default).strip().lower()
+                default_effort = "none" if low in ("off", "none") else low
+        elif self.qwen4:
+            if raw_default in (None, ""):
+                default_effort = "high"
+            else:
+                low = str(raw_default).strip().lower()
+                if low in ("off", "none"):
+                    default_effort = "none"
+                elif low == "medium":
+                    default_effort = "high"
+                else:
+                    default_effort = low
+        elif is_bundled_q38:
+            if raw_default in (None, ""):
+                default_effort = "xhigh"
+            else:
+                low = str(raw_default).strip().lower()
+                if low in ("off", "none"):
+                    default_effort = "none"
+                elif low == "high":
+                    default_effort = "xhigh"
+                else:
+                    default_effort = low
+            if supported is None:
+                supported = ["none", "low", "medium", "xhigh"]
+        else:
+            if raw_default in (None, ""):
+                default_effort = None
+            else:
+                low = str(raw_default).strip().lower()
+                default_effort = "none" if low in ("off", "none") else low
+        info: dict = {
+            "effort_position": pos,
+            "default_effort": default_effort,
+        }
+        if supported is not None:
+            info["supported_efforts"] = list(supported)
+        return info
 
     def v1_models(self) -> list[dict]:
         """GET /v1/models: the loaded model under its name and each alias (#297), listed while unloaded when it loads on
@@ -8260,6 +8372,7 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        self.load_saved_pins(fifo_held=True)
         if self.warm_start:                              # the kept prompt start, when its session file is there
             self.pin_start()
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
@@ -8944,6 +9057,7 @@ class Service:
             # one request at a time (more wait their turn), or "parallel": N batch slots (#465)
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
+            "reasoning_effort": self.reasoning_effort_info(),
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
@@ -9690,19 +9804,40 @@ class Service:
             raise ValueError("strata_pin produced an empty static prefix")
         return list(ids[:n])
 
-    def _pin_file_path(self, name: str) -> str | None:
+    def _pin_file_path(self, name: str, resident: str = "ram") -> str | None:
         if self.pin_dir or self.cache_dir:
             return None   # --pin-dir already configured on the engine
         d = self.default_pin_dir()
         if d is None:
             return None
+        if resident in ("disk", "spill"):
+            dd = d / "disk"
+            dd.mkdir(parents=True, exist_ok=True)
+            return str(dd / f"{name}.bin")
         d.mkdir(parents=True, exist_ok=True)
         return str(d / f"{name}.bin")
 
+    def _cleanup_opposite_pin_file(self, name: str, resident: str) -> None:
+        if self.pin_dir or self.cache_dir:
+            return
+        d = self.default_pin_dir()
+        if d is None:
+            return
+        stale = (d / f"{name}.bin") if resident in ("disk", "spill") else (d / "disk" / f"{name}.bin")
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError as e:
+            print(f"[strata] warning: could not remove opposite-tier pin file {stale}: {e}", flush=True)
+
     def _send_pin_cur(self, name: str, resident: str = "ram", path: str | None = None) -> dict:
+        if resident == "spill":
+            resident = "disk"
         if hasattr(self.engine, "pin_cur"):
             return self.engine.pin_cur(name, resident=resident, path=path)
         if hasattr(self.engine, "session_file"):
+            info = getattr(self.engine, "info", None) or {}
+            if resident == "disk" and "version" in info and not int(info.get("disk_pins") or 0):
+                raise ValueError("this engine binary does not support SSD-only disk pins (requires disk_pins=1)")
             parts = [name, f"resident={resident}"]
             if path:
                 parts.append(f"path={path}")
@@ -9710,20 +9845,26 @@ class Service:
         raise ValueError("this engine does not support named prefix pinning (PIN_CUR)")
 
     def pin_prefix(self, name: str, prefix_ids: list[int], resident: str = "ram", cancel=None) -> dict:
-        """Prefill `prefix_ids` and capture into named Host-RAM slot `name` (preemptible by interactive requests)."""
+        """Prefill `prefix_ids` and capture into named slot `name` (`ram` or SSD-only `disk`; preemptible)."""
+        if resident == "spill":
+            resident = "disk"
 
         class _CombinedCancel:
             _fast_poll = True
 
             def __init__(self, primary, preempt):
                 self._primary, self._preempt = primary, preempt
+                self.preempt_seen = False
 
             def is_set(self) -> bool:
-                return (self._primary is not None and self._primary.is_set()) or self._preempt.is_set()
+                if self._preempt.is_set():
+                    self.preempt_seen = True
+                    return True
+                return self._primary is not None and self._primary.is_set()
 
         with self._pin_lock:
             preempted = 0
-            pin_path = self._pin_file_path(name)
+            pin_path = self._pin_file_path(name, resident=resident)
             while True:
                 if cancel is not None and cancel.is_set():
                     raise QueueCancelled("the client disconnected while waiting to pin prefix")
@@ -9773,25 +9914,41 @@ class Service:
                         if not slot_wait:
                             t0 = time.perf_counter()
                             warm_cancel = _CombinedCancel(cancel, self.pin_preempt)
+                            was_preempted = False
                             gen = self.engine.generate(prefix_ids, 0, {}, warm_cancel, prefill_only=True)
                             try:
                                 for _ in gen:
-                                    if self.pin_preempt.is_set() or (cancel is not None and cancel.is_set()):
+                                    if self.pin_preempt.is_set():
+                                        was_preempted = True
+                                        break
+                                    if cancel is not None and cancel.is_set():
                                         break
                             finally:
                                 gen.close()
-                            if self.pin_preempt.is_set() and not (cancel is not None and cancel.is_set()):
+                            if cancel is not None and cancel.is_set():
+                                raise QueueCancelled("the client disconnected during prefix prefill")
+                            last = dict(getattr(self.engine, "last", None) or {})
+                            finish = str(last.get("finish") or "")
+                            reused = int(last.get("reused") or 0)
+                            prompt_read = last.get("prompt_read")
+                            incomplete_prefill = (
+                                prompt_read is not None and (reused + int(prompt_read) != len(prefix_ids))
+                            )
+                            if was_preempted or warm_cancel.preempt_seen or self.pin_preempt.is_set() or finish == "cancel":
                                 preempted += 1
                                 print(f"[strata] strata_pin '{name}': preempted by interactive request; retrying when idle",
                                       flush=True)
                                 continue
-                            if cancel is not None and cancel.is_set():
-                                raise QueueCancelled("the client disconnected during prefix prefill")
-                            last = dict(getattr(self.engine, "last", None) or {})
-                            reused = int(last.get("reused") or 0)
+                            if incomplete_prefill:
+                                raise RuntimeError(
+                                    f"strata_pin '{name}': prefix prefill ended early "
+                                    f"({reused} reused + {int(prompt_read)} read != {len(prefix_ids)} tokens)"
+                                )
                             prompt_ms = float(last.get("prompt_ms") or ((time.perf_counter() - t0) * 1000.0))
                             t_pin = time.perf_counter()
                             pin_res = self._send_pin_cur(name, resident=resident, path=pin_path)
+                            if pin_path is not None:
+                                self._cleanup_opposite_pin_file(name, resident)
                             pin_ms = float(pin_res.get("ms") or ((time.perf_counter() - t_pin) * 1000.0))
                             return {
                                 "name": name,
@@ -12540,6 +12697,7 @@ def make_handler(svc: Service):
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
+                     "reasoning_effort": svc.reasoning_effort_info(),
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
@@ -14323,7 +14481,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(str(e))
     if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir"):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
-        if default_pins.is_dir() and any(default_pins.glob("*.bin")):
+        if default_pins.is_dir() and (
+            any(default_pins.glob("*.bin"))
+            or ((default_pins / "disk").is_dir() and any((default_pins / "disk").glob("*.bin")))
+        ):
             cfg["_existing_pin_dir"] = str(default_pins)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
