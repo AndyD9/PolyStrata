@@ -12651,6 +12651,13 @@ void Engine::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) 
     bell_add_defer(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1],
                    prev_il >= 0 ? fo_ : nullptr, n * n_embd_, st_);
 }
+#else
+void Engine::metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) {
+    (void) prev_il;
+    const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
+    const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
+    metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+}
 #endif
 
 void Engine::defer_finish(DeferState& pending) {
@@ -13324,7 +13331,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
 #if defined(STRATA_GPU_METAL)
-    (void) defer_active, (void) prev_il, (void) prev_pass, (void) defer_cur, (void) pre_rung;
+    (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
     const bool rings_metal = bell_ && n >= 1;
     int bell_slot = -1;
     int bell_prev_slot = -1;
@@ -13592,9 +13599,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (rings_metal) {
         ck(metal_bell::record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
            "metal bell wait");
-        const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
-        const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
-        metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+        metal_bell_apply_deferred(bell_slot, bell_prev_slot, prev_il, n);
     }
 #else
     if (rings) {
