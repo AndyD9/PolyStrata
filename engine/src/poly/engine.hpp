@@ -148,8 +148,8 @@ struct Options {
     bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
-                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
-    bool stage_ring_explicit = false;
+                                  ///< (on with Metal optimization, --stage-ring 0|1 overrides both environment settings)
+    bool stage_ring_explicit = false; ///< distinguish --stage-ring 0 from the automatic Metal default
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
@@ -621,6 +621,7 @@ public:
     static size_t metal_ring_half_bytes(size_t stage_bytes) noexcept;
     static int metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept;
 #if defined(STRATA_GPU_METAL)
+    static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
@@ -1823,7 +1824,6 @@ protected:
     size_t metal_external_reserve_bytes() const noexcept;
 #if defined(STRATA_GPU_METAL)
     using MetalVmStats = MetalVmSample;
-    static uint64_t metal_system_ram_bytes();
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
         std::optional<uint64_t> file_backed_avail,
         uint64_t total_ram,

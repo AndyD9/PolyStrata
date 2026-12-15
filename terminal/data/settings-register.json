@@ -22661,7 +22661,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:716"
+    "docs/MAC.md:195",
+    "docs/MAC.md:735"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22670,7 +22671,7 @@
    "last_date": "",
    "status": "research",
    "owner": "metal/poly",
-   "note": "Minimum input width for dense INT8 projections.",
+   "note": "Minimum input width for dense INT8 projections. On Apple M5 Ultra, run-qwen4.sh supplies 512 if unset. This does not enable INT8.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22696,7 +22697,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:715"
+    "docs/MAC.md:195",
+    "docs/MAC.md:734"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22705,7 +22707,7 @@
    "last_date": "",
    "status": "research",
    "owner": "metal/poly",
-   "note": "Minimum output width for dense INT8 projections.",
+   "note": "Minimum output width for dense INT8 projections. On Apple M5 Ultra, run-qwen4.sh supplies 256 if unset. This does not enable INT8.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25001,7 +25003,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8552,
+     "line": 8554,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25015,7 +25017,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:689"
+    "docs/MAC.md:196",
+    "docs/MAC.md:708"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25024,7 +25027,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Override online selection of per-expert dequantization. Zero disables it. Positive values have a floor of 128.",
+   "note": "Override online selection of per-expert dequantization. Zero disables it. Positive values have a floor of 128. On Apple M5 Ultra, run-qwen4.sh supplies 640 if unset.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26931,7 +26934,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8516,
+     "line": 8518,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26945,7 +26948,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:686"
+    "docs/MAC.md:704"
    ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
@@ -26954,7 +26957,7 @@
    "last_date": "2026-12-11",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Use both staging halves with Metal optimization. Explicit --stage-ring takes priority.",
+   "note": "Use both staging halves with Metal optimization. On Metal, --stage-ring 0|1 takes priority over this setting (0/1, off/on, false/true), then STRATA_POLY_STAGE_RING, then --metal-optimize.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41922,13 +41925,20 @@
   {
    "name": "STRATA_POLY_MTP_WINDOW",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5134,
+     "line": 5609,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5609,
+     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -41940,7 +41950,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:196"
+   ],
    "first_commit": "8f103f7c7e",
    "first_date": "2026-12-09",
    "since": null,
@@ -41948,7 +41960,7 @@
    "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "poly",
-   "note": "MTP draft window size override 1..--window (same as --mtp-window; default 8 on Qwen4 when --window>=8 else 4; 4 rolls back to legacy window; engine/src/poly/main.cpp)",
+   "note": "MTP draft window from 1 to --window. Qwen4 defaults to 8 when --window is at least 8, otherwise 4. On Apple M5 Ultra, run-qwen4.sh supplies 4 if unset. An explicit --mtp-window takes priority.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43025,12 +43037,19 @@
   {
    "name": "STRATA_POLY_STAGE_RING",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8332,
+     "line": 8522,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8531,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43045,6 +43064,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1465",
+    "docs/MAC.md:705",
     "docs/models/inkling.md:426"
    ],
    "first_commit": "5bddf3729e",
@@ -43054,7 +43074,7 @@
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "poly",
-   "note": "1 splits the prompt staging buffer into two halves (--stage-ring 1) to overlap expert copies with compute; off by default",
+   "note": "Split the prompt staging buffer into two halves to overlap expert copies with computation. Metal uses this setting only when --stage-ring and STRATA_METAL_STAGE_RING are unset. By default it follows Metal optimization.",
    "retire_after": "",
    "retired_in": ""
   },

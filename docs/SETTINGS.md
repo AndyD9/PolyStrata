@@ -335,7 +335,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_MEGA_GRAPH` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_MTP_DRAW_TEMP` | number | NVIDIA and AMD | - |
-| `STRATA_POLY_MTP_WINDOW` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_MTP_WINDOW` | number | NVIDIA and AMD, Mac | [MAC.md](MAC.md) |
 | `STRATA_POLY_MXFP8_EXPERTS` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PIN_WORKERS` | on / off | NVIDIA and AMD | [GLM.md](GLM.md) |
@@ -348,7 +348,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_SME_SHARE` | text | Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_STAGE_NEXT` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_STAGE_POOL_MIB` | number | NVIDIA and AMD | - |
-| `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [inkling.md](models/inkling.md) |
+| `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md), [MAC.md](MAC.md), [inkling.md](models/inkling.md) |
 | `STRATA_POLY_STOCHASTIC_MTP` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_THIN_PREFILL` | on / off | NVIDIA and AMD | - |

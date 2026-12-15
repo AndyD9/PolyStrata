@@ -171,7 +171,7 @@ What `--mode linger` picks:
 
 | Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
 | --- | --- | --- | --- | --- |
-| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 256 MiB), fp16 snapshots | on |
+| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 384 MiB), fp16 snapshots | on |
 | 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
 | 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
@@ -179,8 +179,25 @@ What `--mode linger` picks:
 Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
 time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
 `--window 2` otherwise. From 32 GB it maps the PLE table
-(`--ple-mmap`), reads 1,024 prompt tokens at a time and leaves the window to the engine. The tiers of 24 GB and more
-were sized from the memory rules, not measured on those Macs.
+(`--ple-mmap`) and passes `--prompt-batch 1024`. On Apple10 with at least 64 GiB, the engine raises this
+to 4096 when Metal optimization is on, the context holds at least 4096 tokens and the small-RAM cap is inactive.
+The tiers of 24 GB and more were sized from the memory rules and await measurements on those Macs.
+
+The launcher uses `terminal/data/draft_vocab.bin` when available. Use `--no-draft-vocab` or set
+`USE_DRAFT_VOCAB=0` to skip it. The flags `--draft-vocab` and `--no-draft-vocab` take priority over that setting.
+The launcher leaves staging and expert aggregation to the engine unless you pass `--stage-fit`,
+`--no-stage-fit`, `--moe-agg` or `--no-moe-agg`. To fix the buffer size, use `--stage-mib N` with a
+positive number of MiB. The launcher rejects combining it with `--stage-fit`.
+
+Only on Apple M5 Ultra, the launcher supplies these values for unset variables. It preserves explicit values,
+including zero. The thresholds leave both dense and MoE INT8 computation off by default.
+
+- `STRATA_METAL_DENSE_I8_MIN_N=256` and `STRATA_METAL_DENSE_I8_MIN_K=512`
+- `STRATA_POLY_MTP_WINDOW=4` and `STRATA_METAL_MOE_DQ_MIN_ROWS=640`
+
+When parking conversations, `strata-poly` reserves 1/16 of unified memory on Apple Silicon Macs below
+32 GiB, with a minimum of 512 MiB. A 16 GiB Mac reserves 1024 MiB. Other hosts and Macs with unknown
+memory keep the 2560 MiB default. Set `--conversation-cache-min-free-mib N` to override it.
 
 Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
 `--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
@@ -682,8 +699,10 @@ You can turn each feature off separately.
   `STRATA_METAL_STAGE_FIT=0` to disable it. A positive `--stage-mib` overrides automatic sizing.
 - `--moe-agg` groups tokens from several batches by expert. Use `--no-moe-agg` or
   `STRATA_METAL_MOE_AGG=0` to disable it. The two environment switches for these options take
-  priority over the matching flags. The staging ring overlaps copying and computation with
-  Metal optimization on. Use `--stage-ring 0` or `STRATA_METAL_STAGE_RING=0` to disable it.
+  priority over the matching flags.
+- The staging ring overlaps copying and computation. On Metal, the engine uses the first setting available
+  in this order. It checks `--stage-ring 0|1`, then `STRATA_METAL_STAGE_RING` (`0/1`, `off/on` or `false/true`),
+  then `STRATA_POLY_STAGE_RING` (`0/1`). Otherwise it follows Metal optimization, which is on by default.
 - `STRATA_METAL_MOE_AGG_WINDOW` defaults to 8192 tokens. Set it to `auto` for 16384 tokens on
   Macs with at least 64 GiB of RAM and 8192 elsewhere. Fixed sizes run from 4096 to 32768 in
   steps of 1024. `STRATA_METAL_MOE_DQ_MIN_ROWS` sets the minimum rows per expert for separate
@@ -728,3 +747,19 @@ weights and activations, so answers can change. Set either mode to `0` to turn i
 - For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
   bypass the Apple10 check for their respective modes. Both default to `0`.
   They still require a mode to be selected and Metal 4 matrix support.
+
+### Compare two builds on a 5,000-token prompt
+
+`tools/bench_m4_5k_prefill.py` runs one engine at a time. Stop any running `strata-poly` first.
+Use the same Qwen4 GGUF for both builds. For example, preview the two baseline cases with
+
+```sh
+python3 tools/bench_m4_5k_prefill.py --baseline-exe /path/to/old/strata-poly \
+  --candidate-exe /path/to/new/strata-poly --model /path/to/model.gguf \
+  --cases p0_base,p1_base --dry-run
+```
+
+Remove `--dry-run` to measure prompt and decode speeds, peak memory and token agreement.
+The default prompt uses synthetic token IDs. Pass `--tokens-file PATH` for your own IDs or
+`--tokenizer-dir DIR` with a `vocab.json` to encode the built-in document. Use `--list-cases`
+to see the other configurations. Each case clears inherited `STRATA_*` settings before applying its own.

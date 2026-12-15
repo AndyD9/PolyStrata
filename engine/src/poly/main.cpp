@@ -17,6 +17,7 @@
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
+#include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -5880,8 +5881,9 @@ void usage() {
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
-                 "                         each round copied while the one before it is multiplied (default 0; also\n"
-                 "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
+                 "                         each round copied while the one before it is multiplied. On Metal the CLI\n"
+                 "                         overrides STRATA_METAL_STAGE_RING, then STRATA_POLY_STAGE_RING, then\n"
+                 "                         --metal-optimize. Other backends require --stage-ahead.\n"
                  "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
                  "                         to two layers' experts, and the next layer's are copied while a layer is\n"
                  "                         multiplied; without it, a read's layer copies the next layer's experts\n"
@@ -5904,7 +5906,8 @@ void usage() {
                  "  --conversation-cache-slots N        parked conversations at most (default 4)\n"
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
-                 "                         2560)\n"
+                 "                         2560 MiB, or 1/16 of RAM with a 512 MiB minimum on Apple Silicon\n"
+                 "                         Macs with less than 32 GiB of unified memory)\n"
                  "  --conversation-cache-disk-dir DIR   opt-in directory for non-blocking async 4096-cell disk-tier\n"
                  "                         conversation parking (default off; also STRATA_POLY_CONV_DISK_DIR)\n"
                  "  --conversation-cache-dir DIR --serve: disk spill directory for evicted parked conversations\n"
@@ -6196,6 +6199,10 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+#if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
+    // Set the default before option parsing so an explicit floor, including zero, always wins.
+    cache.min_free_mib = strata::poly::poly_default_conversation_min_free_mib(Engine::metal_system_ram_bytes(), true);
+#endif
     Sampling s;
     bool want_serve = false;
     bool want_grammar = true;
