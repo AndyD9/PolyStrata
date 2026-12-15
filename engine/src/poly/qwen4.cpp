@@ -3021,6 +3021,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         return;
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (gr_up_fusable(w, n)) {
         float* r = const_cast<float*>(r_in);
         q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
@@ -3028,6 +3029,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
         return;
     }
+#endif
     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
 }
@@ -3082,12 +3084,14 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
         return;
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (gr_up_fusable(w, n)) {
         q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
                             hc_, n, rms_eps_, st_);
         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r_io);
         return;
     }
+#endif
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
                            n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
