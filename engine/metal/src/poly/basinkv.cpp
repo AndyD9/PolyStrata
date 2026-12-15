@@ -901,7 +901,8 @@ struct BasinKvPool::Impl {
     void launch_topk_evict_rebind(LayerState& st, const float* scores_dev,
                                   int32_t elig_start, int32_t elig_end,
                                   const int32_t* d_seq_len_ptr, const int64_t* d_step_ptr,
-                                  int32_t eff_cap, int64_t step, gpu::Stream stream) {
+                                  int32_t eff_cap, int64_t step, gpu::Stream stream,
+                                  int32_t seq_len_back = 0) {
         BasinArgs a;
         a.p[0] = scores_dev;
         a.p[1] = st.gpu_to_cpu;
@@ -924,6 +925,7 @@ struct BasinKvPool::Impl {
         a.n[8] = elig_end;
         a.n[9] = eff_cap;
         a.n[10] = cfg.successor_cofetch ? 1 : 0;
+        a.n[11] = std::max<int32_t>(0, seq_len_back);
         a.i64[0] = step;
 
         ResBuilder rb;
@@ -1112,7 +1114,7 @@ struct BasinKvPool::Impl {
 
     void launch_score(int32_t l, const float* q_dev, float* out_dev,
                       int32_t elig_start, int32_t elig_end, const int32_t* d_seq_len_ptr,
-                      gpu::Stream stream) {
+                      gpu::Stream stream, int32_t seq_len_back = 0) {
         LayerState& st = layers[static_cast<size_t>(l)];
         if (cfg.index_mode == BasinIndexMode::kQuestInt8 && st.idx_k_min == nullptr)
             throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
@@ -1123,6 +1125,8 @@ struct BasinKvPool::Impl {
         const int32_t M  = cfg.max_blocks();
         const int32_t G  = cfg.gqa_group();
         const int32_t rm = static_cast<int32_t>(cfg.gqa_reduce);
+        const int32_t back = std::max<int32_t>(0, seq_len_back);
+        const int32_t res_tok = cfg.resident_tokens();
         if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
             BasinArgs a;
             a.p[0] = q_dev;
@@ -1141,6 +1145,8 @@ struct BasinKvPool::Impl {
             a.n[6] = elig_start;
             a.n[7] = elig_end;
             a.n[8] = rm;
+            a.n[9] = back;
+            a.n[10] = res_tok;
             a.f[0] = cfg.sphere_beta;
 
             ResBuilder rb;
@@ -1174,6 +1180,8 @@ struct BasinKvPool::Impl {
             a.n[6] = elig_start;
             a.n[7] = elig_end;
             a.n[8] = rm;
+            a.n[9] = back;
+            a.n[10] = res_tok;
             a.f[0] = cfg.effective_alpha();
 
             ResBuilder rb;
@@ -2810,7 +2818,8 @@ void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, con
     st.seq_len = pos + 1;
 }
 
-void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override) {
+void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override,
+                                       int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!q_f32) throw std::invalid_argument("BasinKV: null lookahead q pointer");
     ScopedDevice dev(impl_->cfg.device_id);
@@ -2826,12 +2835,13 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
 
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
-    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    const int32_t eff_seq_len = std::max<int32_t>(0, st.seq_len - std::max<int32_t>(0, seq_len_back));
+    if (eff_seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
     // Externally scored layer (--basinkv-qsa trunk) has no Quest/Sphere lookahead to run; its blocks
     // are selected by submit_select_from_scores(). Degrade to "no lookahead" instead of scoring null.
     if (!st.idx_k_min && !st.sphere_packed) return;
 
-    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t nb = (eff_seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
     const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
     if (elig_end <= elig_start) return;
@@ -2869,7 +2879,7 @@ void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, fl
 }
 
 void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_dev,
-                                            void* main_stream, int32_t cap_override) {
+                                            void* main_stream, int32_t cap_override, int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!scores_dev) throw std::invalid_argument("BasinKV: null score plane for select");
     ScopedDevice dev(impl_->cfg.device_id);
@@ -2887,10 +2897,11 @@ void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_d
 
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
+    const int32_t eff_seq_len = std::max<int32_t>(0, st.seq_len - std::max<int32_t>(0, seq_len_back));
     // Short context (<= W * B): every block is resident linearly, nothing to select or fetch.
-    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    if (eff_seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
 
-    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t nb = (eff_seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
     const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
     if (elig_end <= elig_start) return;
@@ -2935,7 +2946,8 @@ void BasinKvPool::append_decode_token_graph_f32(int32_t layer, const float* k_f3
     st.device_state_dirty = true;
 }
 
-void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override) {
+void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override,
+                                             int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!impl_->use_uva) throw std::logic_error("BasinKV: graph lookahead requires UVA");
     if (!q_f32) throw std::invalid_argument("BasinKV: null graph lookahead q pointer");
@@ -2945,6 +2957,7 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
 
     const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
                                                 : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
+    const int32_t back = std::max<int32_t>(0, seq_len_back);
     const int32_t q_elems = impl_->cfg.n_head_q * impl_->cfg.head_dim;
     dispatch_stage_q_inc_step(st.q_staging, q_f32, q_elems, st.d_step, ms);
     st.device_state_dirty = true;
@@ -2955,9 +2968,9 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
 
     // 100% stream-ordered on main_stream inside Metal graph capture (ICB-compatible)
     impl_->launch_score(layer, st.q_staging, impl_->shared_scores,
-                        impl_->cfg.sink_blocks, 0, st.d_seq_len, ms);
+                        impl_->cfg.sink_blocks, 0, st.d_seq_len, ms, back);
     impl_->launch_topk_evict_rebind(st, impl_->shared_scores, impl_->cfg.sink_blocks, 0,
-                                    st.d_seq_len, st.d_step, eff_cap, 0, ms);
+                                    st.d_seq_len, st.d_step, eff_cap, 0, ms, back);
     impl_->launch_uva_gather(st, eff_cap, ms);
 }
 
