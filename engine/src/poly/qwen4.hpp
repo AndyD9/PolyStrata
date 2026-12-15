@@ -57,7 +57,7 @@ protected:
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     void curated_head(float* logits, int rows);
 #endif
     void load_block_drafter() override;
@@ -70,15 +70,15 @@ protected:
     bool can_fuse_draft() const override;
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
 #endif
-#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+#if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet (its kernels have no SYCL code)
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
@@ -832,7 +832,6 @@ private:
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
 #endif
-#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_en_ = true;
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
@@ -840,6 +839,7 @@ private:
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
     float* ple_ro_in_ = nullptr;
+#if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet
     bool tree_en_ = false;
     bool tree_force_ = false;
     float tree_temp_ = 1.0f;

@@ -4506,12 +4506,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const std::string name = arch ? arch->s : std::string();
     Options o = given;
 #if defined(STRATA_GPU_SYCL)
-    // Qwen4 on SYCL has no DFlash2 drafter yet (its kernels are not ported): a --draft-model is dropped and the draft
-    // block (MTP) guesses instead.
-    if (name == "qwen4exp" && !o.draft_model.empty()) {
-        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: no DFlash2 drafter yet, the draft block (MTP) guesses\n");
-        o.draft_model.clear();
-    }
     // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.
     if (name == "qwen4exp" && o.batch > 0)
         throw std::runtime_error("Qwen4 on SYCL: --batch (several answers written together) has no SYCL code yet");
@@ -20145,7 +20139,13 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
     win_tree_verify_ = false;
+#if defined(STRATA_GPU_SYCL)
+    // SYCL: the early commit of these rows always (Qwen4::fuse_draft_after_window() needs it to fuse the next draft;
+    // Metal's fused draft commits them itself)
+    on_trunk_done(pos_, t);
+#else
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#endif
     picks_ = picks;
     if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
@@ -21107,7 +21107,13 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         next_->window(tokens, t);
         return;
     }
+#if defined(STRATA_GPU_SYCL)
+    // SYCL: the early commit of these rows always (Qwen4::fuse_draft_after_window() needs it to fuse the next draft;
+    // Metal's fused draft commits them itself)
+    on_trunk_done(pos_, t);
+#else
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#endif
     picks_ = picks;
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {

@@ -94,7 +94,6 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
 /// Commit row mapping for read-only verify (linear 0..n_keep-1 when path==nullptr, or tree path idx[0..n_keep-1]).
 using Q4CommitPath = PolyCommitPath;
 
-#if !defined(STRATA_GPU_SYCL)
 /// Per-layer read-only GDN verify descriptor (zero writes to live past/state during verify).
 struct Q4GdnRoLayer {
     float* past;      ///< [conv_dim * 3] live conv state
@@ -114,6 +113,7 @@ void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w
 void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
                         int n_keep, const Q4CommitPath* path, void* stream);
 
+#if !defined(STRATA_GPU_SYCL)
 /// Per-layer KV pointers for single-launch tree KV compaction in keep().
 struct Q4KvCompactLayer {
     void* k_primary;  ///< keys (FP16) / k_codes (Q8_0/Q4_0) / k_nvfp4 (NVFP4)
@@ -259,7 +259,6 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          size_t stride = 0, unsigned snaps = 0,
                          int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
-#if !defined(STRATA_GPU_SYCL)
 /// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
 /// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
 void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -274,6 +273,7 @@ void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
                               const Q4CommitPath* path, void* stream);
 
+#if !defined(STRATA_GPU_SYCL)
 /// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
 void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,

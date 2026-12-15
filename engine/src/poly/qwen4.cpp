@@ -4,6 +4,9 @@
 #include "basinkv_paged.hpp"
 
 #include "draft_head_q4.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "draft_head_screen.hpp"
+#endif
 #include "fattn.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
@@ -11,7 +14,6 @@
 #include "qwen4_kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dense_tc.hpp"
-#include "draft_head_screen.hpp"
 #include "hc_fp8.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
@@ -735,12 +737,17 @@ void Qwen4::load_geometry() {
 #else
     bells_on_ = false;
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     {
         const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
+#if defined(STRATA_GPU_SYCL)
+        // SYCL: opt-in (=1), DFlash2 only (no DMTP drafter on SYCL), until it is measured faster there
+        mega_graph_ = mv && mv[0] == '1' && !opt_.draft_model.empty();
+#else
         // Auto-enable MEGA_GRAPH on CUDA for DFlash2 (DMTP keeps opt-in =1 because DMTP device-embed
         // adds ~0.32 ms/round wall overhead vs host-embed).
         mega_graph_ = (mv && mv[0] == '1') || (!(mv && mv[0] == '0') && !opt_.draft_model.empty());
+#endif
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
@@ -764,6 +771,13 @@ void Qwen4::load_geometry() {
         if (const char* e = std::getenv("STRATA_POLY_TREE_TEMP"); e && *e) tree_temp_ = std::strtof(e, nullptr);
         if (const char* e = std::getenv("STRATA_POLY_TREE_DECAY"); e && *e) tree_decay_ = std::strtof(e, nullptr);
         if (const char* e = std::getenv("STRATA_POLY_TREE_WIDTH"); e && *e) tree_width_ = std::atoi(e);
+    }
+#else
+    {
+        // SYCL: read-only GDN verify on by default, as on CUDA (=0 off); no tree verify yet (its kernels have no SYCL
+        // code), so STRATA_POLY_TREE is not read
+        const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+        ro_verify_en_ = !(rv && rv[0] == '0');
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -941,14 +955,9 @@ void Qwen4::validate_draft_head_options() {
         throw std::runtime_error(
             "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_QWEN4_DRAFT_HEAD2=1");
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
     if (draft_head_q4_)
-        throw std::runtime_error("qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 is supported on CUDA and HIP only");
-#endif
-#if defined(STRATA_GPU_SYCL)
-    if (!draft_vocab_file_.empty() && (opt_.draft_model.empty() || dg_ != nullptr))
-        throw std::runtime_error(
-            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP is supported on CUDA, HIP and Metal only");
+        throw std::runtime_error("qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 is supported on CUDA, HIP and SYCL only");
 #endif
 
     if (!draft_vocab_file_.empty()) {
@@ -967,7 +976,7 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     // Pass 1 only (output_.p is populated after dense_ allocation). Only build an MTP draft head when the embedded
     // or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
     const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
@@ -1003,7 +1012,7 @@ void Qwen4::load_drafter() {
                          "target output.weight untouched)\n",
                          mtp_head_rows_, n_vocab_, mtp_dvocab_ ? ", curated vocab" : "",
                          (double) q4_bytes / 1048576.0, (double) ((size_t) n_rows * orig_row_bytes) / 1048576.0);
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         } else if (q4_draft_head_indexed_supported(output_.type)) {
             mtp_head_rows_ = (int)n_rows;
             std::fprintf(stderr, "strata-poly: qwen4: MTP curated draft vocab (%d/%d rows, zero-copy indexed, "
@@ -1065,7 +1074,7 @@ void Qwen4::load_drafter() {
                      head2_rows_, q4_head2_bytes(head2_rows_) / 1048576.0);
     }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     // Universal 2-bit shortlist draft head (--draft-screen / STRATA_POLY_DRAFT_SCREEN=1):
     // builds ONE shared table reused by MTP, DMTP, and DFlash2 (0 duplicate 151.6 MiB allocation).
     if (mtp_active && output_.p && !draft_head_q4_ && !head2_ && draft_head_screen_enabled() &&
@@ -1113,7 +1122,6 @@ bool Qwen4::pick_guess(Likeliest* out) {
 }
 #else
 bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
-#if !defined(STRATA_GPU_SYCL)
     if (!output_.p || n_rows <= 0 || !draft_head_screen_supported(output_.type, n_embd_)) return false;
     if (shared_screen_table_ && shared_screen_rows_ == n_rows) return true;
     if (shared_screen_table_) return false;   // already packed for a different row count
@@ -1143,14 +1151,9 @@ bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
     shared_screen_rows_ = n_rows;
     pre_alloc_screen_bytes_ = tbl_bytes + dv_bytes;
     return true;
-#else
-    (void) n_rows;
-    return false;
-#endif
 }
 
 void Qwen4::ensure_mtp_leviathan_scratch() {
-#if !defined(STRATA_GPU_SYCL)
     if (!d_mtp_q_ids_) {
         d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP Leviathan q_ids");
         d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "MTP Leviathan q_p");
@@ -1160,11 +1163,9 @@ void Qwen4::ensure_mtp_leviathan_scratch() {
     if (!mtp_screen_active_ && !mtp_topk_scratch_) {
         mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "MTP Leviathan topk scratch");
     }
-#endif
 }
 bool Qwen4::pick_guess(Likeliest* out) {
     mtp_drew_stochastic_ = false;
-#if !defined(STRATA_GPU_SYCL)
     const auto& dctx = dflash2_draw_context();
     const bool want_stoch = (dctx.temperature > 0.0f);
     if (mtp_screen_active_ && shared_screen_table_) {
@@ -1188,12 +1189,10 @@ bool Qwen4::pick_guess(Likeliest* out) {
                                &out->prob, st_);
         return true;
     }
-#endif
     if (head2_) {
         q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
         return true;
     }
-#if !defined(STRATA_GPU_SYCL)
     if (want_stoch) {
         ensure_mtp_leviathan_scratch();
         const int64_t nrows = mtp_logits_rows_ > 0 ? mtp_logits_rows_ : (int64_t) Engine::draft_rows();
@@ -1211,7 +1210,6 @@ bool Qwen4::pick_guess(Likeliest* out) {
         q4_likeliest_remap(logits_, mtp_head_rows_, mtp_dvocab_, out, st_);
         return true;
     }
-#endif
     return false;
 }
 
@@ -1628,7 +1626,7 @@ void Qwen4::load_block_drafter() {
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
         bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
         const bool df2_want_screen =
             !draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_);
         bind_rows = active_rows = df2_want_screen ? (int64_t) n_vocab_ : (int64_t) Engine::draft_rows();
@@ -1636,7 +1634,7 @@ void Qwen4::load_block_drafter() {
         bind_rows = active_rows = Engine::draft_rows();
 #endif
     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     if (!draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_) &&
         draft_vocab_ids_.empty() && ensure_shared_draft_screen(active_rows)) {
         d->set_shared_screen_table(shared_screen_table_);
@@ -3541,13 +3539,11 @@ void Qwen4::ple(Block& B, int n) {
             return;
         }
 #endif
-#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && ple_ro_in_) {
             q4_ple_conv_res_ro(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, ple_ro_in_, r_,
                                hc_dim_, ple_conv_k_, ple_dil_, n, st_);
             return;
         }
-#endif
         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
                         n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
                         snap_bits_, (int) snap_dtype_, d_snap_ovf_);
@@ -3599,7 +3595,7 @@ void Qwen4::on_loaded() {
         seg_slot_stride_ = n_seq;
     }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (mega_graph_ && all_cached() && !split_ && opt_.batch == 0 && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
         const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
         bool type_ok = false;
@@ -3653,6 +3649,8 @@ void Qwen4::on_loaded() {
                          (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
         }
     }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     // Auto-enable 4-bit bit-plane LM head AFTER fill_expert_cache() when all experts are resident and >=512 MiB
     // free VRAM remains (never steals expert cache slots on partial-VRAM cards; STRATA_POLY_LM_HEAD_SM120=0 disables).
     if (!lm_head_sm120_ && all_cached() && output_.p && output_.scale == 1.0f &&
@@ -3950,7 +3948,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             return;
         }
 #endif
-#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && d_gdn_ro_ && S.gdn_ro_idx >= 0) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
             q4_gdn_decode_fused_ro(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
@@ -3960,7 +3957,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
-#endif
         q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
                             fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
@@ -6660,13 +6656,11 @@ bool Qwen4::can_fuse_draft() const {
     if (bell_ || in_read_ || df2_ring_dirty_ || df2_row_off_ != 0 || df2_in_replay_) return false;
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos_)) return false;
     return true;
-#elif !defined(STRATA_GPU_SYCL)
+#else
     return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
            ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !win_tree_verify_ &&
            all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
            dflash2_draw_context().temperature <= 0.0f;
-#else
-    return false;
 #endif
 }
 
@@ -6694,7 +6688,7 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
     df2_fused_pos0_ = pos_;
     df2_fused_n_ = t;  // refined to exact right+1 in on_fused_draft_synced()
     return true;
-#elif !defined(STRATA_GPU_SYCL)
+#else
     if (!can_fuse_draft() || !w || !d_picks_ || t < 1 || t > DFlash2Drafter::kMaxRows) return false;
     if (df2_early_n_ != t || df2_early_pos0_ != pos_) return false;
     const int nd = std::min(opt_.window - 1, df2_->block_size() - 1);
@@ -6712,10 +6706,6 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
     if (!df2_->draft_launch_mega(ev_mega_verify_, err)) return false;
     df2_mega_inflight_ = true;
     return true;
-#else
-    (void) w;
-    (void) t;
-    return false;
 #endif
 }
 
@@ -7219,7 +7209,6 @@ void Qwen4::on_burst_rollback() {
     dmtp_in_window_out_ = false;
 }
 
-#if !defined(STRATA_GPU_SYCL)
 bool Qwen4::ro_verify_supported() const {
     if (!ro_verify_en_ || s_dim_ != 128 || n_gdn_slots_ <= 0 || opt_.window <= 1 || opt_.window > 16) return false;
     if (split_ || next_ || pass_ || opt_.batch != 0 || loop_on()) return false;
@@ -7288,7 +7277,7 @@ void Qwen4::alloc_ro_verify() {
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
                  (double) old_snaps / 1048576.0);
 
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
     if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
@@ -7359,7 +7348,6 @@ void Qwen4::commit_ro_verify(int n) {
                            nullptr, st_);
     }
 }
-#endif
 
 #if !defined(STRATA_GPU_SYCL)
 bool Qwen4::tree_verify_supported() const {
@@ -7443,7 +7431,7 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     }
 }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 void Qwen4::finish_fused_draft() {
     if (!df2_mega_inflight_ || !df2_) return;
     df2_mega_inflight_ = false;
@@ -8196,9 +8184,9 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     ahead_pos_ = -1;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 void Qwen4::curated_head(float* logits, int rows) {
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (!mtp_head_sub_) {
         q4_draft_head_indexed_gemv(output_.p, output_.type, mtp_dvocab_, xn_, xq_, logits, n_embd_,
                                    mtp_head_rows_, rows, st_);
@@ -8285,7 +8273,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     if (mtp_screen_active_) return;   // pick_guess() scores & samples directly via shared 2-bit DraftHeadScreen
 #endif
     if (head2_) return;   // pick_guess() scores the rows from xn_
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     if (mtp_head_q4_) {
         q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
         finish_logits(logits_, 1);
@@ -8705,7 +8693,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             continue;
         }
 #endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
         if (mtp_head_q4_) {
             q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, wlogits_, n_embd_, mtp_head_rows_, m,
                                output_.scale, st_);
