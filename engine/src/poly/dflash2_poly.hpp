@@ -31,7 +31,7 @@ namespace strata::poly {
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
 #else
     static constexpr int kLandingRows = kMaxRows;
@@ -185,7 +185,7 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
     /// real committed ring KV + Block 1's 70 KB speculative KV scratch (`spec_k`/`spec_v`, zero ring pollution!).

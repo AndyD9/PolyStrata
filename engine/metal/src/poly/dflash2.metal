@@ -543,6 +543,13 @@ kernel void df2_kv_ring(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgrou
     if (tag != nullptr && h == 0 && d == 0u) tag[slot] = (long(*epoch_ptr) << 32) | long(pr);
 }
 
+kernel void df2_save_spec_kv(constant Df2Args& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    const int cnt = a.n[0];
+    if (int(i) >= cnt) return;
+    static_cast<device float*>(a.p[2])[i] = static_cast<device const float*>(a.p[0])[i];
+    static_cast<device float*>(a.p[3])[i] = static_cast<device const float*>(a.p[1])[i];
+}
+
 // ============================================================================
 // Zero-smem, zero-barrier GQA Attention (128 threads = 4 SIMD groups = 4 Q heads per (tile, row, chunk))
 // ============================================================================
@@ -550,7 +557,7 @@ kernel void df2_kv_ring(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgrou
 kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
     const int ring_slots = a.n[0], window = a.n[1], n_heads = a.n[2], n_kv = a.n[3];
-    const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6];
+    const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6], n_spec = a.n[7];
     const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
 
@@ -567,8 +574,10 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
 
     const int s = *static_cast<device const int*>(a.p[5]);
     const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
-    const int nctx = s - lo;
-    const int nkeys = nctx + n_blk;
+    const int nprev = s - lo;
+    const int s_real = s - n_spec;
+    const int nctx = (s_real > lo) ? (s_real - lo) : 0;
+    const int nkeys = nprev + n_blk;
     const int k_begin = chunk * kAttnChunk;
     if (k_begin >= nkeys) return;
 
@@ -580,6 +589,8 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
     device float* part = static_cast<device float*>(a.p[6]);
     device const long* tag = static_cast<device const long*>(a.p[7]);
     device const int* epoch_ptr = static_cast<device const int*>(a.p[8]);
+    device const float* spec_k = static_cast<device const float*>(a.p[9]);
+    device const float* spec_v = static_cast<device const float*>(a.p[10]);
     const long ep = tag != nullptr ? (long(*epoch_ptr) << 32) : 0L;
 
     const float scale = rsqrt(float(kHd));
@@ -595,19 +606,29 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
     for (int k = k_begin; k < k_end; ++k) {
         bool ok = true;
         ulong off = 0;
+        device const float* ksrc = kblk;
+        device const float* vsrc = vblk;
         if (k < nctx) {
             const int p = lo + k;
             const int slot = p % ring_slots;
             if (window > 0 && p <= s + row - window) ok = false;
             if (ok && tag != nullptr && tag[slot] != (ep | long(p))) ok = false;
             off = (kv_ring_base + ulong(slot)) * ulong(kHd) + ulong(lane) * 4ul;
+            ksrc = kring;
+            vsrc = vring;
+        } else if (k < nprev) {
+            const int p = lo + k;
+            if (window > 0 && p <= s + row - window) ok = false;
+            off = (ulong(p - s_real) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
+            ksrc = spec_k;
+            vsrc = spec_v;
         } else {
-            if (is_causal && (k - nctx) > row) ok = false;
-            off = (ulong(k - nctx) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
+            if (is_causal && (k - nprev) > row) ok = false;
+            off = (ulong(k - nprev) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
         }
         if (!ok) continue;
 
-        const float4 kv = *reinterpret_cast<device const float4*>((k < nctx ? kring : kblk) + off);
+        const float4 kv = *reinterpret_cast<device const float4*>(ksrc + off);
         const float sc = simd_sum(dot(qv, kv));
         const float mn = max(m_i, sc);
         const float corr = (m_i == -INFINITY) ? 0.0f : exp(m_i - mn);
@@ -615,7 +636,7 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
         l_i = l_i * corr + p;
         m_i = mn;
 
-        const float4 vv = *reinterpret_cast<device const float4*>((k < nctx ? vring : vblk) + off);
+        const float4 vv = *reinterpret_cast<device const float4*>(vsrc + off);
         ov = fma(float4(p), vv, ov * corr);
     }
 

@@ -760,9 +760,11 @@ void Qwen4::load_geometry() {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
 #if defined(STRATA_GPU_METAL)
         // Auto-enable GDN read-only verify on <= 24 GiB Macs (eliminates up to 379 MiB of recurrent state
-        // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache); keep opt-in (=1)
-        // on Large-RAM Macs where snapshots already fit and fused next-round DFlash2 stays fastest.
-        ro_verify_en_ = (rv && rv[0] == '1') || (!(rv && rv[0] == '0') && metal_small_ram_cap() != SIZE_MAX);
+        // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache) AND whenever DFlash2
+        // is loaded (unlocks zero-replay M<=15 RO burst verify for 2-block chained DFlash2 B=8->15 while
+        // keeping single-sync fused next-round DFlash2 active on M=8 rounds).
+        ro_verify_en_ = (rv && rv[0] == '1') ||
+                        (!(rv && rv[0] == '0') && (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty()));
 #else
         ro_verify_en_ = !(rv && rv[0] == '0');
 #endif

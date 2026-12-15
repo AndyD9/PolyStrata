@@ -1034,7 +1034,7 @@ bool run_synthetic_suite() {
 #endif
             cudaFree(d_phead);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
             // Test warm_commit() + commit_after() (with extra rejected rows!) vs standard draft() bit-exact parity
             {
                 ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", "1");

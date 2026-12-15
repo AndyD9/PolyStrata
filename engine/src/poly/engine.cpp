@@ -11042,7 +11042,7 @@ int Engine::far_rows() const {
 
 int Engine::card_rows() const {
     const int base = far_rows();
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     if (ro_verify_supported() && block_guess_) {
         return std::max(base, std::max(opt_.window, 15) * n_used_);
     }
