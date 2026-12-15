@@ -330,6 +330,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     LPLines,
     LogprobEntries,
     PP_DONE_TAIL,
+    STRATA_PROGRESS_EVENT as _STRATA_PROGRESS_EVENT,
     _is_json,
     _same_json,
     _structured_logprobs,
@@ -350,6 +351,188 @@ except ImportError:
 
 
 _RAW_SSE_BATCH = object()
+
+
+class _StrataProgressTracker:
+    """Per-request opt-in SSE progress state (X-Strata-Progress: 1).
+
+    Tracks queue wait and prompt prefill progress independently per HTTP request so concurrent
+    requests under --batch or Replicas never cross-talk, and closes permanently once the first
+    generated output token arrives.
+    """
+
+    def __init__(self, min_interval_s: float = 0.4, min_percent_delta: int = 5):
+        self.min_interval_s = float(min_interval_s)
+        self.min_percent_delta = int(min_percent_delta)
+        self.closed = False
+        self.last_stage: str | None = None
+        self.last_percent: int | None = None
+        self.last_done: int | None = None
+        self.last_emitted_at: float = 0.0
+        self.prompt_total: int = 0
+        self.cached_tokens: int = 0
+        self.initial_cached: int | None = None
+        self.prefill_total: int = 0
+        self.high_water_percent: int = 0
+        self.high_water_done: int = 0
+        self.has_prefill: bool = False
+        self.pending_event: dict | None = None
+
+    def reset_for_retry(self) -> None:
+        """Reset cached-prefix assumptions before a cold retry (e.g. non-finite logits)
+        while preserving the monotonic high-water percentage so the UI never regresses."""
+        self.initial_cached = None
+        self.cached_tokens = 0
+        self.prompt_total = 0
+        self.prefill_total = 0
+        self.high_water_done = 0
+
+    def mark_queued(self) -> bool:
+        if self.closed or self.last_stage == "queued":
+            return False
+        self.pending_event = {
+            "stage": "queued",
+            "prefill_done": 0,
+            "prefill_total": 0,
+            "cached_tokens": 0,
+            "percent": 0,
+        }
+        self.last_stage = "queued"
+        self.last_percent = None
+        self.last_done = None
+        self.last_emitted_at = time.monotonic()
+        return True
+
+    def mark_prefilling_unknown(self) -> bool:
+        """Transition into prefilling without locking initial_cached or fabricating a percent
+        (e.g. coalesced co-read or slot_read before a RESUME/PP count is available)."""
+        if self.closed or self.last_stage == "prefilling":
+            return False
+        self.pending_event = {
+            "stage": "prefilling",
+            "prefill_done": 0,
+            "prefill_total": 0,
+            "cached_tokens": 0,
+            "percent": 0,
+        }
+        self.last_stage = "prefilling"
+        self.last_emitted_at = time.monotonic()
+        return True
+
+    def mark_resume(self, reused: int, total: int) -> bool:
+        if self.closed:
+            return False
+        total = max(0, int(total))
+        reused = max(0, min(int(reused), total))
+        self.prompt_total = total
+        if self.initial_cached is None:
+            self.initial_cached = reused
+            self.cached_tokens = reused
+        else:
+            self.cached_tokens = min(self.initial_cached, total)
+        cached = self.cached_tokens
+        prefill_total = max(0, total - cached)
+        if prefill_total <= PP_DONE_TAIL:
+            return False
+        prefill_done = max(0, min(reused - cached, prefill_total))
+        percent = min(99, max(0, int((prefill_done * 100) // prefill_total)))
+        if self.has_prefill and percent < self.high_water_percent:
+            percent = self.high_water_percent
+        if self.has_prefill:
+            if prefill_total == self.prefill_total:
+                prefill_done = max(prefill_done, self.high_water_done)
+            else:
+                prefill_done = max(prefill_done, (percent * prefill_total) // 100)
+            prefill_done = min(prefill_done, prefill_total)
+        stage_changed = self.last_stage != "prefilling"
+        if (
+            not stage_changed
+            and self.last_percent is not None
+            and percent == self.last_percent
+            and prefill_done <= (self.last_done or 0)
+        ):
+            self.prefill_total = prefill_total
+            self.high_water_percent = max(self.high_water_percent, percent)
+            self.high_water_done = max(self.high_water_done, prefill_done)
+            self.has_prefill = True
+            return False
+        self.pending_event = {
+            "stage": "prefilling",
+            "prefill_done": prefill_done,
+            "prefill_total": prefill_total,
+            "cached_tokens": cached,
+            "percent": percent,
+        }
+        self.last_stage = "prefilling"
+        self.last_percent = percent
+        self.last_done = prefill_done
+        self.prefill_total = prefill_total
+        self.high_water_percent = max(self.high_water_percent, percent)
+        self.high_water_done = prefill_done
+        self.has_prefill = True
+        self.last_emitted_at = time.monotonic()
+        return True
+
+    def mark_prefill(self, read: int, total: int) -> bool:
+        if self.closed:
+            return False
+        total = max(0, int(total))
+        read = max(0, min(int(read), total))
+        if total <= 0:
+            return False
+        cached = min(self.cached_tokens, total)
+        prefill_total = max(0, total - cached)
+        if prefill_total <= 0 or total - read <= PP_DONE_TAIL:
+            return False
+        prefill_done = max(0, min(read - cached, prefill_total))
+        percent = min(99, max(0, int((prefill_done * 100) // prefill_total)))
+        if self.has_prefill and percent < self.high_water_percent:
+            percent = self.high_water_percent
+        if self.has_prefill:
+            if prefill_total == self.prefill_total:
+                prefill_done = max(prefill_done, self.high_water_done)
+            else:
+                prefill_done = max(prefill_done, (percent * prefill_total) // 100)
+            prefill_done = min(prefill_done, prefill_total)
+        now = time.monotonic()
+        stage_changed = self.last_stage != "prefilling"
+        pct_delta = abs(percent - self.last_percent) if self.last_percent is not None else 100
+        elapsed = now - self.last_emitted_at
+        if not (
+            stage_changed
+            or pct_delta >= self.min_percent_delta
+            or (elapsed >= self.min_interval_s and (percent != self.last_percent or prefill_done != self.last_done))
+        ):
+            self.prefill_total = prefill_total
+            self.high_water_percent = max(self.high_water_percent, percent)
+            self.high_water_done = max(self.high_water_done, prefill_done)
+            self.has_prefill = True
+            return False
+        self.pending_event = {
+            "stage": "prefilling",
+            "prefill_done": prefill_done,
+            "prefill_total": prefill_total,
+            "cached_tokens": cached,
+            "percent": percent,
+        }
+        self.last_stage = "prefilling"
+        self.last_percent = percent
+        self.last_done = prefill_done
+        self.prefill_total = prefill_total
+        self.high_water_percent = max(self.high_water_percent, percent)
+        self.high_water_done = prefill_done
+        self.has_prefill = True
+        self.last_emitted_at = now
+        return True
+
+    def close(self) -> None:
+        self.closed = True
+        self.pending_event = None
+
+    def take_pending(self) -> dict | None:
+        ev = self.pending_event
+        self.pending_event = None
+        return ev
 
 
 def _fast_stream():
@@ -1597,6 +1780,7 @@ class StrataEngine:
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+        self._solo_live: dict | None = None
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
@@ -1819,6 +2003,7 @@ class StrataEngine:
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self._solo_live = None
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -2526,7 +2711,8 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, phase="prefill"):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, phase="prefill",
+                 prompt_len: int = 0, live: dict | None = None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -2542,6 +2728,7 @@ class StrataEngine:
         stall_state: dict = {}
         held = NO_LINE                               # a line read while looking for a token's LP line
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
+        tracker = getattr(cancel, "_strata_progress", None)
 
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
@@ -2577,6 +2764,11 @@ class StrataEngine:
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
             if line.startswith("T "):
                 cur_phase = "decode"
+                if tracker is not None:
+                    tracker.close()
+                if live is not None and live.get("first_token") is None:
+                    live["state"] = "decoding"
+                    live["first_token"] = time.time()
                 t = int(line[2:])
                 if want_lp:
                     # the engine writes the token and its LP line in one flush: the next line is that one, or a
@@ -2614,9 +2806,16 @@ class StrataEngine:
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
+                    at_tok, tot_tok = int(f[1]), int(f[2])
+                    self.progress = (at_tok, tot_tok)
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    if live is not None and live.get("state") == "reading":
+                        live["prompt_read"] = max(int(live.get("prompt_read") or 0), at_tok)
+                        live["prompt_total"] = max(int(live.get("prompt_total") or 0), tot_tok)
+                        live["prefill_started"] = True
+                    if tracker is not None:
+                        tracker.mark_prefill(at_tok, tot_tok)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -2625,7 +2824,16 @@ class StrataEngine:
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
-                    self.reused = int(line.split()[1])
+                    reused = int(line.split()[1])
+                    self.reused = reused
+                    if live is not None:
+                        if live.get("initial_reused") is None:
+                            live["initial_reused"] = reused
+                            live["prompt_reused"] = reused
+                        live["prompt_read"] = max(int(live.get("prompt_read") or 0), reused)
+                        live["prefill_started"] = True
+                    if tracker is not None and prompt_len > 0 and tracker.mark_resume(reused, prompt_len):
+                        yield None
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
@@ -2907,6 +3115,8 @@ class StrataEngine:
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
         beat = time.monotonic()
+        tracker = getattr(cancel, "_strata_progress", None)
+        acquired_ctl = False
         try:
             while True:
                 deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -2922,7 +3132,30 @@ class StrataEngine:
                     if turn and new and ADMIT_SHORT_FIRST > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
-                if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
+                acquired = False
+                if turn and left > 0:
+                    if tracker is not None:
+                        acquired = self.ctl.acquire(blocking=False)
+                        if not acquired:
+                            if getattr(cancel, "_strata_preslot", None) is None:
+                                if tracker.mark_queued():
+                                    yield None
+                            elif tracker.pending_event is not None:
+                                yield None
+                            if cancel.is_set():
+                                return False
+                            left = deadline - time.monotonic() if deadline is not None else 0.5
+                            if deadline is not None and left <= 0:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            acquired = self.ctl.acquire(timeout=min(0.5, left))
+                            if not acquired and tracker.pending_event is not None:
+                                yield None
+                    else:
+                        acquired = self.ctl.acquire(timeout=min(0.5, left))
+                if acquired:
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
                     if new and ADMIT_SHORT_FIRST > 0:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
@@ -2935,10 +3168,19 @@ class StrataEngine:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.ctl.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        acquired_ctl = True
                         break
                     self.ctl.release()                  # it died (or is being restarted) while this one was getting
                     turn = False                        # the lines: not the engine this request was meant for
                 if not turn:
+                    if tracker is not None:
+                        if getattr(cancel, "_strata_preslot", None) is None:
+                            if tracker.mark_queued():
+                                yield None
+                        elif tracker.pending_event is not None:
+                            yield None
+                    if cancel.is_set():
+                        return False
                     with self.slot_cv:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
@@ -2948,17 +3190,25 @@ class StrataEngine:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
+                    if tracker is not None and tracker.pending_event is not None:
+                        yield None
                 if cancel.is_set():
                     return False
                 if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as the engine's own wait
                     beat = time.monotonic()
                     yield None
+                    if cancel.is_set():
+                        return False
         finally:
             with self.slot_cv:
                 previous_waiting = self.waiting
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
+                if not acquired_ctl:
+                    rel = getattr(self, "_release_preslot_locked", None)
+                    if rel is not None:
+                        rel(cancel)
                 if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
@@ -3023,25 +3273,51 @@ class StrataEngine:
     def _cvec_wait(self, v: int, cancel, owner):
         """Generator: wait for a matching (or empty) batch without holding ctl or a slot. False = cancelled."""
         beat = time.monotonic()
-        while True:
-            deadline = getattr(cancel, "_strata_queue_deadline", None)
-            if deadline is not None and time.monotonic() >= deadline:
-                self._cvec_unwait(self.gen, owner)
-                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if cancel.is_set():
-                self._cvec_unwait(self.gen, owner)
-                return False
-            with self.slot_cv:
-                st = self._cvec_gate().get(self.gen)
-                ok = self._cvec_admittable(st, v)
-                if not ok and st is not None and st[1] and st[0] != v and st[3] is None:
-                    st[3] = (v, owner)                   # register early, before taking ctl
-                if ok:
-                    return True
-                self.slot_cv.wait(timeout=0.5)           # always wait: no busy spin when wait says go but try says no
-            if time.monotonic() - beat >= 10.0:         # heartbeat like _take_control, for disconnect detection
-                beat = time.monotonic()
-                yield None
+        tracker = getattr(cancel, "_strata_progress", None)
+        claimed_gen = None
+        try:
+            while True:
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._cvec_unwait(claimed_gen if claimed_gen is not None else self.gen, owner)
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if cancel.is_set():
+                    self._cvec_unwait(claimed_gen if claimed_gen is not None else self.gen, owner)
+                    return False
+                wait_needed = False
+                with self.slot_cv:
+                    gen_now = self.gen
+                    st = self._cvec_gate().get(gen_now)
+                    ok = self._cvec_admittable(st, v)
+                    if not ok and st is not None and st[1] and st[0] != v and st[3] is None:
+                        st[3] = (v, owner)                   # register early, before taking ctl
+                        claimed_gen = gen_now
+                    if ok:
+                        return True
+                    if tracker is not None and tracker.last_stage != "queued":
+                        wait_needed = True
+                    else:
+                        self.slot_cv.wait(timeout=0.5)       # always wait: no busy spin when wait says go but try says no
+                if wait_needed:
+                    if tracker.mark_queued():
+                        yield None
+                    if cancel.is_set():
+                        self._cvec_unwait(claimed_gen if claimed_gen is not None else self.gen, owner)
+                        return False
+                    with self.slot_cv:
+                        st = self._cvec_gate().get(self.gen)
+                        if self._cvec_admittable(st, v):
+                            return True
+                        self.slot_cv.wait(timeout=0.5)
+                if time.monotonic() - beat >= 10.0:         # heartbeat like _take_control, for disconnect detection
+                    beat = time.monotonic()
+                    yield None
+                    if cancel.is_set():
+                        self._cvec_unwait(claimed_gen if claimed_gen is not None else self.gen, owner)
+                        return False
+        except BaseException:
+            self._cvec_unwait(claimed_gen if claimed_gen is not None else self.gen, owner)
+            raise
 
     def _cvec_unwait(self, gen: int, owner) -> None:
         """Drop this request's pending waiter claim (cancel / timeout) so it cannot block others."""
@@ -3051,22 +3327,36 @@ class StrataEngine:
                 st[3] = None
             self.slot_cv.notify_all()
 
-    def _release_preslot(self, cancel):
-        """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
+    def _release_preslot_locked(self, cancel):
+        """STRATA_COALESCE_PREFILL: release a pre-assigned slot (caller holds slot_cv)."""
         slot = getattr(cancel, "_strata_preslot", None)
         if slot is None:
             return
+        preslot_gen = getattr(cancel, "_strata_preslot_gen", None)
         cancel._strata_preslot = None
-        with self.slot_cv:
+        cancel._strata_preslot_gen = None
+        if preslot_gen is not None and preslot_gen != self.gen:
+            return
+        if 0 <= slot < len(self.slot_busy):
             self.slot_busy[slot] = False
-            self.slot_claims.discard(slot)
-            active_decode = self.__dict__.get("active_decode_slots")
-            if active_decode is not None:
-                active_decode.discard(slot)
-            paused_slots = self.__dict__.get("slot_paused")
-            if paused_slots is not None:
-                paused_slots.discard(slot)
-            self.slot_cv.notify_all()
+        slot_live = getattr(self, "slot_live", None)
+        if slot_live is not None and 0 <= slot < len(slot_live):
+            slot_live[slot] = None
+        self.slot_claims.discard(slot)
+        active_decode = self.__dict__.get("active_decode_slots")
+        if active_decode is not None:
+            active_decode.discard(slot)
+        paused_slots = self.__dict__.get("slot_paused")
+        if paused_slots is not None:
+            paused_slots.discard(slot)
+        self.slot_cv.notify_all()
+
+    def _release_preslot(self, cancel):
+        """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
+        if getattr(cancel, "_strata_preslot", None) is None:
+            return
+        with self.slot_cv:
+            self._release_preslot_locked(cancel)
 
     def _co_n(self) -> int:
         """The prompts one read takes together (STRATA_COALESCE_PREFILL).  Unset: an engine that says co_read=1
@@ -3117,8 +3407,20 @@ class StrataEngine:
                 self.slot_claims.add(slot)
                 active_decode.add(slot)
                 self.slot_held[slot] = []
+                if slot < len(self.slot_live):
+                    self.slot_live[slot] = {
+                        "slot": slot, "request_id": getattr(rq, "_strata_request_id", None),
+                        "state": "reading", "prefill_started": True,
+                        "prompt_tokens": len(prompt), "prompt_total": len(prompt),
+                        "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
+                        "generated": 0, "started": time.time(), "first_token": None,
+                    }
                 rq._strata_preslot = slot
+                rq._strata_preslot_gen = self.gen
                 rq._strata_co = True
+                f_tracker = getattr(rq, "_strata_progress", None)
+                if f_tracker is not None:
+                    f_tracker.mark_prefilling_unknown()
                 total += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_prompt_bytes", None)))
         for slot, prompt, payload_bytes in picked:
@@ -3289,23 +3591,30 @@ class StrataEngine:
             self._cvec_next_id = getattr(self, "_cvec_next_id", 0) + 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
         cvec_entered, cvec_gen = False, None
-        while True:
-            go = yield from self._cvec_wait(my_cvec, cancel, cvec_gen_id)
-            if not go:
-                self._release_preslot(cancel)
-                return
-            ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                               prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
-            if not ok:
+        solo_live = None
+        initial_reused = None
+        try:
+            while True:
+                go = yield from self._cvec_wait(my_cvec, cancel, cvec_gen_id)
+                if not go:
+                    self._release_preslot(cancel)
+                    return
+                ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                                   prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
+                if not ok:
+                    self._cvec_unwait(self.gen, cvec_gen_id)
+                    self._release_preslot(cancel)
+                    return
+                born = self.gen
+                if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
+                    self.ctl.release()
+                    continue                                # back to _cvec_wait, without ctl or slot
+                cvec_entered, cvec_gen = True, born
+                break
+        finally:
+            if not cvec_entered:
                 self._cvec_unwait(self.gen, cvec_gen_id)
                 self._release_preslot(cancel)
-                return
-            born = self.gen
-            if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
-                self.ctl.release()
-                continue                                # back to _cvec_wait, without ctl or slot
-            cvec_entered, cvec_gen = True, born
-            break
         holding = True                                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
@@ -3316,9 +3625,15 @@ class StrataEngine:
         waiter_id = None
         resuming_slot = False
         pre = getattr(cancel, "_strata_preslot", None)
+        pre_gen = getattr(cancel, "_strata_preslot_gen", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
-            slot, cancel._strata_preslot = pre, None
-            has_decode_permit = True                    # _coalesce() already reserved slot in active_decode_slots
+            cancel._strata_preslot = None
+            cancel._strata_preslot_gen = None
+            if pre_gen is None or pre_gen == born:
+                slot = pre
+                has_decode_permit = True                # _coalesce() already reserved slot in active_decode_slots
+            else:
+                cancel._strata_co = False
         seeded_stochastic = (
             (sampling or {}).get("seed") not in (None, 0)
             and float((sampling or {}).get("temperature") or 0.0) > 0.0
@@ -3358,6 +3673,14 @@ class StrataEngine:
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
+                    solo_live = {"slot": 0, "request_id": getattr(cancel, "_strata_request_id", None),
+                                 "state": "decoding" if first_at is not None else "reading",
+                                 "prefill_started": True,
+                                 "prompt_tokens": orig_len, "prompt_total": orig_len,
+                                 "prompt_read": 0, "prompt_reused": initial_reused or 0,
+                                 "initial_reused": initial_reused, "generated": len(out),
+                                 "started": began, "first_token": first_at}
+                    self._solo_live = solo_live
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -3376,8 +3699,10 @@ class StrataEngine:
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q, phase="prefill"):
+                                           want_lp=want_lp, lines_q=lines_q, phase="prefill",
+                                           prompt_len=len(prompt), live=solo_live):
                         if pending:
+                            solo_live["generated"] = len(out) + len(pending)
                             if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
                                 batch = tuple(pending)
                                 pending.clear()
@@ -3392,6 +3717,8 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    if solo_live is not None and solo_live.get("initial_reused") is not None:
+                        initial_reused = solo_live["initial_reused"]
                     if pending:
                         if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
                             batch = tuple(pending)
@@ -3403,10 +3730,21 @@ class StrataEngine:
                                 t = pending.pop(0)
                                 out.append(t)
                                 yield t
+                    if solo_live is not None:
+                        solo_live["generated"] = len(out)
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
+                        if solo_live is not None and reserved < len(self.slot_live):
+                            self.slot_live[reserved] = dict(
+                                solo_live,
+                                slot=reserved,
+                                state="paused" if solo_live.get("first_token") is None else "decoding",
+                                prompt_read=max(int(solo_live.get("prompt_read") or 0), int(self._yielded[1])),
+                            )
+                        if self._solo_live is solo_live:
+                            self._solo_live = None
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
                         with self.slot_cv:
@@ -3418,9 +3756,13 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.eos_ids):
+                            if self._solo_live is solo_live:
+                                self._solo_live = None
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
+                        if initial_reused is None and reused0 is not None:
+                            initial_reused = max(0, min(int(reused0), orig_len))
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                         carried_last = self.last
                                                             # the held prefix: prompt_read 1) and BDONE replace them
@@ -3461,6 +3803,9 @@ class StrataEngine:
                                         self.admitting += 1
                                 self.ctl.release()
                                 holding = False
+                            tracker = getattr(cancel, "_strata_progress", None)
+                            if tracker is not None and tracker.mark_queued():
+                                yield None
                             with self.slot_cv:
                                 if self.pick_slot(prompt) is None:
                                     if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
@@ -3492,6 +3837,14 @@ class StrataEngine:
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                                 active_decode, paused_slots, waiters = self._decode_permit_state()
                     if self._yielded is not None:           # it gave way: the others waiting then go first
+                        if slot is not None and slot < len(self.slot_live) and isinstance(self.slot_live[slot], dict):
+                            cur_live = self.slot_live[slot]
+                            if cur_live.get("initial_reused") is not None:
+                                initial_reused = cur_live["initial_reused"]
+                            if cur_live.get("first_token") is None:
+                                cur_live["state"] = "paused"
+                        if solo_live is not None and solo_live.get("initial_reused") is not None:
+                            initial_reused = solo_live["initial_reused"]
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
@@ -3533,17 +3886,25 @@ class StrataEngine:
                                 if live_slots[slot] is None:
                                     live_slots[slot] = {
                                         "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                                        "state": "paused", "prompt_tokens": orig_len, "prompt_read": 0,
+                                        "state": "paused", "prefill_started": False,
+                                        "prompt_tokens": orig_len, "prompt_total": orig_len,
+                                        "prompt_read": 0, "prompt_reused": initial_reused or 0,
+                                        "initial_reused": initial_reused,
                                         "generated": len(out), "started": began, "first_token": first_at,
                                     }
                                 else:
                                     live_slots[slot]["state"] = "paused"
+                            if solo_live is not None and self._solo_live is solo_live:
+                                self._solo_live = None
                             phase = "paused"
                             waiter_id = object()
                             with self.slot_cv:
                                 paused_slots.add(slot)
                                 waiters.append(waiter_id)
                             beat = time.monotonic()
+                            tracker = getattr(cancel, "_strata_progress", None)
+                            if tracker is not None and tracker.mark_queued():
+                                yield None
                             while True:
                                 deadline = getattr(cancel, "_strata_queue_deadline", None)
                                 if deadline is not None and time.monotonic() >= deadline:
@@ -3582,14 +3943,23 @@ class StrataEngine:
                         sq[slot].get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
+                    prev_live = self.slot_live[slot] if slot < len(self.slot_live) else None
+                    if isinstance(prev_live, dict) and prev_live.get("initial_reused") is not None:
+                        initial_reused = prev_live["initial_reused"]
+                    prev_read = int(prev_live.get("prompt_read") or 0) if isinstance(prev_live, dict) else 0
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "decoding" if first_at is not None else "reading",
-                            "prompt_tokens": orig_len, "prompt_read": 0, "generated": len(out),
+                            "prefill_started": True,
+                            "prompt_tokens": orig_len, "prompt_total": orig_len,
+                            "prompt_read": prev_read, "prompt_reused": initial_reused or 0,
+                            "initial_reused": initial_reused, "generated": len(out),
                             "started": began, "first_token": first_at}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
+                    if solo_live is not None and self._solo_live is solo_live:
+                        self._solo_live = None
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if self._co_n() > 1 and not embeddings and not out:
                         self._coalesce(cancel, prompt)
@@ -3615,20 +3985,16 @@ class StrataEngine:
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
-                    def note_progress():
-                        # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
-                            live["prompt_read"] = self.progress[0]
                     try:
-                        for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
-                                               want_lp=want_lp, lines_q=lines_q, phase="admit"):
+                        for x in self._control(cancel, arrived, on_quiet=ask,
+                                               want_lp=want_lp, lines_q=lines_q, phase="admit",
+                                               prompt_len=orig_len, live=live):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
                                 yield t
                             if x is None:
                                 ask()
-                                note_progress()
                                 yield None
                     except ValueError as e:
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
@@ -3685,8 +4051,22 @@ class StrataEngine:
                     return
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
+                if live.get("initial_reused") is not None:
+                    initial_reused = live["initial_reused"]
+                elif isinstance(self.last, dict) and self.last.get("reused") is not None:
+                    reused_done = max(0, min(int(self.last["reused"]), orig_len))
+                    initial_reused = reused_done
+                    live["initial_reused"] = reused_done
+                    live["prompt_reused"] = reused_done
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
                             generated=len(out))
+                if not adm_tok:
+                    sr_tracker = getattr(cancel, "_strata_progress", None)
+                    if sr_tracker is not None and (
+                        sr_tracker.mark_resume(live.get("prompt_reused", 0), orig_len)
+                        or (sr_tracker.last_stage != "prefilling" and sr_tracker.mark_prefilling_unknown())
+                    ):
+                        yield None
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 slice_tokens = 1 if adm_tok else 0
                 going_solo = False
@@ -3731,8 +4111,13 @@ class StrataEngine:
                         out.append(t)
                         slice_tokens += 1
                         live["generated"] = len(out)
+                        if first_at is None:
+                            first_at = time.time()
                         if live["first_token"] is None:
-                            live.update(state="decoding", first_token=first_at or time.time())
+                            live.update(state="decoding", first_token=first_at)
+                        bt_tracker = getattr(cancel, "_strata_progress", None)
+                        if bt_tracker is not None:
+                            bt_tracker.close()
                         if cancel.is_set():
                             if not stop_sent:
                                 self._send_for(born, f"BSTOP {slot}")
@@ -3842,6 +4227,8 @@ class StrataEngine:
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
+            if solo_live is not None and getattr(self, "_solo_live", None) is solo_live:
+                self._solo_live = None
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
@@ -4066,6 +4453,24 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    def _slot_status_entries(self) -> list[dict]:
+        """Per-slot live entries for GET /slots and /v1/status (keeps /metrics slots_view() schema clean)."""
+        solo_live = getattr(self, "_solo_live", None)
+        if getattr(self, "batch", 0):
+            entries = []
+            for b in range(self.batch):
+                r = self.slot_live[b]
+                if r is None:
+                    entries.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                else:
+                    entries.append(dict(r, slot=b))
+            if isinstance(solo_live, dict) and entries and all(e.get("state") == "idle" for e in entries):
+                entries[0] = dict(solo_live, slot=entries[0]["slot"])
+            return entries
+        if isinstance(solo_live, dict):
+            return [dict(solo_live, slot=0)]
+        return [{"slot": 0, "state": "idle", "held_tokens": 0}]
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -4122,6 +4527,15 @@ class StrataEngine:
         silence_grace_cap = max(allow, silence)
         silence_grace_used = 0.0
         last_silence_act = self._activity() if allow > 0 else None
+        tracker = getattr(cancel, "_strata_progress", None)
+        solo_live = {
+            "slot": 0, "request_id": getattr(cancel, "_strata_request_id", None),
+            "state": "reading", "prefill_started": True,
+            "prompt_tokens": len(ids), "prompt_total": len(ids),
+            "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
+            "generated": 0, "started": time.time(), "first_token": None,
+        }
+        self._solo_live = solo_live
         try:
             while True:
                 wait = 10.0
@@ -4179,6 +4593,13 @@ class StrataEngine:
                     stall_state.clear()
                 if line.startswith("T "):
                     solo_phase = "decode"
+                    if tracker is not None:
+                        tracker.close()
+                    if solo_live is not None:
+                        if solo_live["first_token"] is None:
+                            solo_live["state"] = "decoding"
+                            solo_live["first_token"] = time.time()
+                        solo_live["generated"] += 1
                     allow = silence
                     silence_grace_cap = silence
                     if cancel.is_set():
@@ -4215,19 +4636,33 @@ class StrataEngine:
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
+                        at_tok, tot_tok = int(f[1]), int(f[2])
+                        self.progress = (at_tok, tot_tok)                  # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
-                        read_to = int(f[1])
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, at_tok - read_to
+                        read_to = at_tok
                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
                             allow = max(silence, PP_SLACK * chunk / rate)
+                        if tracker is not None:
+                            tracker.mark_prefill(at_tok, tot_tok)
+                        if solo_live is not None and solo_live["state"] == "reading":
+                            solo_live["prompt_read"] = max(int(solo_live["prompt_read"]), at_tok)
+                            solo_live["prompt_total"] = max(int(solo_live["prompt_total"]), tot_tok)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
-                        read_to = self.reused = int(line.split()[1])
+                        reused = int(line.split()[1])
+                        read_to = self.reused = reused
+                        if solo_live is not None:
+                            if solo_live["initial_reused"] is None:
+                                solo_live["initial_reused"] = reused
+                                solo_live["prompt_reused"] = reused
+                            solo_live["prompt_read"] = max(int(solo_live["prompt_read"]), reused)
+                        if tracker is not None and tracker.mark_resume(reused, len(ids)):
+                            yield None
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("DONE"):
@@ -4243,6 +4678,8 @@ class StrataEngine:
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
+            if solo_live is not None and getattr(self, "_solo_live", None) is solo_live:
+                self._solo_live = None
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
@@ -8916,6 +9353,121 @@ class Service:
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
 
+    def queued_requests(self) -> int:
+        """Current count of requests waiting for an engine slot or FIFO turn."""
+        with self.status_lock:
+            status_queued = max(0, int(self.status.get("queued") or 0))
+            term_queued = sum(
+                1 for row in self.terminal_requests.values()
+                if row.get("state") in ("queued", "waiting")
+            )
+        queued = max(status_queued, term_queued)
+        if queued == 0 and getattr(self.engine, "batch", 0):
+            admitting = max(0, int(getattr(self.engine, "admitting", 0) or 0))
+            waiting = max(0, int(getattr(self.engine, "waiting", 0) or 0))
+            queued = max(admitting, waiting)
+        return queued
+
+    def slots_status(self, *, queued: int | None = None) -> list[dict]:
+        """GET /slots (and /v1/status): per-slot llama.cpp-compatible status with explicit phase,
+        prefill progress counts, and server queue depth."""
+        loaded = not hasattr(self.engine, "alive") or self.engine.alive()
+        if not loaded:
+            return []
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+            first_token = self.status.get("first_token")
+            in_use = int(self.status.get("prompt_tokens") or 0)
+            status_phase = self.status.get("phase")
+        if queued is None:
+            queued = self.queued_requests()
+        n_ctx = self.reported_ctx()
+        has_entries = hasattr(self.engine, "_slot_status_entries")
+        has_batch_view = bool(getattr(self.engine, "batch", 0)) and hasattr(self.engine, "slots_view")
+        raw_slots = self.engine._slot_status_entries() if has_entries else None
+        if raw_slots is None and has_batch_view:
+            raw_slots = self.engine.slots_view()
+        if raw_slots is not None:
+            slots = []
+            for s in raw_slots:
+                state = s.get("state", "idle")
+                n_prompt = int(s.get("prompt_tokens") or s.get("held_tokens") or 0)
+                total_prompt = int(s.get("prompt_total") or n_prompt)
+                reused = max(0, min(int(s.get("prompt_reused") or 0), total_prompt))
+                if state == "reading":
+                    phase = "prefilling"
+                    is_processing = True
+                    read_pos = max(0, min(int(s.get("prompt_read") or 0), total_prompt))
+                    prefill_total = max(0, total_prompt - reused)
+                    prefill_done = max(0, min(max(read_pos - reused, 0), prefill_total))
+                elif state == "paused" and s.get("first_token") is None:
+                    is_processing = True
+                    if s.get("prefill_started"):
+                        phase = "prefilling"
+                        read_pos = max(0, min(int(s.get("prompt_read") or 0), total_prompt))
+                        prefill_total = max(0, total_prompt - reused)
+                        prefill_done = max(0, min(max(read_pos - reused, 0), prefill_total))
+                    else:
+                        phase = "idle"
+                        prefill_done = 0
+                        prefill_total = 0
+                elif state in ("decoding", "paused", "busy"):
+                    phase = "generating"
+                    is_processing = True
+                    prefill_total = max(0, total_prompt - reused)
+                    prefill_done = prefill_total
+                else:
+                    phase = "idle"
+                    is_processing = False
+                    prefill_done = 0
+                    prefill_total = 0
+                slots.append({
+                    "id": s["slot"],
+                    "n_ctx": n_ctx,
+                    "is_processing": is_processing,
+                    "n_prompt_tokens": n_prompt,
+                    "phase": phase,
+                    "prefill_done": prefill_done,
+                    "prefill_total": prefill_total,
+                    "queued_requests": queued,
+                })
+            # Single-slot engines keep the last conversation's context count in status["prompt_tokens"]
+            # when idle and may also set busy during non-inference maintenance (session save/restore).
+            if not getattr(self.engine, "batch", 0) and len(slots) == 1:
+                if slots[0]["phase"] == "idle" and slots[0]["n_prompt_tokens"] == 0 and in_use > 0:
+                    slots[0]["n_prompt_tokens"] = in_use
+                if busy and not slots[0]["is_processing"]:
+                    slots[0]["is_processing"] = True
+            return slots
+        maintenance = status_phase in ("saving the session", "restoring a session")
+        if busy and not maintenance and first_token is None:
+            phase = "prefilling"
+            prog = getattr(self.engine, "progress", None)
+            total_prompt = int(prog[1]) if prog and len(prog) >= 2 else in_use
+            reused = max(0, min(int(getattr(self.engine, "reused", 0) or 0), total_prompt))
+            read_pos = max(0, min(int(prog[0]) if prog and len(prog) >= 2 else reused, total_prompt))
+            prefill_total = max(0, total_prompt - reused)
+            prefill_done = max(0, min(max(read_pos - reused, 0), prefill_total))
+        elif busy and not maintenance:
+            phase = "generating"
+            reused = max(0, min(int(getattr(self.engine, "reused", 0) or 0), in_use))
+            prefill_total = max(0, in_use - reused)
+            prefill_done = prefill_total
+        else:
+            phase = "idle"
+            prefill_done = 0
+            prefill_total = 0
+        return [{
+            "id": 0,
+            "n_ctx": n_ctx,
+            "is_processing": busy,
+            "n_prompt_tokens": in_use,
+            "phase": phase,
+            "prefill_done": prefill_done,
+            "prefill_total": prefill_total,
+            "queued_requests": queued,
+        }]
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
@@ -8932,6 +9484,7 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        queued = self.queued_requests()
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
@@ -8949,7 +9502,9 @@ class Service:
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
+                         "queued_requests": queued,
                          "last_request_at": int(last_at) if last_at else None},
+            "slots": self.slots_status(queued=queued),
             "last_timings": last_t,
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
@@ -10119,7 +10674,18 @@ class Service:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
+                tracker = getattr(cancel, "_strata_progress", None)
                 got = False
+                if tracker is not None:
+                    if cancel.is_set():
+                        raise QueueCancelled("the client disconnected while waiting for the engine")
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    got = self.fifo.acquire(blocking=False)
+                    if got:
+                        turn.callback(self.fifo.release)
+                    elif tracker.mark_queued():
+                        yield "ping", None
                 while not got:
                     if cancel.is_set():
                         raise QueueCancelled("the client disconnected while waiting for the engine")
@@ -10175,7 +10741,10 @@ class Service:
                             send_ping = False
                             with self.status_lock:
                                 if self._vision_quiescing:
-                                    while self._vision_quiescing:
+                                    tracker = getattr(cancel, "_strata_progress", None)
+                                    if tracker is not None and tracker.mark_queued():
+                                        send_ping = True
+                                    while not send_ping and self._vision_quiescing:
                                         if cancel.is_set():
                                             raise QueueCancelled("the client disconnected while waiting for the engine")
                                         now_m = time.monotonic()
@@ -10228,8 +10797,13 @@ class Service:
                             and self.call_format != "inkling"):     # Inkling 2's thinking ends with no </think> to hold on
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
-                    for ev in opening:
-                        yield "event", ev
+                    pending_opening = []
+                    if opening:
+                        if getattr(cancel, "_strata_progress", None) is not None:
+                            pending_opening = list(opening)
+                        else:
+                            for ev in opening:
+                                yield "event", ev
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -10303,6 +10877,10 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
+                                if pending_opening:
+                                    for ev in pending_opening:
+                                        yield "event", ev
+                                    pending_opening.clear()
                                 if isinstance(raw_item, tuple):
                                     rem_toks = raw_item
                                     if (
@@ -10597,6 +11175,9 @@ class Service:
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
                             if n == 0 and not nf_retried:
                                 nf_retried = True
+                                retry_tracker = getattr(cancel, "_strata_progress", None)
+                                if retry_tracker is not None:
+                                    retry_tracker.reset_for_retry()
                                 # the retry reads from token 0: its DONE, not this one's, says what was reused
                                 del segments[segments_before:]
                                 print("[strata] the engine's logits became non-finite before the first token (#879); it "
@@ -10768,6 +11349,10 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    if pending_opening and not cancel.is_set():
+                        for ev in pending_opening:
+                            yield "event", ev
+                        pending_opening.clear()
                     if cancel.is_set():
                         finish = "cancel"
                     elif degenerate_loop is not None:
@@ -11139,9 +11724,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     an empty delta and a `strata_mcp` field, which a client that asked for the tools reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
+    strata_progress = getattr(cancel, "_strata_progress", None)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
-    # that does not.  PolyStrata already sends a keep-alive comment on every PP line, so this only fills that line in.
-    want_progress = bool(req.get("return_progress"))
+    # that does not.  When opt-in per-request X-Strata-Progress is active, it supersedes legacy global prompt_progress
+    # so concurrent requests never cross-talk or emit progress chunks after the assistant role chunk.
+    want_progress = bool(req.get("return_progress")) and strata_progress is None
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -11187,6 +11774,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                                                        declared_only=True, **run_kw):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
+            # a PP line or queue wait: emit opt-in per-request strata_progress events before first output token
+            sp = strata_progress.take_pending() if strata_progress is not None else None
+            if sp is not None:
+                yield (_STRATA_PROGRESS_EVENT, sp)
+                if want_progress:
+                    pp = prompt_progress(svc)
+                    if pp is not None:
+                        yield from first()
+                        yield {**chunk({}), "prompt_progress": pp}
+                continue
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
@@ -11194,32 +11791,46 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
+            if strata_progress is not None:
+                strata_progress.close()
             yield from first()
             c = chunk({})
             c["strata_mcp"] = x
             yield c
         elif kind == "sse_batch":
+            if strata_progress is not None:
+                strata_progress.close()
             yield (_RAW_SSE_BATCH, x[0], x[1], x[2])
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
+                if strata_progress is not None:
+                    strata_progress.close()
                 yield from first()
                 yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
             elif ev.kind == "content" and ev.text:
+                if strata_progress is not None:
+                    strata_progress.close()
                 yield from first()
                 yield with_lp(chunk({"content": ev.text}), "content")
             elif ev.kind == "tool_start":
+                if strata_progress is not None:
+                    strata_progress.close()
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
+                if strata_progress is not None:
+                    strata_progress.close()
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
+                if strata_progress is not None:
+                    strata_progress.close()
                 yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
@@ -11227,6 +11838,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 calls += 1
         else:
             answered_done = True
+            if strata_progress is not None:
+                strata_progress.close()
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             yield from first()                     # an empty answer still opens with the role
             whole = calls and streamed.keys() <= finished
@@ -11268,8 +11881,12 @@ def structured_chunks(chunks, validator):
             if buffered is None:
                 yield chunk
                 continue
-            progress = chunk is not None and "prompt_progress" in chunk
-            if chunk is not None and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
+            if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] is _STRATA_PROGRESS_EVENT:
+                heartbeat = time.monotonic()
+                yield chunk
+                continue
+            progress = isinstance(chunk, dict) and "prompt_progress" in chunk
+            if isinstance(chunk, dict) and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
                 yield from buffered
                 yield chunk
                 buffered = None
@@ -12182,23 +12799,7 @@ def make_handler(svc: Service):
                     self._props()
             elif path == "/slots":
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    with svc.status_lock:
-                        busy = bool(svc.status.get("busy"))
-                        # llama.cpp's name for what the slot's context holds: the running request's prompt size,
-                        # kept after it ends (the conversation cache carries it on).  A front-end's context meter
-                        # divides it by n_ctx; without the key it reads 0 % against PolyStrata forever (#562).
-                        in_use = int(svc.status.get("prompt_tokens") or 0)
-                    if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
-                        # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
-                        n_ctx = svc.reported_ctx()
-                        slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
-                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
-                                 for s in svc.engine.slots_view()]
-                    else:
-                        slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
-                                  "n_prompt_tokens": in_use}]
-                    self._json(200, slots if loaded else [])
+                    self._json(200, svc.slots_status())
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -12769,6 +13370,9 @@ def make_handler(svc: Service):
                 for item in items:
                     if item is not None:
                         if api == "openai":
+                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _STRATA_PROGRESS_EVENT:
+                                yield item
+                                continue
                             if isinstance(item, tuple) and len(item) == 4 and item[0] is _RAW_SSE_BATCH:
                                 field, joined = item[1], item[3]
                                 content = joined if field == "content" else ""
@@ -12890,6 +13494,9 @@ def make_handler(svc: Service):
                                               resident=pin_resolved["resident"], cancel=cancel)
                 run = run_with_mcp(svc, svc.mcp, messages, active_tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                    {t["name"] for t in extra}) if use_mcp else None
+                raw_progress_hdr = (self.headers.get("X-Strata-Progress") or "").strip().lower()
+                if req.get("stream") and raw_progress_hdr in ("1", "true"):
+                    cancel._strata_progress = _StrataProgressTracker()
                 base_chunks = openai_chunks(svc, req, ids, thinking, active_tools, max_new, cancel, run=run, force=force,
                                             suppress_tools=no_tools)
                 if pin_info is not None:
@@ -12927,6 +13534,12 @@ def make_handler(svc: Service):
                 for c in chunks:
                     if c is None:
                         self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                    elif isinstance(c, tuple) and len(c) == 2 and c[0] is _STRATA_PROGRESS_EVENT:
+                        self._sse_write(
+                            b"event: strata_progress\ndata: "
+                            + json.dumps({"strata_progress": c[1]}, ensure_ascii=False).encode()
+                            + b"\n\n"
+                        )
                     elif isinstance(c, tuple) and len(c) == 4 and c[0] is _RAW_SSE_BATCH:
                         self._sse_write(c[2])
                     elif split_usage and c.get("usage") is not None:
@@ -12994,6 +13607,7 @@ def make_handler(svc: Service):
             finally:
                 cancel._strata_sse_fast = None
                 cancel._strata_yield_batches = False
+                cancel._strata_progress = None
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""

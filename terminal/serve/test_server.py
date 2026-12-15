@@ -4631,8 +4631,12 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [
+            {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500,
+             "phase": "generating", "prefill_done": 500, "prefill_total": 500, "queued_requests": 0},
+            {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77,
+             "phase": "idle", "prefill_done": 0, "prefill_total": 0, "queued_requests": 0},
+        ])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -4684,7 +4688,10 @@ class WebApp(unittest.TestCase):
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
-                                                     "n_prompt_tokens": 0}])
+                                                     "n_prompt_tokens": 0,
+                                                     "phase": "prefilling" if busy else "idle",
+                                                     "prefill_done": 0, "prefill_total": 0,
+                                                     "queued_requests": 0}])
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
