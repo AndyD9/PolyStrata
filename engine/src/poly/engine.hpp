@@ -300,7 +300,7 @@ struct Options {
     float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
     float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
-    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16; lossy 7-bit mantissa)
+    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16|q8_0)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
@@ -703,6 +703,7 @@ public:
     // On several cards: the first card's part, then the next one's.
     CheckpointDtype checkpoint_dtype() const { return opt_.checkpoint_dtype; }
     bool checkpoint_bf16() const { return opt_.checkpoint_dtype == CheckpointDtype::kBF16; }
+    bool checkpoint_packed() const { return opt_.checkpoint_dtype != CheckpointDtype::kF32; }
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
     /// Raw GPU-staged checkpoint state size (FP32 recurrent state + verbatim extra_bytes()), summed across cards.
     /// Equals state_bytes() under default kF32; read() / read_groups() always write raw_state_bytes() into marks.
@@ -1301,7 +1302,7 @@ protected:
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_raw_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
     size_t card_state_data_bytes() const {
-        return state_n_ * (checkpoint_bf16() ? sizeof(uint16_t) : sizeof(float));
+        return checkpoint_state_data_bytes(state_n_, opt_.checkpoint_dtype);
     }
     size_t card_state_bytes() const { return card_state_data_bytes() + extra_bytes(); }
     /// Non-Metal host heap caches owned by this architecture (e.g. Qwen4 PleReader row cache) that count toward
