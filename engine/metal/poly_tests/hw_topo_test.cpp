@@ -236,10 +236,13 @@ void test_full_mac_matrix() {
         CHECK(topo_gemm_min_tgs(p.cores) == p.gemm_tgs);
 
         set_metal_autotune_override_for_test(1);
+        CHECK(auto_moe_mpp(fake, true) == p.is_apple10);
+        CHECK(!auto_moe_mpp(fake, false));
         if (dedup_unset) CHECK(metal_dedup_max_count() == p.dedup_autotune_on);
         if (mulr16_unset) CHECK(metal_mulr16_mode() == (p.is_apple10 ? 1 : 0));
 
         set_metal_autotune_override_for_test(0);
+        CHECK(!auto_moe_mpp(fake, true));
         if (dedup_unset) CHECK(metal_dedup_max_count() == p.dedup_autotune_off);
         if (mulr16_unset) CHECK(metal_mulr16_mode() == 0);
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/gpu/metal.hpp"
+#include <cstdint>
 #include <string>
 namespace strata::kernels {
 struct MmvqIds;
@@ -44,6 +45,25 @@ void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 void set_mm_16x32_mode(int mode);
 /// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
 bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DQ_CACHE_I8.
+void set_dq_cache_i8_enabled_for_test(int mode);
+/// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
+void* dq_store_ensure(size_t bytes);
+size_t dq_store_max_bytes() noexcept;
+/// Read-only diagnostics for DqStore geometric power-of-2 capacity and retired-slab bytes.
+size_t dq_store_cap_bytes() noexcept;
+size_t dq_store_retired_bytes() noexcept;
+/// Diagnostics for layer-local dense FP16 / INT8 dequant cache tests.
+struct DqCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t arena_bytes = 0;
+    size_t used_bytes = 0;
+    bool active = false;
+    bool i8_enabled = true;
+};
+DqCacheStats dq_cache_stats();
+void dq_cache_reset_stats();
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
 }

@@ -58,6 +58,9 @@ int parse_optional_bool_env(const char* name) noexcept;
 /// Unified master prefill-fusion switch (STRATA_METAL_PREFILL_FUSE): explicit env > metal_autotune_enabled().
 bool metal_prefill_fuse_enabled() noexcept;
 
+/// Default MPP policy. Dispatch also requires a successful cooperative layout probe.
+bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
+
 /// Print one concise startup topology summary line to stderr.
 void log_metal_hw_topo();
 
