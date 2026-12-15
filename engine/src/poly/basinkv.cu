@@ -5716,6 +5716,8 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
     }
 }
 
+void BasinKvPool::prepare_for_graph(void*) {}
+
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
@@ -5945,7 +5947,9 @@ void BasinKvPool::truncate_all(int32_t new_seq_len, void* main_stream) {
 }
 
 void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                           int32_t start_pos, int32_t n_tokens, void* main_stream) {
+                                           int32_t start_pos, int32_t n_tokens, void* main_stream,
+                                           bool defer_hot_rebuild) {
+    (void) defer_hot_rebuild;
     impl_->validate_layer(layer);
     if (n_tokens <= 0) return;
     if (!k_f32 || !v_f32) throw std::invalid_argument("BasinKV: null prefill k/v pointer");
@@ -6215,6 +6219,44 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 bck(cudaMemcpyAsync(reinterpret_cast<half*>(dst_v_f16) + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, cudaMemcpyDeviceToDevice, ms), "mat tail v");
             }
         }
+    }
+}
+
+void BasinKvPool::materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                         uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (n_blocks <= 0) return;
+    if (!block_ids_dev || !dst_k_f16 || !dst_v_f16)
+        throw std::invalid_argument("BasinKV: null materialize_blocks_f16 argument");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->fence_writers(ms);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    // Leave lazy tail sealing and paged CoW to materialize_range_f16, only for runs that need it.
+    const int32_t complete = impl_->layers[static_cast<size_t>(layer)].seq_len / impl_->cfg.block_size;
+    std::vector<int32_t> h_ids(static_cast<size_t>(n_blocks));
+    bck(cudaMemcpyAsync(h_ids.data(), block_ids_dev, static_cast<size_t>(n_blocks) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, ms), "mat_blocks ids d2h");
+    bck(cudaStreamSynchronize(ms), "mat_blocks ids sync");
+
+    const int32_t B = impl_->cfg.block_size;
+    const size_t blk_elems = static_cast<size_t>(B) * static_cast<size_t>(impl_->cfg.n_head_kv) *
+                             static_cast<size_t>(impl_->cfg.head_dim);
+    for (int32_t i = 0; i < n_blocks; ) {
+        const int32_t b0 = h_ids[static_cast<size_t>(i)];
+        if (b0 < 0 || b0 >= complete)
+            throw std::out_of_range("BasinKV: materialize_blocks_f16 requires a complete block");
+        int32_t run = 1;
+        while (i + run < n_blocks && h_ids[static_cast<size_t>(i + run)] == b0 + run &&
+               b0 + run < complete) {
+            ++run;
+        }
+        const size_t off = static_cast<size_t>(i) * blk_elems;
+        materialize_range_f16(layer, b0 * B, run * B, dst_k_f16 + off, dst_v_f16 + off, main_stream);
+        i += run;
     }
 }
 
