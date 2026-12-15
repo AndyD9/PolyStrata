@@ -167,21 +167,23 @@ void test_gr_kernels(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS gr_kernels (hc_lr=256, 320 + Q8_1 bitwise parity)\n");
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-static uint16_t bf16_rne_host(float v) {
+uint16_t bf16_rne_host(float v) {
     uint32_t u = 0;
     std::memcpy(&u, &v, 4);
     if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return (uint16_t) ((u >> 16) | 0x0040u);
     return (uint16_t) ((u + 0x00007fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-static float bf16_to_float(uint16_t h) {
+float bf16_to_float(uint16_t h) {
     const uint32_t u = (uint32_t) h << 16;
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
 }
 
+// STRATA_POLY_HC_UP_FUSED's kernels: q4_gr_norm_rs_quant (the norm kernels' bits, plus each row's inverse RMS), the
+// silu kernels' BF16 copy of lo, and q4_gr_up_mean_tc (up projection + gate mean, BF16 tensor cores) vs FP64, with
+// its Q8_1 bytes, repeat, graph, token-tail and refusal checks.  Off sm_80+ CUDA the fused kernel must refuse.
 void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     const bool tc = false;
@@ -249,6 +251,7 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
             return h;
         };
 
+        // 1. q4_gr_norm_rs_quant: the bits of q4_gr_norm_quant / q4_gr_write_norm_quant, and the inverse RMS
         for (int write = 0; write < 2; ++write) {
             ck(cudaMemcpy(d_r, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
             ck(cudaMemcpy(d_r2, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
@@ -274,6 +277,7 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
             }
         }
 
+        // 2. the silu kernels' lo_bf16: lo unchanged, and the copy is lo rounded to nearest even
         for (int split = 0; split < 2; ++split) {
             if (split) {
                 q4_gr_split_silu_quant(d_li, d_lo2, nullptr, d_inj, hc_lr, hc, rows, st);
@@ -299,6 +303,7 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
             }
         }
 
+        // 3. q4_gr_up_mean_tc vs FP64 over the BF16 inputs and the norm's r and inverse RMS
         const auto r_h = getf(d_r, r0.size());
         const auto rs_h = getf(d_rs, (size_t) rows * hc);
         std::vector<uint16_t> lob((size_t) rows * hc_lr);
@@ -346,6 +351,7 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
             std::exit(1);
         }
 
+        // the same bits without the Q8_1 output, on a repeat, and from a CUDA graph
         ck(cudaMemset(d_mix, 0, mix_ref.size() * 4), "z");
         if (!q4_gr_up_mean_tc(d_lob, d_wup, d_r, d_rs, d_wn, d_mix, nullptr, rows, n_embd, hc, hc_lr, st)) std::exit(1);
         ck(cudaStreamSynchronize(st), "sync");
@@ -369,6 +375,7 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
             std::exit(1);
         }
 
+        // refusals launch nothing: hc != 4, hc_lr % 32 != 0, a misaligned lo
         ck(cudaMemset(d_mix2, 0, mix_ref.size() * 4), "z");
         const auto zero = get(d_mix2, mix_ref.size() * 4);
         const bool refused = !q4_gr_up_mean_tc(d_lob, d_wup, d_r, d_rs, d_wn, d_mix2, nullptr, rows, n_embd, 3, hc_lr, st) &&
@@ -388,7 +395,6 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
     else
         std::printf("PASS gr_up_mean_tc (norm_rs + silu lo_bf16 bits; the fused kernel refuses off sm_80+ CUDA)\n");
 }
-#endif
 
 void test_ple_kernels(std::mt19937& rng) {
     const int n_embd = 128, hc = 4, D = n_embd * hc, conv_k = 4, dil = 3, hist_len = (conv_k - 1) * dil;

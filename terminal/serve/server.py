@@ -103,10 +103,10 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOP_CHECK_EVERY,
     LOOP_COVERAGE,
     LOOP_HESITATION_THRESHOLD,
-    LOOP_WRAP_CHECK_EVERY,
     LOOP_HISTORY_WORDS,
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
+    LOOP_WRAP_CHECK_EVERY,
     LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
@@ -337,7 +337,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, LFM2_CALL, THINK_END,  # noqa: E402
+                            ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
@@ -4736,11 +4737,15 @@ class Vision:
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
-        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one, else the reader's
-        need at its image limit (strata_control/reader_room.py; 0 = no limit counts as 16,384), never below 2,048.  At the default limit of
-        1,024 tokens that is 2,048; at 16,384 it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
+        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
+        1,024 MiB on macOS (Metal mmproj-Q8_0 takes ~311-782 MiB, avoiding ~1.2 GiB of unnecessary expert eviction on
+        16/24 GB Macs), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no limit counts
+        as 16,384), never below 2,048.  At the default limit of 1,024 tokens that is 2,048 (1,024 on macOS); at 16,384
+        it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
+        if sys.platform == "darwin":
+            return 1024
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -4985,12 +4990,41 @@ class Vision:
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
+            box = getattr(self, "max_size", None)
+            keys = []
+            for src in sources:
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(k in self.cache for k in keys)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    def encode_cached_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]] | None:
+        """Return cached (entry, tokens) for every picture of `sources` without starting the encoder or taking
+        the engine turn, or None if any picture is not cached (or unreadable, so encode() reports the error)."""
+        box = getattr(self, "max_size", None)
+        keys: list[str] = []
+        try:
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
+        except (ValueError, OSError):
+            return None
+        with self.lock:
+            self._ensure_dir()
+            if not all(k in self.cache for k in keys):
+                return None
+            out: list[tuple[Path | VisionShmEntry, int]] = []
+            for k in keys:
+                self.cache[k] = self.cache.pop(k)       # keep LRU order fresh
+                out.append(self.cache[k])
+            return out
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -6736,6 +6770,9 @@ class Service:
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
         self.pin_idle_cond = threading.Condition(self.status_lock)
+        self._vision_quiescing = False
+        self._vision_quiesce_depth = 0
+        self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -6882,6 +6919,26 @@ class Service:
             for end in ("<|user|>", "<|observation|>", "<|developer|>"):
                 ids = tokenizer.encode(end, parse_special=True)
                 self.stop_ids |= set(ids if len(ids) == 1 else [])
+        # Single-token tool-call opening markers for this model family, hard-banned via logit_bias=-100
+        # when tool_choice="none" so the rendered tools block stays in the prompt (preserving KV cache
+        # prefix reuse) while the sampler cannot open a tool call.
+        if self.hy4:
+            tool_openers = (hy4_dialect.CALLS, hy4_dialect.CALL)
+        else:
+            tool_openers = {
+                "function": (CALL_START,),
+                "glm": (CALL_START,),
+                "gemma": (GEMMA_CALL,),
+                "dsml": ("<" + DSML + "tool_calls>", "<" + DSML + "invoke", DSML),
+                "lfm2": (LFM2_CALL,),
+                "inkling": ("<|content_invoke_tool_json|>",),
+            }.get(self.call_format, (CALL_START,))
+        ban_ids = []
+        for marker in tool_openers:
+            tids = tokenizer.encode(marker, parse_special=True)
+            if len(tids) == 1 and tids[0] not in self.stop_ids and tids[0] not in ban_ids:
+                ban_ids.append(tids[0])
+        self.tool_call_ban_ids: tuple[int, ...] = tuple(ban_ids)
         # an image in a prompt (prepare()): the token the template writes for it, which stands for each of its rows;
         # the token the template writes before that one, if it writes one; the tokens to put around the rows, if
         # the template leaves that to the program
@@ -7889,6 +7946,51 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
+    def _quiesce_wait_s(self, timeout: float | None = None) -> float:
+        """How long _quiesce_batch() waits for active --batch slots before raising ModelBusy."""
+        if timeout is not None:
+            return max(0.0, float(timeout))
+        wait_s = max(0.0, float(getattr(self, "vram_wait_s", 300.0)))
+        q_timeout = getattr(self, "queue_timeout_s", None)
+        if q_timeout is not None and q_timeout > 0:
+            wait_s = min(wait_s, float(q_timeout))
+        return wait_s
+
+    @contextlib.contextmanager
+    def _quiesce_batch(self, cancel=None, timeout: float | None = None):
+        """Pause new --batch admissions and wait for active batch slots to finish before GPU vision work
+        (VRAM resize, encoder startup, or image encoding).  No-op when batch slots are off, and re-entrant
+        when prepare() already holds the quiesce gate around _vision_up() + encode_all()."""
+        if not getattr(self.engine, "batch", 0):
+            yield
+            return
+        deadline = time.monotonic() + self._quiesce_wait_s(timeout)
+        with self.status_lock:
+            self._vision_quiesce_depth += 1
+            self._vision_quiescing = True
+            try:
+                while self.live_reqs:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise ModelBusy("active batch requests did not finish in time for image encoding")
+                    self._vision_cond.wait(timeout=min(0.1, left))
+            except BaseException:
+                self._vision_quiesce_depth -= 1
+                if self._vision_quiesce_depth == 0:
+                    self._vision_quiescing = False
+                    self._vision_cond.notify_all()
+                raise
+        try:
+            yield
+        finally:
+            with self.status_lock:
+                self._vision_quiesce_depth -= 1
+                if self._vision_quiesce_depth == 0:
+                    self._vision_quiescing = False
+                    self._vision_cond.notify_all()
+
     def _vision_up(self, cancel=None):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
@@ -7906,48 +8008,46 @@ class Service:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
             return
-        if self.loaded() and not self._engine_has_vram_command():
-            self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
-        if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
-            if getattr(self.engine, "batch", 0):
-                deadline = time.time() + 30.0
-                while self.live_reqs and time.time() < deadline:
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGone()
-                    time.sleep(0.05)
+        with self._quiesce_batch(cancel):
+            if self.loaded() and not self._engine_has_vram_command():
+                self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                try:
+                    base_res = self._engine_reserve()
+                    if base_res is None:
+                        base_res = self._poly_startup_reserve()
+                    out = self.engine.vram(base_res + v.elastic_mib)
+                    self.vision_held = True
+                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                except ValueError as e:
+                    self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+                    note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
+                    self.vision_no_shrink_said = True
+                    self._vision_room_check(v, note)
+            elif self.vision_no_shrink:
+                self._vision_room_check(v, "")
+            if self.vision_held:
+                time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+            free0, t0 = self.free_vram_mib(), time.time()
             try:
-                base_res = self._engine_reserve()
-                if base_res is None:
-                    base_res = self._poly_startup_reserve()
-                out = self.engine.vram(base_res + v.elastic_mib)
-                self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
-            except ValueError as e:
-                self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
-                note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
-                self.vision_no_shrink_said = True
-                self._vision_room_check(v, note)
-        elif self.vision_no_shrink:
-            self._vision_room_check(v, "")
-        if self.vision_held:
-            time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
-        free0, t0 = self.free_vram_mib(), time.time()
-        try:
-            v.restart()
-        except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
-            raise EngineDied(f"the image encoder failed to start: {e}") from e
-        free1 = self.free_vram_mib()
-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
-        on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
-        if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-            # the CPU reader needs no VRAM: the cache takes back what it made room for
-            try:
-                self.engine.vram(self._engine_reserve())
-            except ValueError as e:
-                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
-            self.vision_held = False
+                v.restart()
+            except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                raise EngineDied(f"the image encoder failed to start: {e}") from e
+            free1 = self.free_vram_mib()
+            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+            on_cpu = getattr(v, "on_cpu", False)
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+            if on_cpu and self.vision_held:
+                # the CPU reader needs no VRAM: the cache takes back what it made room for
+                if hasattr(self.engine, "vram") and self.loaded():
+                    try:
+                        self.engine.vram(self._engine_reserve())
+                        self.vision_held = False
+                    except ValueError as e:
+                        print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+                else:
+                    self.vision_held = False
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -7969,23 +8069,47 @@ class Service:
             return "nothing"
         if not force and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
-        if getattr(self.engine, "batch", 0) and self.live_reqs:
-            return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
+        quiesced = False
         try:
-            v.unload()
+            if not (self.vision_held or v.alive()):
+                return "nothing"
+            if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+                return "busy"
+            if getattr(self.engine, "batch", 0):
+                # Non-blocking try-quiesce: never stall active --batch text traffic for idle teardown.
+                with self.status_lock:
+                    if self.live_reqs or self._vision_quiescing:
+                        return "busy"
+                    self._vision_quiesce_depth += 1
+                    self._vision_quiescing = True
+                    quiesced = True
+            was_alive = v.alive()
+            if was_alive:
+                v.unload()
             back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
+            if self.vision_held:
+                if hasattr(self.engine, "vram") and self.loaded():
+                    out = self.engine.vram(self._engine_reserve())
+                    back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                            f"{out.get('expert_cache_full_mib')} MiB)")
+                self.vision_held = False
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-            print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                  flush=True)
-            self.vision_held = False
+            if was_alive:
+                print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
+                      flush=True)
+            elif back:
+                print(f"[strata] images: the expert cache took its VRAM back after an earlier encoder stop{back[1:]}",
+                      flush=True)
             return "down"
         finally:
+            if quiesced:
+                with self.status_lock:
+                    self._vision_quiesce_depth -= 1
+                    if self._vision_quiesce_depth == 0:
+                        self._vision_quiescing = False
+                        self._vision_cond.notify_all()
             self.fifo.release()
 
     def start_vision_idle(self):
@@ -9117,12 +9241,24 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                            cached_hit = (
+                                self.vision.encode_cached_all([src], cancel) is not None
+                                if hasattr(self.vision, "encode_cached_all")
+                                else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                            )
+                            if not cached_hit:
+                                with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                                    with quiesce_ctx:
+                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                        self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                    except ModelBusy:
+                        raise
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -9256,19 +9392,36 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
         if images:                                      # (pad and start are the model's own marks, from image_marks above)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            self.warm_stop.set()
-            with self._turn(cancel):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up(cancel)
+            # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
+            # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
+            encoded = None
+            if hasattr(self.vision, "encode_cached_all"):
+                encoded = self.vision.encode_cached_all(images, cancel)
+            elif hasattr(self.vision, "all_cached") and self.vision.all_cached(images):
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
+                except ValueError:
+                    encoded = None
+            if encoded is not None:
+                self.last_image_at = time.time()
+            else:
+                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
+                # run on the GPU at the same time - an encode during a running request left that request stuck at
+                # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+                # same FIFO as the requests.
+                self.warm_stop.set()
+                with self._turn(cancel):
+                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                    with quiesce_ctx:
+                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                            self._vision_up(cancel)
+                        try:
+                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                       else [self.vision.encode(src) for src in images])
+                        finally:
+                            self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
@@ -9695,6 +9848,23 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
+    def _record_reasoning_recovery(self, st, trace, count, coverage, *, hesitation_score=None):
+        """Record a continuation. Only wrap mode adds scores to /status."""
+        fields = {"reasoning_recoveries": count}
+        if trace is not None or hesitation_score is not None:
+            fields["reasoning_repeat_coverage"] = round(coverage, 3)
+        if hesitation_score is not None:
+            fields["reasoning_hesitation_score"] = round(hesitation_score, 3)
+        with self.status_lock:
+            if hesitation_score is None:
+                st["reasoning_recoveries"] = count
+            else:
+                st.update(fields)
+                if self.live_reqs and st is next(reversed(self.live_reqs.values()))[0]:
+                    self.status.update(fields)   # /status shows the newest parallel request
+            if trace is not None:
+                trace.update(fields)
+
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
@@ -9717,17 +9887,19 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, suppress_tools=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
             if not self.preserve_thinking:
-                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                     suppress_tools=suppress_tools)
                 return
             reasoning, text = [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                           suppress_tools=suppress_tools):
                 if kind == "event" and payload.kind in ("reasoning", "content"):
                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
                 yield kind, payload
@@ -9760,7 +9932,7 @@ class Service:
         return out
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, suppress_tools=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
@@ -9787,8 +9959,6 @@ class Service:
         max_codeblocks = self.thinking_max_codeblocks if req_cb is None else req_cb
         script_guard = ScriptGuard()
         script_vocab = None
-        engine_bias_ok = (getattr(self.engine, "info", {}).get("logit_bias") == 1
-                          and getattr(self.engine, "split_engine", False) is not True)
         if sf_mode != "off":
             script_vocab = self._script_vocab()
             extra_scripts = _extract_prompt_scripts(sampling)
@@ -9821,9 +9991,13 @@ class Service:
         opened = bool(self.think_open_ids) and ids[-len(self.think_open_ids):] == self.think_open_ids
         if self.text_open_ids:                          # Inkling 2: the prompt opened the reply's text block
             opened = ids[-len(self.text_open_ids):] == self.text_open_ids
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        if suppress_tools:
+            tools, declared_only, deferred = None, True, False
+        parser_tools = None if suppress_tools else with_history_tools(tools, sampling)
+        parser_deferred = False if suppress_tools else (deferred or self.undeclared_tool_calls == "call")
+        parser = self.parser_cls(thinking=thinking, tools=parser_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
+                                 deferred=parser_deferred,   # #4622: opt-in, as for a deferred tool
                                  call_format=self.call_format, opened=opened, compact_think=self.compact_think)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
@@ -9832,7 +10006,7 @@ class Service:
         stops = StopMatcher(stop_list) if stop_list else None
 
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
+        declared = [t.get("name") for t in parser_tools or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
@@ -9871,9 +10045,10 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        loop_check_step = LOOP_WRAP_CHECK_EVERY if self.reasoning_loop_recovery == "wrap" else LOOP_CHECK_EVERY
-        looped, next_loop_check = False, loop_check_step        # #728: reasoning that repeats whole passages
-        loop_wrap, hesitation_score = False, 0.0
+        loop_recovery = self.reasoning_loop_recovery
+        wrap_loops = loop_recovery == "wrap"
+        loop_check_step = LOOP_WRAP_CHECK_EVERY if wrap_loops else LOOP_CHECK_EVERY
+        looped, next_loop_check = False, loop_check_step        # #728: reasoning that loops
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
         degenerate_loop: str | None = None
         last_unread = 0
@@ -9980,23 +10155,66 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
-                        with self._inference_fifo(deadline, cancel):
-                            self.ensure_loaded()
-                    with self.status_lock:
-                        if par:
-                            self.status["queued"] -= 1
-                            queued_counted = False
-                            self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
-                            self._terminal_event_locked(request_id, "admitted")
-                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                  generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
-                        if par:
-                            self.live_reqs[id(st)] = (st, rate)
-                            self.status.update(st)
-                        self.last_request_at = time.time()
-                        rate.clear()                    # the previous request's samples must not leak into this one
+                        with self.status_lock:
+                            st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                      max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                            if wrap_loops:
+                                st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
+                            elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
+                                self.status.pop("reasoning_hesitation_score")
+                                self.status.pop("reasoning_repeat_coverage", None)
+                            self.last_request_at = time.time()
+                            rate.clear()                # the previous request's samples must not leak into this one
+                    else:
+                        last_q_beat = time.monotonic()
+                        while True:
+                            if not (self.loaded() and not self._vision_down()):
+                                with self._inference_fifo(deadline, cancel):
+                                    self.ensure_loaded()
+                            send_ping = False
+                            with self.status_lock:
+                                if self._vision_quiescing:
+                                    while self._vision_quiescing:
+                                        if cancel.is_set():
+                                            raise QueueCancelled("the client disconnected while waiting for the engine")
+                                        now_m = time.monotonic()
+                                        if deadline is not None:
+                                            left = deadline - now_m
+                                            if left <= 0:
+                                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                            wait_s = min(0.1, left)
+                                        else:
+                                            wait_s = 0.1
+                                        if now_m - last_q_beat >= QUEUE_BEAT_S:
+                                            last_q_beat = now_m
+                                            send_ping = True
+                                            break
+                                        self._vision_cond.wait(timeout=min(wait_s, max(0.005, QUEUE_BEAT_S - (now_m - last_q_beat))))
+                                    if send_ping:
+                                        pass
+                                    elif not (self.loaded() and not self._vision_down()):
+                                        continue
+                                if not send_ping and not self._vision_quiescing:
+                                    self.status["queued"] -= 1
+                                    queued_counted = False
+                                    self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
+                                    self._terminal_event_locked(request_id, "admitted")
+                                    st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                              generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                              max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                    if wrap_loops:
+                                        st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
+                                    elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
+                                        self.status.pop("reasoning_hesitation_score")
+                                        self.status.pop("reasoning_repeat_coverage", None)
+                                    self.live_reqs[id(st)] = (st, rate)
+                                    self.status.update(st)
+                                    self.last_request_at = time.time()
+                                    rate.clear()            # the previous request's samples must not leak into this one
+                                    break
+                            if send_ping:
+                                yield "ping", None
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
@@ -10033,25 +10251,36 @@ class Service:
                                 pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
                         else:
                             pass_sampling = sampling   # no hold/prefix_at: the engine gets the caller's own sampler object, as before P2
-                        if script_guard.on and engine_bias_ok and script_vocab is not None:
-                            sb = script_vocab.bias_dict(script_guard.banned_mask, script_guard.hard_ban)
-                            if sb:
-                                user_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"),
-                                                               len(getattr(self.tok, "tokens", ())) or None)
-                                if user_bias:
-                                    merged_bias = dict(sb)
-                                    for tok_id, bval in user_bias.items():
-                                        merged_bias[tok_id] = max(-100.0, min(100.0, merged_bias.get(tok_id, 0.0) + bval))
-                                else:
-                                    merged_bias = sb
+                        engine_bias_ok = ((getattr(self.engine, "info", None) or {}).get("logit_bias") == 1
+                                          and getattr(self.engine, "split_engine", False) is not True)
+                        sb = (script_vocab.bias_dict(script_guard.banned_mask, script_guard.hard_ban)
+                              if (script_guard.on and engine_bias_ok and script_vocab is not None) else None)
+                        tool_ban_ids = self.tool_call_ban_ids if (suppress_tools and engine_bias_ok) else ()
+                        if sb or tool_ban_ids:
+                            n_vocab = len(getattr(self.tok, "tokens", ())) or None
+                            user_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"), n_vocab)
+                            if sb and not user_bias and not tool_ban_ids:
+                                merged_bias = sb
+                            else:
+                                merged_bias = dict(sb) if sb else {}
+                                for tok_id, bval in user_bias.items():
+                                    merged_bias[tok_id] = max(-100.0, min(100.0, merged_bias.get(tok_id, 0.0) + bval))
+                                for tok_id in tool_ban_ids:
+                                    if n_vocab is not None and tok_id >= n_vocab:
+                                        continue
+                                    if (n_vocab is not None and merged_bias.get(tok_id, 0.0) > -100.0
+                                            and sum(b <= -100.0 for b in merged_bias.values()) + 1 >= n_vocab):
+                                        continue
+                                    merged_bias[tok_id] = -100.0
+                            if merged_bias:
                                 pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
-                        recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        recover_prompt, loop_wrap_score = None, None
+                        seg, wrap, leaving = [], False, False   # this pass's tokens; wrap up the thinking; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
@@ -10100,7 +10329,7 @@ class Service:
                                             cap_n = max(0, max_new - n)
                                             if (
                                                 field == "reasoning_content"
-                                                and self.reasoning_loop_recovery
+                                                and loop_recovery
                                                 and not recovery_count
                                             ):
                                                 cap_n = min(cap_n, max(0, next_loop_check - n - 1))
@@ -10141,7 +10370,7 @@ class Service:
                                                         run_tok = tid
                                                     if field == "reasoning_content":
                                                         thinking_n += consumed
-                                                        if self.reasoning_loop_recovery:
+                                                        if loop_recovery:
                                                             reasoning_text += joined
                                                     else:
                                                         hold.record_plain_sent(joined)
@@ -10224,7 +10453,7 @@ class Service:
                                         last_print = self._progress(last_print, st=st)
                                         last_print_pc = now_pc
                                     for ev in evs:
-                                        if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                        if loop_recovery and ev.kind == "reasoning":
                                             reasoning_text += ev.text or ""
                                         if ev.kind in ("content", "tool_start", "tool_call"):
                                             answered = True
@@ -10287,28 +10516,20 @@ class Service:
                                                 finish = "length"
                                                 stop_gen = True
                                                 break
-                                    if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                    if (loop_recovery and not recovery_count and parser.state == "reasoning"
                                             and n >= next_loop_check and not parser.buf and not parser.pending
-                                            and not detok.pending()):
+                                            and not detok.pending() and (not wrap_loops or parser.clean)):
                                         next_loop_check = n + loop_check_step
                                         repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                        if self.reasoning_loop_recovery == "wrap":
+                                        if wrap_loops:
                                             hesitation_score = reasoning_hesitation_score(reasoning_text)
-                                            if ((repeat_coverage >= LOOP_COVERAGE
-                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD)
-                                                    and parser.clean and not detok.pending()):
-                                                recovery_count += 1
-                                                wrap = True
-                                                loop_wrap = True
-                                                with self.status_lock:
-                                                    st["reasoning_recoveries"] = recovery_count
-                                                if trace is not None:
-                                                    trace["reasoning_recoveries"] = recovery_count
-                                                    trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
-                                                    trace["reasoning_hesitation_score"] = round(hesitation_score, 3)
+                                            if (repeat_coverage >= LOOP_COVERAGE
+                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD):
+                                                loop_wrap_score = hesitation_score
+                                                wrap = stop_gen = True   # leave both token loops before continuing
                                                 break
                                         elif repeat_coverage >= LOOP_COVERAGE:
-                                            if self.reasoning_loop_recovery == "stop":
+                                            if loop_recovery == "stop":
                                                 looped = True        # #728: end the reply here, as for a repeated token
                                                 stop_gen = True
                                                 break
@@ -10404,11 +10625,7 @@ class Service:
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                             prompt = recover_prompt
-                            with self.status_lock:
-                                st["reasoning_recoveries"] = recovery_count
-                            if trace is not None:
-                                trace["reasoning_recoveries"] = recovery_count
-                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage)
                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
@@ -10501,8 +10718,8 @@ class Service:
                             continue
                         if not (wrap or opens) or cancel.is_set():
                             break
-                        # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
-                        # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
+                        # #123: the thinking reached its budget or the loop check asked it to wrap. Close it the way the
+                        # model would (a short wrap-up and </think>): the next pass's prompt is this one plus what
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
                         # thinking ended, after the blank line the template puts before a call.
@@ -10526,11 +10743,13 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            if loop_wrap:
+                            if loop_wrap_score is not None:
+                                recovery_count += 1
+                                self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage,
+                                                                hesitation_score=loop_wrap_score)
                                 print(f"[strata] reasoning loop detected at {n} tokens "
-                                      f"(ngram={repeat_coverage:.3f}, hesitation={hesitation_score:.3f}): "
-                                      "wrapping up thinking cleanly (reasoning_loop_recovery: \"wrap\")", flush=True)
-                                loop_wrap = False
+                                      f"(ngram={repeat_coverage:.3f}, hesitation={loop_wrap_score:.3f}): "
+                                      "wrapping up thinking (reasoning_loop_recovery: \"wrap\")", flush=True)
                             elif wrap_reason:
                                 print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
                                 wrap_reason = ""
@@ -10603,6 +10822,8 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                **({"reasoning_hesitation_score": st["reasoning_hesitation_score"]}
+                                   if st.get("reasoning_hesitation_score") is not None else {}),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -10667,6 +10888,7 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                                self._vision_cond.notify_all()
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -10911,7 +11133,8 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  suppress_tools=False):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which a client that asked for the tools reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -10959,7 +11182,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    run_kw = {"suppress_tools": True} if suppress_tools else {}
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                       declared_only=True, **run_kw):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -11081,7 +11306,8 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False, note=None):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False,
+                     note=None, suppress_tools=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -11092,8 +11318,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+    run_kw = {"suppress_tools": True} if suppress_tools else {}
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+                           deferred=deferred, **run_kw):
         if kind == "ping":
             yield None
             continue
@@ -12582,10 +12809,11 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
-                tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            prompt_tools = tools
+            active_tools = None if no_tools else tools
+            force = svc.force_text(forced_call(req.get("tool_choice"), active_tools))      # a bad value is a 400 before anything is sent
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(prompt_tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -12613,15 +12841,15 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
-            own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
+            use_mcp = (not no_tools) and req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
+            own = {t.get("name") for t in active_tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
                     return
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
+                prompt_tools = active_tools = (active_tools or []) + extra or None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -12630,9 +12858,9 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
             pin_resolved = req.pop("_strata_pin_resolved", None)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
             if pin_resolved is not None and pin_resolved["prefill_only"]:
                 pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                           resident=pin_resolved["resident"], cancel=cancel)
@@ -12660,9 +12888,10 @@ def make_handler(svc: Service):
                 if pin_resolved is not None:
                     pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                               resident=pin_resolved["resident"], cancel=cancel)
-                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                run = run_with_mcp(svc, svc.mcp, messages, active_tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                    {t["name"] for t in extra}) if use_mcp else None
-                base_chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                base_chunks = openai_chunks(svc, req, ids, thinking, active_tools, max_new, cancel, run=run, force=force,
+                                            suppress_tools=no_tools)
                 if pin_info is not None:
                     def with_pin(src):
                         for c in src:
@@ -12834,7 +13063,9 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+                extra_run = (True, False, True) if no_tools else ()
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force, *extra_run):
                     if kind == "ping":
                         yield None
                     elif kind == "event":
@@ -12932,7 +13163,9 @@ def make_handler(svc: Service):
             if isinstance(req, dict) and "_strata_effort_defaulted" in req:
                 req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
             messages = responses_api.input_messages(req)
-            tools, names, skipped = responses_api.request_tools(req)
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            prompt_tools, names, skipped = responses_api.request_tools(req, keep_none=True)
+            tools = None if no_tools else prompt_tools
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
@@ -12940,7 +13173,7 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(prompt_tools))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -12967,15 +13200,15 @@ def make_handler(svc: Service):
             svc.load()
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
-            shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            shown = responses_api.prompt_tools(req, prompt_tools) if svc.codex_compaction_cache else prompt_tools
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
                                                           req=req, cancel=cancel)
                 except ValueError:
-                    if shown is tools:
+                    if shown is prompt_tools:
                         raise
-                    shown = tools                            # too long with the kept tools: the request as sent
+                    shown = prompt_tools                     # too long with the kept tools: the request as sent
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
                                                           req=req, cancel=cancel)
             except ResponsesError:
@@ -12985,7 +13218,7 @@ def make_handler(svc: Service):
                     from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
-            _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
+            _debug_req("responses", req, messages, prompt_tools, max_new, thinking, len(ids))
             # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
             # conversation where the search answered; after the prompt is made (so its start, and the conversation
             # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
@@ -13016,9 +13249,11 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            prompt_tools = tools
+            if no_tools:
+                callable_tools, deferred = None, False
+            force = svc.force_text(forced_call(req.get("tool_choice"), None if no_tools else prompt_tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             validate_script_filter(req.get("script_filter"))
@@ -13027,7 +13262,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
             try:
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, PolyStrata's sentence after it
             # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Under the
@@ -13043,12 +13278,12 @@ def make_handler(svc: Service):
             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
                 kw_no_think = {**kw, "enable_thinking": False}
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
-            _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+            _debug_req("anthropic", req, messages, prompt_tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred, note=self._note)
+                                      deferred=deferred, note=self._note, suppress_tools=no_tools)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -13448,7 +13683,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     )
     if max_cb is None:
         max_cb = 0
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true) | "wrap"
+    loops = cfg.get("reasoning_loop_recovery", False)  # #728: opt-in
     if loops is True:
         loops = "recover"
     if loops is not False and loops not in ("stop", "recover", "wrap"):
@@ -14329,13 +14564,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "wrap"
-    if recovery is True:
-        recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover", "wrap"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", "
-                         f"not {recovery!r}")
-    svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

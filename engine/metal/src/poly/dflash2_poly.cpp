@@ -812,19 +812,33 @@ struct DFlash2Drafter::Impl {
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
-        if (df2_mma && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && ncols >= 4 && ncols <= 8 &&
-            (n_in & 255) == 0 && total_rows >= 1024) {
-            bool all_mult8 = true;
-            for (int i = 0; i < n_mats; ++i) {
-                if ((mats[i]->n_out & 7) != 0) {
-                    all_mult8 = false;
-                    break;
+        uint32_t threads = 128u;
+        if (fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && (n_in & 31) == 0) {
+            if (df2_mma && ncols >= 4 && ncols <= 8 && (n_in & 255) == 0 && total_rows >= 8192) {
+                bool all_mult8 = true;
+                for (int i = 0; i < n_mats; ++i) {
+                    if ((mats[i]->n_out & 7) != 0) {
+                        all_mult8 = false;
+                        break;
+                    }
+                }
+                if (all_mult8) {
+                    kname = "df2_gemm_q8_mma64";
+                    rows_per_tg = 64u;
                 }
             }
-            if (all_mult8) {
-                const bool use64 = (total_rows >= 8192);
-                kname = use64 ? "df2_gemm_q8_mma64" : "df2_gemm_q8_mma32";
-                rows_per_tg = use64 ? 64u : 32u;
+            if (rows_per_tg == 4u) {
+                if (total_rows <= 512 && n_in >= 1024) {
+                    kname = "df2_gemm_q8_k4";
+                    rows_per_tg = 1u;
+                    threads = 128u;
+                } else {
+                    // 2 warps = 2 rows/TG (1024 TGs for 2048 rows) with 128-bit coalesced uint4 loads,
+                    // avoiding df2_gemm_q8_mma32's 165 GB/s strided 32B/row cache-line bottleneck on Apple10.
+                    kname = "df2_gemm_q8_2";
+                    rows_per_tg = 2u;
+                    threads = 64u;
+                }
             }
         }
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
@@ -833,7 +847,7 @@ struct DFlash2Drafter::Impl {
             gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
                                         2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
         }
-        run_df2(kname, a, st, {grid_div(total_rows, rows_per_tg), 1, 1}, 128,
+        run_df2(kname, a, st, {grid_div(total_rows, rows_per_tg), 1, 1}, threads,
                 {a.p, fmt == WeightQuant::kBF16 ? 10u : 11u, true, nullptr, modes, sizes});
     }
 

@@ -286,6 +286,8 @@ q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
                   float* xn, QB* xq,
                   int n_embd, int hc, float eps, float* rs) {
+    // rs (optional): each row's inverse RMS, for q4_gr_up_mean_tc_kernel, which then recomputes xn from r; xn may
+    // then be nullptr (not written).  The quantized rows are the same bits either way.
     pdl_trigger();
     pdl_wait();
     __shared__ float part[8];
@@ -330,7 +332,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         k = 0;
         for (int i = tid; i < n_embd; i += 256, ++k) {
             const float xi = cached[k] * inv * __ldg(wn + i);
-            if (xn_row) xn_row[i] = xi;
+            if (xn) xn_row[i] = xi;
             if constexpr (QUANT) q8_put(q_base, i, xi);
         }
         return;
@@ -354,7 +356,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
     for (int i = tid; i < n_embd; i += 256) {
         const float xi = r_row[i] * inv * __ldg(wn + i);
-        if (xn_row) xn_row[i] = xi;
+        if (xn) xn_row[i] = xi;
         if constexpr (QUANT) q8_put(q_base, i, xi);
     }
 }
@@ -404,26 +406,35 @@ q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __re
 }
 
 #if !defined(__HIPCC__)
-// Fused BF16 Tensor Core HC up-projection + gate mean for prompt batches (hc=4, PR #735).
+// The HC read's up projection and gate_mean in one pass, for a prompt batch (hc 4): a CTA computes the gate of 128
+// tokens x 32 positions d of each of the 4 streams (BF16 mma.sync, FP32 accumulate, K = hc_lr in chunks of 32) and
+// reduces it at once with xn recomputed from r (r * inv * w_norm, as q4_gr_norm_kernel computes it), so the
+// n x hc_dim FP32 gate is never written.  lob: silu's rows in BF16; wup: the whole up matrix in BF16.
+//
+// Bound by the latency of the epilogue's r reads (64 KiB a CTA; 128 registers leave no room to hoist them), so r goes
+// through shared memory: quarter tiles (64 tokens x 2 streams), double buffered with cp.async in the main loop's
+// space, the first half prefetched into L2 while the gate is computed.  Each output sums its streams in ascending
+// order, as q4_gr_gate_mean_kernel does.
 template <bool QUANT>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __restrict__ wup, const float* __restrict__ r,
                         const float* __restrict__ rs, const float* __restrict__ w_norm, float* __restrict__ mixed,
                         QB* __restrict__ mixed_xq, int n, int n_embd, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int H = 4, BM = 128, BD = 32, NC = H * BD, KC = 32, KS = 40;
-    constexpr int RQS = 72;
-    __shared__ __align__(16) unsigned char sm[2 * (BM + NC) * KS * 2];
+    constexpr int H = 4, BM = 128, BD = 32, NC = H * BD, KC = 32, KS = 40;   // KS: smem row stride (halves)
+    constexpr int RQS = 72;                                                     // r quarter: token stride (floats)
+    __shared__ __align__(16) unsigned char sm[2 * (BM + NC) * KS * 2];          // 40 KiB: 2 stages, then 2 r quarters
     static_assert(2 * 64 * RQS * 4 <= (int) sizeof(sm), "r quarters fit in the main loop's space");
-    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);
-    uint16_t* ws = reinterpret_cast<uint16_t*>(sm) + 2 * BM * KS;
-    float* rq = reinterpret_cast<float*>(sm);
+    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);                // [2][BM * KS]
+    uint16_t* ws = reinterpret_cast<uint16_t*>(sm) + 2 * BM * KS;  // [2][NC * KS]
+    float* rq = reinterpret_cast<float*>(sm);                       // [2][64 * RQS]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
     const int t0 = blockIdx.y * BM, d0 = blockIdx.x * BD;
     auto cp16 = [](void* s, const void* gp, bool ok) {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((uint32_t) __cvta_generic_to_shared(s)),
                      "l"(gp), "r"(ok ? 16 : 0));
     };
+    // the epilogue's first half (tokens warp*16 + g: one 128-byte line per token and stream) into L2
     {
         const int tl = tid >> 2, c = tid & 3, t = t0 + (tl >> 3) * 16 + (tl & 7);
         if (t < n) asm volatile("prefetch.global.L2 [%0];" ::"l"(r + ((size_t) t * H + c) * n_embd + d0));
@@ -434,12 +445,12 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
 
     auto issue = [&](int s, int k0) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 2; ++i) {   // x: 128 rows x 4 x 16 B (rows past n read as zero)
             const int u = tid + i * 256, row = u >> 2, part = u & 3, t = t0 + row;
             cp16(xs + s * BM * KS + row * KS + part * 8, lob + (size_t) (t < n ? t : 0) * K + k0 + part * 8, t < n);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 2; ++i) {   // w: 128 gate columns (stream c, position d0 + dl) x 4 x 16 B
             const int u = tid + i * 256, col = u >> 2, part = u & 3, c = col / BD, dl = col - c * BD;
             cp16(ws + s * NC * KS + col * KS + part * 8, wup + ((size_t) c * n_embd + d0 + dl) * K + k0 + part * 8, true);
         }
@@ -464,7 +475,7 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
                          : "r"((uint32_t) __cvta_generic_to_shared(X + (warp * 16 + (lane & 15)) * KS + kk + (lane >> 4) * 8)));
 #pragma unroll
-            for (int nt = 0; nt < 16; nt += 2) {
+            for (int nt = 0; nt < 16; nt += 2) {   // two n tiles: matrices (nt, k lo), (nt, k hi), (nt+1, lo), (nt+1, hi)
                 uint32_t b00, b01, b10, b11;
                 const int m = lane >> 3;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -484,6 +495,8 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
         s ^= 1;
     }
 
+    // acc[c * 4 + dlt][i * 2 + e]: token warp*16 + g + 8i, d = d0 + dlt*8 + 2q + e; a quad (q) holds one q8 block.
+    // r quarter qi = (i, stream pair ch): token tl = warp*8 + g at tl * RQS, stream c = 2ch + cc at cc * 32 floats
     auto issue_r = [&](int qi) {
         const int ih = qi >> 1, ch = qi & 1;
         float* buf = rq + (qi & 1) * 64 * RQS;
@@ -542,6 +555,8 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
             amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
         }
         if constexpr (QUANT) {
+            // the block sum in warp_sum's order (block element dlt*8 + 2q + e paired across bit 4, 3, 2, 1, then 0),
+            // so the block is native_quantize_q8_1's bytes
             float se[2];
 #pragma unroll
             for (int e = 0; e < 2; ++e) se[e] = (y[e] + y[4 + e]) + (y[2 + e] + y[6 + e]);
@@ -553,6 +568,8 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
             }
             const float sum = se[0] + se[1];
             const float dq = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+            // this thread's codes are bytes dlt*8 + 2q + {0,1}; 32-bit word dlt*2 + (q >> 1) takes lanes q&~1 and q|1:
+            // the even lane stores the words of dlt 0, 1 and the odd lane those of dlt 2, 3
             uint32_t h[4];
 #pragma unroll
             for (int dlt = 0; dlt < 4; ++dlt)
@@ -572,7 +589,7 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
         }
     }
 #else
-    __trap();
+    __trap();   // q4_gr_up_mean_tc() launches it only on sm_80+
 #endif
 }
 #endif
@@ -4420,6 +4437,7 @@ __global__ void q4_qsa_gather_slots_kernel(const int32_t* __restrict__ sel_ids, 
     if (t >= rows || j >= sel_count[t]) return;
     const long long k = t * sel_cap + j;
     const long long c = sel_ids[k];
+    if (c < 0) return;
     const KvRows* src = &host;
     long long r = c;
     bool q4 = sz.q4 > 0;
@@ -4429,7 +4447,7 @@ __global__ void q4_qsa_gather_slots_kernel(const int32_t* __restrict__ sel_ids, 
         q4 = false;
     } else if (mc.rows > 0) {
         const int s = mc.cell_slot[c];
-        if (s >= 0 && mc.slot_cell[s] == (int32_t) c) {
+        if (s >= 0 && s < mc.rows && mc.slot_cell[s] == (int32_t) c) {
             src = &mc.buf;
             r = s;
             q4 = false;
@@ -4453,20 +4471,25 @@ __global__ void q4_qsa_cache_add_kernel(const int32_t* __restrict__ sel_ids, int
     if (t >= rows || j >= sel_count[t]) return;
     const long long k = t * sel_cap + j;
     const long long c = sel_ids[k];
-    if (c >= ring_lo) return;
-    int s = mc.cell_slot[c];
-    if (s >= 0 && mc.slot_cell[s] == (int32_t) c) return;
-    s = -1;
-    if (lane == 0 && atomicExch(stamp + c, epoch) != epoch && atomicAdd(mc.added, 1u) < (unsigned) mc.rows)
-        s = (int) (atomicAdd(mc.clock, 1u) % (unsigned) mc.rows);
+    if (c < 0 || c >= ring_lo) return;
+    int s = -1;
+    if (lane == 0 && atomicExch(stamp + c, epoch) != epoch) {
+        const int cur = atomicOr(mc.cell_slot + c, 0);
+        if (!(cur >= 0 && cur < mc.rows && atomicOr(mc.slot_cell + cur, 0) == (int32_t) c)) {
+            if (atomicAdd(mc.added, 1u) < (unsigned) mc.rows) {
+                s = (int) (atomicAdd(mc.clock, 1u) % (unsigned) mc.rows);
+                atomicExch(mc.slot_cell + s, -1);
+            }
+        }
+    }
     s = __shfl_sync(0xffffffffu, s, 0);
     if (s < 0) return;
-    if (lane == 0) mc.slot_cell[s] = -1;
     qsa_copy_cell(mc.buf, s, dst, k, sz, false, lane);
     __syncwarp();
+    __threadfence();
     if (lane == 0) {
-        mc.slot_cell[s] = (int32_t) c;
-        mc.cell_slot[c] = s;
+        atomicExch(mc.slot_cell + s, (int32_t) c);
+        atomicExch(mc.cell_slot + c, s);
     }
 }
 }  // namespace

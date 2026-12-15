@@ -23,8 +23,8 @@ struct ThinSeg {
 
 class DenseTc {
 public:
-    /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, default ON;
-    /// STRATA_POLY_DENSE_TC_KEEP=0 disables). Otherwise it is allocated in each read and freed at its end.
+    /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, STRATA_POLY_DENSE_TC_KEEP=1;
+    /// see reserve()).  Otherwise it is allocated in each read and freed at its end, as before.
     explicit DenseTc(bool keep_scratch = false) noexcept;
     ~DenseTc();
     DenseTc(const DenseTc&) = delete;
@@ -74,7 +74,10 @@ public:
     void note(int ggml_type, int n_in, int n_out) noexcept;
 
     /// Allocates the scratch for prompt batches of up to `max_rows` rows of the noted matrices and keeps it: called
-    /// at load, before the expert cache takes the card, preventing silent ~9x slower decode-kernel fallback on 8 GB GPUs.
+    /// at load, before the expert cache takes the card.  Allocated lazily in each read, the scratch must find VRAM
+    /// past a headroom the expert cache does not leave, and a read that does not find it runs every dense matrix
+    /// DenseTc would take on the slower kernels (Q8_0 planes on their decode kernel, ~9x slower at 1,024 rows).
+    /// Nothing unless the constructor's keep_scratch; all or nothing.
     void reserve(int max_rows) noexcept;
 
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
@@ -94,12 +97,12 @@ private:
                       int n_in, int n_out, float* y, int n, void* stream);
 
     bool sm80_ = false;
-    bool keep_ = false;
-    bool kept_ = false;
-    int note_bf16_in_ = 0;
-    size_t note_bf16_w_ = 0;
-    int note_q8_in_ = 0;
-    size_t note_q8_sc_ = 0;
+    bool keep_ = false;     // reserve() may keep the scratch (constructor)
+    bool kept_ = false;     // it has: release() leaves it
+    int note_bf16_in_ = 0;      // the widest matrix noted for the BF16 path (its activation rows)
+    size_t note_bf16_w_ = 0;    // ... and the largest one's BF16 weights
+    int note_q8_in_ = 0;        // the widest Q8_0 matrix noted (its activation rows)
+    size_t note_q8_sc_ = 0;     // ... and its largest transposed scale plane
     size_t w_cap_bytes_ = size_t(16) << 20;
     uint16_t* x_bf16_ = nullptr;
     size_t x_bytes_ = 0;

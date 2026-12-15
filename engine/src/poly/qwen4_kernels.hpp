@@ -19,7 +19,7 @@ namespace strata::poly {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream);
 
-#if defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
 /// The byte offset of the halves Mmq::quantize() writes in its buffer for rows x cols.
 size_t mmq_halves_at(int64_t rows, int64_t cols);
 /// q4_gr_norm_quant() without Q8_1, xn also written as Mmq::quantize(xn, ...) of rows x (hc * n_embd) writes it into mq

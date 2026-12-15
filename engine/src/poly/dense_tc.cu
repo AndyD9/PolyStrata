@@ -587,7 +587,7 @@ void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
         note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
         return;
     }
-    if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;
+    if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
     note_bf16_in_ = std::max(note_bf16_in_, n_in);
     if (ggml_type != kTypeBF16_Id)
         note_bf16_w_ = std::max(note_bf16_w_, (size_t) n_in * (size_t) n_out * sizeof(uint16_t));
@@ -600,9 +600,10 @@ void DenseTc::reserve(int max_rows) noexcept {
     if (note_bf16_w_ > 0) ok &= ensure_w(std::min(note_bf16_w_, w_cap_bytes_), nullptr);
     if (note_q8_in_ > 0) {
         ok &= ensure_q8_act(prefill_q8::act_bytes(max_rows, note_q8_in_), nullptr);
+        // mul_q8_planes_multi()'s transposed scales: up to kMaxSegments planes, each 16-byte aligned
         ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
     }
-    if (!ok) {
+    if (!ok) {   // allocated in each read then, as without keep_scratch
         release();
         std::fprintf(stderr, "strata-poly: DenseTc: not enough VRAM to keep its prompt scratch, allocated per read\n");
         return;
@@ -614,7 +615,7 @@ void DenseTc::reserve(int max_rows) noexcept {
 }
 
 void DenseTc::release() noexcept {
-    if (kept_) return;
+    if (kept_) return;   // reserve()'s
     if (x_bf16_) {
         cudaFree(x_bf16_);
         x_bf16_ = nullptr;
