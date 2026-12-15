@@ -46,6 +46,7 @@ REASONING_BUDGET_OVERRIDE=""
 SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
+USE_RADIX_PREFIX=""
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
@@ -99,6 +100,8 @@ usage() {
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
+  --radix-prefix             启用动态 Radix 前缀复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
+  --no-radix-prefix          关闭动态 Radix 前缀复用（所有模式均可用）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --no-basinkv               显式关闭 BasinKV（即使在 <48 GB 多路或 >=32K 上下文下也使用稠密 Q8_0 KV）
@@ -175,6 +178,8 @@ while [ $# -gt 0 ]; do
     --ple-direct) PLE_MODE_OVERRIDE="direct"; shift;;
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
+    --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
+    --no-radix-prefix) USE_RADIX_PREFIX="0"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; DISABLE_BASINKV="0"; shift;;
     --no-basinkv) DISABLE_BASINKV="1"; FORCE_BASINKV="0"; shift;;
@@ -719,6 +724,16 @@ if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--swap-adaptive")
 fi
 
+if [ -z "$USE_RADIX_PREFIX" ]; then
+  case "$MODE" in
+    linger|linger-batch2|multi) USE_RADIX_PREFIX="1" ;;
+    *) USE_RADIX_PREFIX="0" ;;
+  esac
+fi
+if [ "$USE_RADIX_PREFIX" = "1" ]; then
+  ARGS+=("--radix-prefix")
+fi
+
 # Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
 if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
@@ -791,6 +806,8 @@ if int(sp_mib) > 0:
     cfg["shared_prefix_dir"] = sp_dir
 if int(api_monitor) > 0:
     cfg["api_monitor"] = True
+if "--radix-prefix" in args:
+    cfg["radix_prefix"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
 if pin_dir:
