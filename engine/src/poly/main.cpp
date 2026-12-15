@@ -998,7 +998,8 @@ struct Session {
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
                     const std::function<void()>* on_prefill_done = nullptr,
-                    const std::function<void()>* on_flush = nullptr) {
+                    const std::function<void()>* on_flush = nullptr,
+                    const std::function<void()>* on_cache_change = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1018,6 +1019,7 @@ struct Session {
             const int had = engine.cached_experts();
             engine.mind_vram();
             sync_policy_all_cached();
+            if (on_cache_change && *on_cache_change) (*on_cache_change)();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
@@ -1131,16 +1133,23 @@ struct Session {
         Clock::time_point dec_win_t0 = t0;
         strata::poly::Stats dec_win_st = trace_events ? engine.stats() : strata::poly::Stats{};
         int64_t dec_win_tok0 = 0;
+        int64_t dec_win_doff0 = 0;
+        int64_t dec_win_dacc0 = 0;
         const auto flush_decode_window = [&](bool force) {
-            if (!trace_events) return;
+            if (!trace_events || max_new <= 1) return;
             const double wms = ms_since(dec_win_t0);
             const int64_t dtok = r.produced - dec_win_tok0;
             if (!force && wms < 250.0) return;
             if (dtok <= 0) return;
+            const int64_t ddoff = r.guessed - dec_win_doff0;
+            const int64_t ddacc = r.guessed_right - dec_win_dacc0;
             const strata::poly::Stats cur = engine.stats();
-            char extra[160];
-            const int used = std::snprintf(extra, sizeof(extra), "\"tokens\":%lld,\"total_generated\":%lld",
-                                           (long long) dtok, (long long) r.produced);
+            char extra[256];
+            const int used = std::snprintf(extra, sizeof(extra),
+                                           "\"tokens\":%lld,\"total_generated\":%lld,"
+                                           "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                                           (long long) dtok, (long long) r.produced,
+                                           (long long) ddoff, (long long) ddacc);
             if (wide.active() && used > 0 && used < (int) sizeof(extra))
                 std::snprintf(extra + used, sizeof(extra) - (size_t) used, ",\"wide_cap\":%d,\"wide_backoffs\":%lld",
                               wide.cap(), wide.backoffs());
@@ -1149,6 +1158,8 @@ struct Session {
             dec_win_t0 = Clock::now();
             dec_win_st = cur;
             dec_win_tok0 = r.produced;
+            dec_win_doff0 = r.guessed;
+            dec_win_dacc0 = r.guessed_right;
         };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
@@ -2187,6 +2198,9 @@ struct Slot {
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
     Clock::time_point t0;
+    int64_t prompt_tokens = 0, reused = 0, prompt_read = 0;
+    double prompt_ms = 0.0;
+    strata::poly::Stats trace_start_st{};
 };
 
 // What a session file is bound to: this engine version, the model's files (each one's size, first and last MiB,
@@ -3167,7 +3181,7 @@ int serve(Session& ss) {
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
-                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
+                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
@@ -3175,7 +3189,7 @@ int serve(Session& ss) {
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
+                engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0,
@@ -3203,6 +3217,26 @@ int serve(Session& ss) {
     const auto writing = [&] {
         return std::any_of(slots.begin(), slots.end(), [](const Slot& sl) { return sl.active; });
     };
+    int last_cstat_experts = cached_experts;
+    long long last_cstat_mib = (long long) (engine.cached_gib() * 1024.0);
+    const auto sync_cstat_seen = [&]() {
+        last_cstat_experts = engine.cached_experts();
+        last_cstat_mib = (long long) (engine.cached_gib() * 1024.0);
+    };
+    const auto maybe_emit_cache = [&]() {
+        const int cur_exp = engine.cached_experts();
+        const long long cur_mib = (long long) (engine.cached_gib() * 1024.0);
+        if (cur_exp == last_cstat_experts && cur_mib == last_cstat_mib) return;
+        last_cstat_experts = cur_exp;
+        last_cstat_mib = cur_mib;
+        const int tot = engine.total_experts();
+        std::printf("CSTAT expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld "
+                    "vram_free_mib=%lld vram_used_mib=%lld\n",
+                    cur_exp, tot, (tot > 0 && cur_exp >= tot) ? 1 : 0, cur_mib,
+                    (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib());
+        std::fflush(stdout);
+    };
+    const std::function<void()> on_cache_change = [&]() { maybe_emit_cache(); };
     bool bdec_open = false;
     Clock::time_point bdec_t0;
     strata::poly::Stats bdec_st0;
@@ -3230,6 +3264,49 @@ int serve(Session& ss) {
             bdec_t0 = Clock::now();
             bdec_st0 = cur;
         }
+    };
+    bool df2_dec_open = false;
+    Clock::time_point df2_dec_t0;
+    strata::poly::Stats df2_dec_st0;
+    int64_t df2_dec_tokens = 0, df2_dec_steps = 0, df2_dec_doff = 0, df2_dec_dacc = 0;
+    const auto flush_solo_df2_decode_window = [&](bool force) {
+        if (!ss.trace_events || !df2_dec_open) return;
+        const double wms = ms_since(df2_dec_t0);
+        if (!force && wms < 250.0) return;
+        const strata::poly::Stats cur = engine.stats();
+        if (df2_dec_tokens > 0) {
+            char extra[256];
+            std::snprintf(extra, sizeof(extra),
+                          "\"tokens\":%lld,\"batch\":true,\"active_slots\":1,\"solo_df2\":true,"
+                          "\"steps\":%lld,\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                          (long long) df2_dec_tokens, (long long) df2_dec_steps,
+                          (long long) df2_dec_doff, (long long) df2_dec_dacc);
+            emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, df2_dec_st0, extra);
+            std::fflush(stdout);
+        }
+        df2_dec_tokens = df2_dec_steps = df2_dec_doff = df2_dec_dacc = 0;
+        df2_dec_open = !force;
+        if (df2_dec_open) {
+            df2_dec_t0 = Clock::now();
+            df2_dec_st0 = cur;
+        }
+    };
+    const auto emit_bdone = [&](size_t b, const Slot& sl, const char* fin) {
+        const double dec_ms = ms_since(sl.t0);
+        if (ss.trace_events) {
+            const strata::poly::Stats cur = engine.stats();
+            char extra[384];
+            std::snprintf(extra, sizeof(extra),
+                          "\"prompt_tokens\":%lld,\"reused\":%lld,\"prompt_read\":%lld,"
+                          "\"prompt_ms\":%.2f,\"generated\":%lld,\"decode_ms\":%.2f,\"finish\":\"%s\","
+                          "\"batch\":true,\"slot\":%zu,\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                          (long long) sl.prompt_tokens, (long long) sl.reused, (long long) sl.prompt_read,
+                          sl.prompt_ms, (long long) sl.produced, dec_ms, fin ? fin : "",
+                          b, (long long) sl.drafts_off, (long long) sl.drafts_acc);
+            emit_ttrace_stats("request_done", unix_ms_now(), sl.prompt_ms + dec_ms, cur, sl.trace_start_st, extra);
+        }
+        std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin ? fin : "length", dec_ms,
+                    strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
     };
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
@@ -3281,9 +3358,7 @@ int serve(Session& ss) {
     };
     const auto end_slot = [&](size_t b) {
         Slot& sl = slots[b];
-        if (sl.active)
-            std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
-                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+        if (sl.active) emit_bdone(b, sl, "length");
         sl = Slot{};
         if (solo_df2.slot == (int) b) solo_df2.prefetched = false;
         try {
@@ -3353,7 +3428,15 @@ int serve(Session& ss) {
                 (long long) sl.held.size() + most + 1 <= engine.max_context()) {
                 // The remaining slot now decodes outside the batch step.
                 flush_batch_decode_window(true);
-                if (solo_df2.slot != (int) b) solo_df2.reset((int) b, most);
+                if (solo_df2.slot != (int) b) {
+                    flush_solo_df2_decode_window(true);
+                    solo_df2.reset((int) b, most);
+                }
+                if (ss.trace_events && !df2_dec_open) {
+                    df2_dec_open = true;
+                    df2_dec_t0 = Clock::now();
+                    df2_dec_st0 = engine.stats();
+                }
                 struct RestoreBound {
                     strata::poly::Engine& e;
                     ~RestoreBound() {
@@ -3386,10 +3469,14 @@ int serve(Session& ss) {
                                     : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng);
                         emit_tok(t);
                         sl.next = t;
-                        if (fin)
-                            std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
-                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        if (ss.trace_events) {
+                            ++df2_dec_tokens;
+                            ++df2_dec_steps;
+                            flush_solo_df2_decode_window(fin != nullptr);
+                        }
+                        if (fin) emit_bdone(b, sl, fin);
                         std::fflush(stdout);
+                        maybe_emit_cache();
                         return true;
                     }
 
@@ -3471,10 +3558,14 @@ int serve(Session& ss) {
                         emit_tok(t);
                         sl.next = t;
                         solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
-                        if (fin)
-                            std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
-                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        if (ss.trace_events) {
+                            ++df2_dec_tokens;
+                            ++df2_dec_steps;
+                            flush_solo_df2_decode_window(fin != nullptr);
+                        }
+                        if (fin) emit_bdone(b, sl, fin);
                         std::fflush(stdout);
+                        maybe_emit_cache();
                         return true;
                     }
 
@@ -3509,8 +3600,9 @@ int serve(Session& ss) {
                     sl.next = t;
                     engine.keep(kept_n);
 
+                    const int acc_step = right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
                     sl.drafts_off += use.t - 1;
-                    sl.drafts_acc += right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
+                    sl.drafts_acc += acc_step;
                     if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
                     solo_df2.policy.observe(false, use.t, right, 0,
                                             count(use.t, kept_n, engine.fused_draft_ready()));
@@ -3519,40 +3611,53 @@ int serve(Session& ss) {
                         solo_df2.prefetched_anchor = t;
                         solo_df2.prefetched_pos = engine.pos();
                     }
-                    if (fin)
-                        std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
-                                    strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    if (ss.trace_events) {
+                        df2_dec_tokens += kept_n;
+                        ++df2_dec_steps;
+                        df2_dec_doff += use.t - 1;
+                        df2_dec_dacc += acc_step;
+                        flush_solo_df2_decode_window(fin != nullptr);
+                    }
+                    if (fin) emit_bdone(b, sl, fin);
                     std::fflush(stdout);
+                    maybe_emit_cache();
                     return true;
                 } catch (const strata::poly::BasinKvBlockLost& e) {
+                    flush_solo_df2_decode_window(true);
                     engine.abandon_pending();   // a window keep() did not settle: the slot starts again
                     lost(e, seq0_busy);
                     if (slots[b].active || !slots[b].held.empty()) end_slot(b);   // in no known state
                     std::fflush(stdout);
+                    maybe_emit_cache();
                     return true;
                 } catch (const strata::poly::BasinKvPoolExhausted& e) {
+                    flush_solo_df2_decode_window(true);
                     std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
                     engine.abandon_pending();
                     end_slot(b);
                     std::fflush(stdout);
+                    maybe_emit_cache();
                     return true;
                 } catch (const strata::poly::KvFull& e) {
+                    flush_solo_df2_decode_window(true);
                     if (engine.basinkv_paged()) {
                         // (paged: keep() may have failed half way) the slot starts again
                         std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
                         engine.abandon_pending();
                         end_slot(b);
                         std::fflush(stdout);
+                        maybe_emit_cache();
                         return true;
                     }
                     std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
-                    std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
-                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    emit_bdone(b, sl, "length");
                     sl.active = false;
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
+                    maybe_emit_cache();
                     return true;
                 } catch (const std::exception& e) {
+                    flush_solo_df2_decode_window(true);
                     if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                     std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
                     std::printf("ERR %s\n", e.what());
@@ -3562,6 +3667,7 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        flush_solo_df2_decode_window(true);
         if (ss.trace_events && !bdec_open) {
             bdec_open = true;
             bdec_t0 = Clock::now();
@@ -3618,12 +3724,12 @@ int serve(Session& ss) {
                     end_slot(b);
                 } else if (slots[b].active) {
                     Slot& sl = slots[b];
-                    std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
-                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    emit_bdone(b, sl, "length");
                     sl.active = false;
                 }
             }
             std::fflush(stdout);
+            maybe_emit_cache();
             return true;
         } catch (const strata::poly::KvFull& e) {
             if (engine.basinkv_paged() && !reclaimed) {
@@ -3649,12 +3755,12 @@ int serve(Session& ss) {
             flush_batch_decode_window(true);
             for (size_t b : which) {
                 Slot& sl = slots[b];
-                std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
-                            strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                emit_bdone(b, sl, "length");
                 sl.active = false;
             }
             if (engine.basinkv_paged()) bind0();   // (a throw may have left a slot's sequence bound)
             std::fflush(stdout);
+            maybe_emit_cache();
             return true;
         } catch (const strata::poly::BasinKvPoolExhausted& e) {
             // The shared cold pool ran out inside the step (past its reservation): the step's sequences are in no
@@ -3664,6 +3770,7 @@ int serve(Session& ss) {
             engine.abandon_pending();
             for (size_t b : which) end_slot(b);
             std::fflush(stdout);
+            maybe_emit_cache();
             return true;
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
@@ -3727,8 +3834,7 @@ int serve(Session& ss) {
                 const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f%s\n", which[i], sl.produced, fin, ms_since(sl.t0),
-                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    emit_bdone(which[i], sl, fin);
                     sl.active = false;
                 }
                 return fin == nullptr;
@@ -3767,6 +3873,7 @@ int serve(Session& ss) {
                     if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, seq0_busy);
                     for (size_t b : which) end_slot(b);
                     std::fflush(stdout);
+                    maybe_emit_cache();
                     return true;
                 }
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
@@ -3778,6 +3885,7 @@ int serve(Session& ss) {
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
         if (ss.trace_events) flush_batch_decode_window(!writing());
         std::fflush(stdout);
+        maybe_emit_cache();
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
@@ -3937,6 +4045,7 @@ int serve(Session& ss) {
             }
             if (seq0_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
                 flush_batch_decode_window(true);
+                flush_solo_df2_decode_window(true);
                 seq0_lost = false;
                 throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
             }
@@ -3948,6 +4057,7 @@ int serve(Session& ss) {
         ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
         if (traced_between) {
             flush_batch_decode_window(true);
+            flush_solo_df2_decode_window(true);
             // The next prompt segment starts after the decode burst, with fresh counters and time.
             pp_prev_st = engine.stats();
             pp_chunk_t0 = Clock::now();
@@ -3972,7 +4082,10 @@ int serve(Session& ss) {
             continue;
         }
         // a command can read a prompt or wait: the batch steps' trace window ends before it
-        if (ss.trace_events && !line.empty()) flush_batch_decode_window(true);
+        if (ss.trace_events && !line.empty()) {
+            flush_batch_decode_window(true);
+            flush_solo_df2_decode_window(true);
+        }
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
@@ -4079,6 +4192,7 @@ int serve(Session& ss) {
                             (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
+                sync_cstat_seen();
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::printf("ERR VRAM: %s\n", e.what());
@@ -4652,6 +4766,7 @@ int serve(Session& ss) {
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 }
                 ss.maybe_shrink_host_ram(false);
+                maybe_emit_cache();
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
@@ -4716,7 +4831,7 @@ int serve(Session& ss) {
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout, &on_cache_change);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
@@ -4769,15 +4884,19 @@ int serve(Session& ss) {
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
         //      <experts from VRAM> <experts> <RAM blobs> <file blobs> <file MB> <prompt tokens read> <offloaded>
         const strata::poly::Stats& now = engine.stats();
-        if (ss.trace_events) {
-            char extra[256];
+        const auto emit_single_request_done = [&]() {
+            if (!ss.trace_events) return;
+            char extra[384];
             std::snprintf(extra, sizeof(extra),
                           "\"prompt_tokens\":%lld,\"reused\":%lld,\"prompt_read\":%lld,"
-                          "\"prompt_ms\":%.2f,\"generated\":%lld,\"decode_ms\":%.2f,\"finish\":\"%s\"",
+                          "\"prompt_ms\":%.2f,\"generated\":%lld,\"decode_ms\":%.2f,\"finish\":\"%s\","
+                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
                           (long long) n, (long long) r.resume, (long long) r.read, r.prompt_ms,
-                          (long long) r.produced, r.decode_ms, r.finish ? r.finish : "");
+                          (long long) r.produced, r.decode_ms, r.finish ? r.finish : "",
+                          (long long) r.guessed, (long long) r.guessed_right);
             emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
-        }
+        };
+        if (admit < 0) emit_single_request_done();
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
@@ -4786,6 +4905,7 @@ int serve(Session& ss) {
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
         engine.trim();
+        maybe_emit_cache();
         ss.kept.release();
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
@@ -4820,6 +4940,13 @@ int serve(Session& ss) {
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();
+                sl.prompt_tokens = n;
+                sl.reused = r.resume;
+                sl.prompt_read = r.read;
+                sl.prompt_ms = r.prompt_ms;
+                sl.trace_start_st = before;
+            } else {
+                emit_single_request_done();
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
