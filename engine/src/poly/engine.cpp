@@ -8,6 +8,7 @@
 #include "q4k_quant.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
+#include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 
 #include "deepseek4.hpp"
@@ -2187,18 +2188,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             pool_bytes_total() + (more > vpool_bytes() ? more - vpool_bytes() : 0) > up_to(stage_pool_bytes_, pg_))
             return false;
 #endif
-        if (!dec.can_cover_need) {
-            const size_t from_vpool = std::min(vpool_bytes(), more);
-            const size_t ext_more = more - from_vpool;
-            const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-            if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-                vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, ext_more)) >
-                    snap.dxgi_budget_bytes) {
-                return false;
-            }
-            if (snap.cuda_free_bytes < ext_more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-                return false;
-            }
+        if (!kv_growth_fallback_fits(cfg, snap, dec, more, vpool_bytes(), /*pool_on=*/true)) {
+            return false;
         }
         return true;
     }
@@ -2269,16 +2260,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_) held_now += k.mapped;
         if (held_now + more > stage_pool_bytes_) return false;
     }
-    if (!dec.can_cover_need) {
-        const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-        if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-            vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
-                snap.dxgi_budget_bytes) {
-            return false;
-        }
-        if (snap.cuda_free_bytes < more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-            return false;
-        }
+    if (!kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) {
+        return false;
     }
     return true;
 }
