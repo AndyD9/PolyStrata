@@ -447,6 +447,12 @@ class ExpertCard;
 /// Attach an explicit workspace to a cuBLAS handle (called after cublasSetStream under STRATA_POLY_TRIM_STACK=1).
 void blas_set_workspace(void* blas, void* ws, size_t bytes);
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Pack n FP32 recurrent-state values into BF16 (round-to-nearest-even) for rollback snapshots.
+void f32_to_bf16(const float* x, uint16_t* out, size_t n, void* stream);
+/// Pack n FP32 recurrent-state values into IEEE FP16, clamping and flagging *ovf on >65504 or non-finite values.
+void f32_to_f16_snap(const float* x, uint16_t* out, size_t n, uint32_t* ovf, void* stream);
+#endif
 
 /// A piece of Engine's pinned mirror of the experts outside VRAM: the process's own memory pinned by
 /// cudaHostRegister(), or cudaMallocHost()'s.
@@ -1301,6 +1307,7 @@ protected:
     void* snap_ptr(void* base, size_t elem_off) const {
         return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
     }
+    void save_snap(void* dst, const float* src, size_t n);
     void restore_snap(float* dst, const void* src, size_t n);
     void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.

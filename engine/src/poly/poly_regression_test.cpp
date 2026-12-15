@@ -20,6 +20,9 @@
 #include "inkling2_kernels.hpp"
 #include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
+#if defined(STRATA_POLY_HAS_STACK_LIMIT)
+#include "poly_stack_limit.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -792,6 +795,63 @@ struct StageNextTestAccess {
         e.stage_bytes_ = saved;
         return e.next_il_[b] == -1 && e.next_ex_[b].empty() && e.next_up_il_ == -1 &&
                cudaGetLastError() == cudaSuccess;
+    }
+    // #507/#573 regression: when async loan return finishes transitioning !all_cached() -> all_cached(),
+    // slots_table_dirty_ MUST be set so card_moe() refreshes d_slots_ instead of keeping stale nullptr slots.
+    static bool test_async_loan_all_cached_dirty(Engine& e, int32_t tok, const std::vector<float>& ref_logits) {
+#if defined(STRATA_GPU_METAL)
+        (void) e; (void) tok; (void) ref_logits;
+        return true;
+#else
+        if (!e.all_cached() || !e.d_slots_ || !e.up_) return false;
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe) { il = l; break; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const size_t ne = (size_t) e.n_expert_;
+        std::vector<Engine::LoanEntry> entries;
+        entries.reserve(ne);
+        if (e.coming_.size() < e.layers_.size() * ne) e.coming_.assign(e.layers_.size() * ne, 0);
+        for (int ex = 0; ex < e.n_expert_; ++ex) {
+            uint8_t* slot = L.slot[(size_t) ex];
+            if (!slot) return false;
+            entries.push_back({il, ex, slot, e.mirror(il, ex)});
+            L.slot[(size_t) ex] = nullptr;
+            e.coming_[(size_t) il * ne + (size_t) ex] = 1;
+            --e.cached_;
+        }
+        e.slots_table_dirty_ = true;
+        // Run card_moe(1) while !all_cached() (temporarily clearing started_all_cached_ and card_far_ so bell_on(1)
+        // is true ONLY for the slot table upload, without launching any doorbell kernel) so d_slots_ gets nullptr
+        // for layer `il` and slots_table_dirty_ clears to false.
+        if (!e.h_bell_) return false;
+        const bool prev_started = e.started_all_cached_;
+        const bool prev_far = e.card_far_;
+        e.started_all_cached_ = false;
+        e.card_far_ = false;
+        const bool uploaded_partial = e.card_moe(1);
+        e.started_all_cached_ = prev_started;
+        e.card_far_ = prev_far;
+        if (!uploaded_partial || e.slots_table_dirty_) return false;
+        // Return all evicted experts via async loan return -> transitions back to all_cached().
+        e.begin_async_loan_return(std::move(entries));
+        e.finish_async_loan_return(true);
+        if (!e.all_cached() || !e.slots_table_dirty_) return false;
+        // Now card_moe(1) MUST refresh d_slots_ (non-null pointers) and eval() must match ref_logits bit-exact.
+        if (!e.card_moe(1)) return false;
+        std::vector<void*> dev_slots(ne, nullptr);
+        if (cudaMemcpy(dev_slots.data(), e.d_slots_ + (size_t) il * ne, ne * sizeof(void*),
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        for (size_t ex = 0; ex < ne; ++ex)
+            if (dev_slots[ex] != L.slot[ex] || dev_slots[ex] == nullptr) return false;
+        e.reset();
+        e.eval(&tok, 1, true);
+        std::vector<float> got(e.logits(), e.logits() + e.n_vocab());
+        return cudaGetLastError() == cudaSuccess && got == ref_logits;
+#endif
     }
 };
 }  // namespace strata::poly
@@ -4141,6 +4201,54 @@ int main() {
                 expect(threw_step, "qwen4 batch-mtp: step() throws while window() is unsettled");
                 eng->keep(1);
             }
+
+            // #507/#573 regression: burst_window() + burst_keep() with --snap-dtype fp16 and bf16 must pack/unpack
+            // according to snap_dtype_ instead of copying rec_n_ * sizeof(float) into a half-sized 16-bit buffer.
+            {
+                const int32_t b_prompt[3] = {1, 2, 3};
+                const int32_t b_win[4] = {4, 5, 6, 7};
+                const int32_t b_next = 8;
+                auto run_burst = [&](SnapDtype dt) {
+                    Options o;
+                    o.model = q4_bmtp_path.string();
+                    o.max_context = 64;
+                    o.prompt_batch = 32;
+                    o.window = 4;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.draft = true;
+                    o.batch = 0;
+                    o.snap_dtype = dt;
+                    auto eng = Engine::open(o);
+                    eng->eval(b_prompt, 3, true);
+                    eng->burst_window(b_win, 4, false, nullptr);
+                    eng->burst_keep(2);
+                    eng->eval(&b_next, 1, true);
+                    std::vector<float> out(eng->logits(), eng->logits() + eng->n_vocab());
+                    expect(cudaGetLastError() == cudaSuccess, "burst_window/burst_keep snap_dtype: no CUDA error");
+                    return out;
+                };
+                const std::vector<float> ref_b = run_burst(SnapDtype::kF32);
+                const std::vector<float> f16_b = run_burst(SnapDtype::kFP16);
+                const std::vector<float> bf16_b = run_burst(SnapDtype::kBF16);
+                float d_f16 = 0.f, d_bf16 = 0.f;
+                for (size_t i = 0; i < ref_b.size(); ++i) {
+                    d_f16 = std::max(d_f16, std::fabs(ref_b[i] - f16_b[i]));
+                    d_bf16 = std::max(d_bf16, std::fabs(ref_b[i] - bf16_b[i]));
+                }
+                auto finite_nz = [](const std::vector<float>& v) {
+                    bool nz = false;
+                    for (float x : v) {
+                        if (!std::isfinite(x)) return false;
+                        if (x != 0.f) nz = true;
+                    }
+                    return nz;
+                };
+                expect(finite_nz(f16_b) && d_f16 < 1e-2f,
+                       "#507/#573: burst_window/burst_keep --snap-dtype fp16 matches f32 without buffer overflow");
+                expect(finite_nz(bf16_b) && d_bf16 < 5e-2f,
+                       "#507/#573: burst_window/burst_keep --snap-dtype bf16 matches f32 without buffer overflow");
+            }
         }
     }
 
@@ -4740,6 +4848,137 @@ int main() {
             expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
             expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
         }
+    }
+
+    // 19. #507/#573 regressions:
+    //   19a. STRATA_POLY_TRIM_STACK scan includes strata_kernels (never trims to an undersized 192 B frame).
+    //   19b. Async loan return transitioning !all_cached() -> all_cached() marks slots_table_dirty_ and refreshes d_slots_.
+    //   19c. q4_qsa_gather_slots / q4_qsa_cache_add_kernel concurrent duplicate + wrap-around eviction + bounds safety.
+    {
+#if defined(STRATA_POLY_HAS_STACK_LIMIT)
+        expect(kPolyMaxKernelStackBytes == 0 || kPolyMaxKernelStackBytes >= 384,
+               "#507/#573: STRATA_POLY_TRIM_STACK scan includes strata_kernels (>= 384 B when cuobjdump present)");
+#endif
+        {
+            const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
+            if (fs::exists(q4_sn_path)) {
+                ScopedEnv q4_bell("STRATA_QWEN4_BELL", "1");
+                ScopedEnv poly_bell("STRATA_POLY_BELL", nullptr);
+                ScopedEnv no_far("STRATA_POLY_CARD_FAR", "0");
+                ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+                ScopedEnv async_ret("STRATA_POLY_ASYNC_RETURN", "1");
+                Options o;
+                o.model = q4_sn_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.window = 4;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.draft = false;
+                o.gpu_experts = true;
+                auto eng = Engine::open(o);
+                const int32_t tok = 5;
+                eng->eval(&tok, 1, true);
+                std::vector<float> ref(eng->logits(), eng->logits() + eng->n_vocab());
+                expect(StageNextTestAccess::test_async_loan_all_cached_dirty(*eng, tok, ref),
+                       "#507/#573: finish_async_loan_return sets slots_table_dirty_ and refreshes d_slots_");
+            }
+        }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        {
+            // Exercise q4_qsa_gather_slots + q4_qsa_cache_add_kernel with 8 query rows sharing duplicate cell IDs,
+            // wrap-around eviction (mc.rows = 12 < 48 unique old cells), and cache hit readback on a second call.
+            constexpr int kRows = 8, kSelCap = 32, kCells = 96, kRing = 16, kMcRows = 12, kRowBytes = 64;
+            constexpr long long kRingLo = 64;
+            uint8_t *d_dev = nullptr, *d_host = nullptr, *d_dst = nullptr, *d_mc = nullptr;
+            int32_t *d_sel = nullptr, *d_cnt = nullptr, *d_slots = nullptr, *d_cell_slot = nullptr, *d_slot_cell = nullptr;
+            uint32_t *d_stamp = nullptr, *d_ctr = nullptr;
+            auto cleanup = [&] {
+                cudaFree(d_dev); cudaFree(d_host); cudaFree(d_dst); cudaFree(d_mc);
+                cudaFree(d_sel); cudaFree(d_cnt); cudaFree(d_slots); cudaFree(d_cell_slot); cudaFree(d_slot_cell);
+                cudaFree(d_stamp); cudaFree(d_ctr);
+            };
+            bool qsa_ok = false;
+            try {
+                if (cudaMalloc(&d_dev, (size_t) kRing * kRowBytes) != cudaSuccess ||
+                    cudaMalloc(&d_host, (size_t) kCells * kRowBytes) != cudaSuccess ||
+                    cudaMalloc(&d_dst, (size_t) kRows * kSelCap * kRowBytes) != cudaSuccess ||
+                    cudaMalloc(&d_mc, (size_t) kMcRows * kRowBytes) != cudaSuccess ||
+                    cudaMalloc(&d_sel, (size_t) kRows * kSelCap * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_cnt, (size_t) kRows * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_slots, (size_t) kRows * kSelCap * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_cell_slot, (size_t) kCells * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_slot_cell, (size_t) kMcRows * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_stamp, (size_t) kCells * sizeof(uint32_t)) != cudaSuccess ||
+                    cudaMalloc(&d_ctr, 2 * sizeof(uint32_t)) != cudaSuccess)
+                    throw std::runtime_error("cudaMalloc failed");
+
+                std::vector<uint8_t> h_host((size_t) kCells * kRowBytes);
+                std::vector<uint8_t> h_dev((size_t) kRing * kRowBytes);
+                for (int c = 0; c < kCells; ++c)
+                    for (int b = 0; b < kRowBytes; ++b)
+                        h_host[(size_t) c * kRowBytes + (size_t) b] = (uint8_t) ((c * 13 + b * 7 + 3) & 0xff);
+                for (int r = 0; r < kRing; ++r)
+                    for (int b = 0; b < kRowBytes; ++b)
+                        h_dev[(size_t) r * kRowBytes + (size_t) b] = (uint8_t) ((r * 29 + b * 5 + 11) & 0xff);
+                cudaMemcpy(d_host, h_host.data(), h_host.size(), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_dev, h_dev.data(), h_dev.size(), cudaMemcpyHostToDevice);
+                cudaMemset(d_cell_slot, 0xff, (size_t) kCells * sizeof(int32_t));
+                cudaMemset(d_slot_cell, 0xff, (size_t) kMcRows * sizeof(int32_t));
+                cudaMemset(d_stamp, 0, (size_t) kCells * sizeof(uint32_t));
+                cudaMemset(d_ctr, 0, 2 * sizeof(uint32_t));
+
+                std::vector<int32_t> h_sel((size_t) kRows * kSelCap, 0);
+                std::vector<int32_t> h_cnt(kRows, kSelCap);
+                for (int t = 0; t < kRows; ++t) {
+                    for (int j = 0; j < kSelCap; ++j) {
+                        // Heavy overlap across rows + mix of old (< ring_lo) and hot (>= ring_lo) cells.
+                        h_sel[(size_t) t * kSelCap + (size_t) j] = (j < 24) ? ((t * 5 + j * 2) % 48) : (64 + ((t + j) % kRing));
+                    }
+                }
+                cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+                KvRows r_dev{{d_dev, nullptr, nullptr, nullptr}};
+                KvRows r_host{{d_host, nullptr, nullptr, nullptr}};
+                KvRows r_dst{{d_dst, nullptr, nullptr, nullptr}};
+                KvRowSize sz{{kRowBytes, 0, 0, 0}, 0};
+                QsaMissCache mc;
+                mc.buf = {{d_mc, nullptr, nullptr, nullptr}};
+                mc.cell_slot = d_cell_slot;
+                mc.slot_cell = d_slot_cell;
+                mc.clock = d_ctr;
+                mc.added = d_ctr + 1;
+                mc.rows = kMcRows;
+
+                // Call 1: cold miss-cache population with concurrent duplicates + wrap-around eviction.
+                q4_qsa_gather_slots(d_sel, kSelCap, d_cnt, kRows, kRingLo, kRing, r_dev, r_host, r_dst, d_slots, sz,
+                                    nullptr, &mc, d_stamp, 1u);
+                // Call 2: hit + evict + concurrent lookup against populated miss-cache.
+                q4_qsa_gather_slots(d_sel, kSelCap, d_cnt, kRows, kRingLo, kRing, r_dev, r_host, r_dst, d_slots, sz,
+                                    nullptr, &mc, d_stamp, 2u);
+                cudaDeviceSynchronize();
+
+                std::vector<uint8_t> got((size_t) kRows * kSelCap * kRowBytes);
+                cudaMemcpy(got.data(), d_dst, got.size(), cudaMemcpyDeviceToHost);
+                qsa_ok = (cudaGetLastError() == cudaSuccess);
+                for (int t = 0; t < kRows && qsa_ok; ++t) {
+                    for (int j = 0; j < kSelCap && qsa_ok; ++j) {
+                        const int k = t * kSelCap + j;
+                        const int c = h_sel[(size_t) k];
+                        const uint8_t* exp_p = (c >= kRingLo)
+                                                   ? (h_dev.data() + (size_t) (c % kRing) * kRowBytes)
+                                                   : (h_host.data() + (size_t) c * kRowBytes);
+                        if (std::memcmp(got.data() + (size_t) k * kRowBytes, exp_p, kRowBytes) != 0) qsa_ok = false;
+                    }
+                }
+            } catch (...) {
+                qsa_ok = false;
+            }
+            cleanup();
+            expect(qsa_ok, "#507/#573: q4_qsa_gather_slots / cache_add concurrent eviction matches reference bit-exact");
+        }
+#endif
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

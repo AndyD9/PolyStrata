@@ -4262,6 +4262,7 @@ __global__ void q4_qsa_gather_slots_kernel(const int32_t* __restrict__ sel_ids, 
     if (t >= rows || j >= sel_count[t]) return;
     const long long k = t * sel_cap + j;
     const long long c = sel_ids[k];
+    if (c < 0) return;
     const KvRows* src = &host;
     long long r = c;
     bool q4 = sz.q4 > 0;
@@ -4271,7 +4272,7 @@ __global__ void q4_qsa_gather_slots_kernel(const int32_t* __restrict__ sel_ids, 
         q4 = false;
     } else if (mc.rows > 0) {
         const int s = mc.cell_slot[c];
-        if (s >= 0 && mc.slot_cell[s] == (int32_t) c) {
+        if (s >= 0 && s < mc.rows && mc.slot_cell[s] == (int32_t) c) {
             src = &mc.buf;
             r = s;
             q4 = false;
@@ -4295,20 +4296,25 @@ __global__ void q4_qsa_cache_add_kernel(const int32_t* __restrict__ sel_ids, int
     if (t >= rows || j >= sel_count[t]) return;
     const long long k = t * sel_cap + j;
     const long long c = sel_ids[k];
-    if (c >= ring_lo) return;
-    int s = mc.cell_slot[c];
-    if (s >= 0 && mc.slot_cell[s] == (int32_t) c) return;
-    s = -1;
-    if (lane == 0 && atomicExch(stamp + c, epoch) != epoch && atomicAdd(mc.added, 1u) < (unsigned) mc.rows)
-        s = (int) (atomicAdd(mc.clock, 1u) % (unsigned) mc.rows);
+    if (c < 0 || c >= ring_lo) return;
+    int s = -1;
+    if (lane == 0 && atomicExch(stamp + c, epoch) != epoch) {
+        const int cur = atomicOr(mc.cell_slot + c, 0);
+        if (!(cur >= 0 && cur < mc.rows && atomicOr(mc.slot_cell + cur, 0) == (int32_t) c)) {
+            if (atomicAdd(mc.added, 1u) < (unsigned) mc.rows) {
+                s = (int) (atomicAdd(mc.clock, 1u) % (unsigned) mc.rows);
+                atomicExch(mc.slot_cell + s, -1);
+            }
+        }
+    }
     s = __shfl_sync(0xffffffffu, s, 0);
     if (s < 0) return;
-    if (lane == 0) mc.slot_cell[s] = -1;
     qsa_copy_cell(mc.buf, s, dst, k, sz, false, lane);
     __syncwarp();
+    __threadfence();
     if (lane == 0) {
-        mc.slot_cell[s] = (int32_t) c;
-        mc.cell_slot[c] = s;
+        atomicExch(mc.slot_cell + s, (int32_t) c);
+        atomicExch(mc.cell_slot + c, s);
     }
 }
 }  // namespace

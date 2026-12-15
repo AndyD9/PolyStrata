@@ -2108,6 +2108,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 }
             }
             if ((more > vpool_bytes() || dec.action == VramPressureAction::ShrinkAndFree) && carry_lent_) {
+                finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
                 sync_st("a read's rows");
                 const size_t before = vpool_bytes();
@@ -2132,6 +2133,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 refresh_pool_budget();
             }
             if (more > vpool_bytes() && stage_lent_) {
+                finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
                 sync_st("the expert staging buffer");
                 drop_ring_next();
@@ -2210,6 +2212,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_lazy_) held += k.mapped;
         const bool over_budget = held + more > budget_;
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
+            finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
             sync_st("a read's rows");
             const size_t had_carry = carry_map_.mapped;
@@ -2240,6 +2243,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             dec = evaluate_vram_budget(cfg, snap);
         }
         if (stage_lent_ && dec.action == VramPressureAction::ShrinkAndFree) {
+            finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
             sync_st("the expert staging buffer");
             drop_ring_next();
@@ -3966,6 +3970,7 @@ size_t Engine::trim_card_kv(int64_t end) {
     const int64_t rows = kv_rows_for(std::max(end, before));
     if (rows >= kv_rows_) return 0;
     OnCard here(device_, split_);
+    finish_async_loan_return(true);
     ck(cudaDeviceSynchronize(), "the attention cache");
     size_t freed = 0;
     for (Kv& k : kv_) {
@@ -4054,6 +4059,7 @@ size_t Engine::release_card_kv() {
 #endif
     if (!kv_.empty()) {
         OnCard here(device_, split_);
+        finish_async_loan_return(true);
         ck(cudaDeviceSynchronize(), "the attention cache");
         size_t freed = 0;
         for (Kv& k : kv_) {
@@ -6920,6 +6926,7 @@ void Engine::trim_stage() {
                      stage_bytes_ >> 20, want >> 20, spare, kv_left >> 20);
         return;
     }
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     sync_st("the expert staging buffer");
     drop_ring_next();
@@ -7051,10 +7058,10 @@ int Engine::grow_cache(size_t bytes, bool later) {
             coming_[(size_t) c.il * n_expert_ + (size_t) c.e] = 1;
             entries.push_back({c.il, c.e, s, mirror(c.il, c.e)});
         }
-        begin_async_loan_return(std::move(entries));
         staged_il_ = -1;
         ring_il_ = -1;
         drop_ring_next();
+        begin_async_loan_return(std::move(entries));
         held_is_budget();
         return (int) taken.size();
     }
@@ -7146,6 +7153,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
             (void) cudaGetLastError();
             // Fall back to synchronous upload if event creation fails
+            const bool was_all_cached = all_cached();
             for (const LoanEntry& le : entries) {
                 Layer& L = layers_[(size_t) le.il];
                 const size_t e = (size_t) le.e;
@@ -7159,10 +7167,12 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 L.slot[e] = le.slot;
                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
                 ++cached_;
+                slots_table_dirty_ = true;
             }
             sync_st("the expert cache");
             for (const LoanEntry& le : entries)
                 if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+            if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
             return;
         }
         loan_ret_.events.push_back(ev);
@@ -7197,6 +7207,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
         });
     } catch (...) {
         // Fallback: upload synchronously on st_ if thread spawn fails
+        const bool was_all_cached = all_cached();
         std::vector<LoanEntry> fallback = std::move(loan_ret_.entries);
         for (const LoanEntry& le : fallback) {
             Layer& L = layers_[(size_t) le.il];
@@ -7211,10 +7222,12 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             L.slot[e] = le.slot;
             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
             ++cached_;
+            slots_table_dirty_ = true;
         }
         sync_st("the expert cache");
         for (const LoanEntry& le : fallback)
             if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+        if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
     }
 #endif
 }
@@ -7315,10 +7328,19 @@ void Engine::finish_async_loan_return(bool wait) {
             const LoanEntry& le = loan_ret_.entries[i];
             layers_[(size_t) le.il].slot[(size_t) le.e] = le.slot;
             coming_[(size_t) le.il * ne + (size_t) le.e] = 0;
-            if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+            if (le.mirror && !refills_mirror()) {
+                // This batch's completion event on up_ has already passed (and up_busy() kept vram_ahead() off up_
+                // while loan_ret_ was active), so le.mirror has no in-flight readers; return it to mirror_spare_
+                // directly without calling cudaStreamSynchronize(up_) against loan_ret_.worker's later batches.
+                uint8_t*& m = mirror_of_[(size_t) le.il * ne + (size_t) le.e];
+                const int c = layers_[(size_t) le.il].trade;
+                if (m && c >= 0) mirror_spare_[(size_t) c].push_back(m);
+                m = nullptr;
+            }
             ++cached_;
             ++stats_.swapped_experts;
         }
+        slots_table_dirty_ = true;
         loan_ret_.published = loan_ret_.landed;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -15902,6 +15924,7 @@ void Engine::next_copy(int il, int j) {
 }
 
 void Engine::moe_rows(Layer& L, int il, int n) {
+    finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
@@ -18332,6 +18355,79 @@ bool Engine::steps_guesses() const {
     return batch_mtp_enabled() && draft_ && block_layer_ && step_h_ &&
            (!block_guess_ || (hybrid_df2_enabled() && own_blocks())) && !next_ && !pass_ && batch_heads() &&
            (rec_n_ == 0 || (rows_snaps() && step_snap_));
+}
+
+void Engine::save_snap(void* dst, const float* src, size_t n) {
+    if (n == 0) return;
+    if (snap_dtype_ == SnapDtype::kF32) {
+        ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot save");
+        return;
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        f32_to_f16_snap(src, static_cast<uint16_t*>(dst), n, d_snap_ovf_, st_);
+    } else {
+        f32_to_bf16(src, static_cast<uint16_t*>(dst), n, st_);
+    }
+#else
+    std::vector<float> tmp(n);
+    ck(cudaMemcpyAsync(tmp.data(), src, n * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "snapshot save");
+    sync_st("snapshot save");
+    std::vector<uint16_t> packed(n);
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        bool ovf = false;
+        for (size_t i = 0; i < n; ++i) {
+            float v = tmp[i];
+            if (!(v >= -65504.0f && v <= 65504.0f)) {
+                ovf = true;
+                v = std::isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+            }
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            const uint32_t sign = (u >> 16) & 0x8000u;
+            const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if (exp <= 0) {
+                if (exp < -10) {
+                    packed[i] = static_cast<uint16_t>(sign);
+                } else {
+                    mant |= 0x00800000u;
+                    const int shift = 14 - exp;
+                    uint32_t half_mant = mant >> shift;
+                    const uint32_t rem = mant & ((1u << shift) - 1u);
+                    const uint32_t halfway = 1u << (shift - 1);
+                    if (rem > halfway || (rem == halfway && (half_mant & 1u))) ++half_mant;
+                    packed[i] = static_cast<uint16_t>(sign | half_mant);
+                }
+            } else if (exp >= 31) {
+                packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+            } else {
+                uint32_t round_m = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+                int e_out = exp;
+                if (round_m & 0x00800000u) {
+                    round_m = 0;
+                    ++e_out;
+                }
+                if (e_out >= 31) packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+                else packed[i] = static_cast<uint16_t>(sign | (uint32_t(e_out) << 10) | (round_m >> 13));
+            }
+        }
+        if (ovf && h_snap_ovf_) *h_snap_ovf_ = 1u;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &tmp[i], sizeof(u));
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                packed[i] = 0x7FC0u;
+            } else {
+                u += 0x7FFFu + ((u >> 16u) & 1u);
+                packed[i] = static_cast<uint16_t>(u >> 16u);
+            }
+        }
+    }
+    h2d(dst, packed.data(), n * sizeof(uint16_t));
+    sync_st("snapshot save");
+#endif
 }
 
 void Engine::restore_snap(float* dst, const void* src, size_t n) {
@@ -20962,6 +21058,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     if (!carry_map_.base) vmm_reserve(carry_map_, most);
     if (bytes > carry_map_.reserved) return nullptr;
     if (carry_map_.mapped >= bytes) return (float*) carry_map_.base;
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
     sync_st("a read's rows");
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
@@ -20998,6 +21095,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
     if (!m.base) vmm_reserve(m, std::max(bytes, most));
     if (bytes > m.reserved) return false;
     if (m.mapped >= bytes) return true;
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
     sync_st(what);
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
@@ -21025,6 +21123,7 @@ void Engine::lend_give() {
 #if !defined(STRATA_GPU_METAL)
     if (lent_maps_.empty() && lend_cut_ == 0) return;
     if (!lent_maps_.empty()) {
+        finish_async_loan_return(true);
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
         sync_st("a read's lent buffers");
         for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
@@ -21325,8 +21424,8 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
 
     // Zero-replay read-only GDN burst verify when t < kStageRows and ro_verify_active(t) (no snap_ copy or full re-run!).
     const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
-    if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float))) {
-        throw std::logic_error("burst_window: snap_ buffer too small for FP32 recurrent state backup");
+    if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes())) {
+        throw std::logic_error("burst_window: snap_ buffer too small for recurrent state backup");
     }
     burst_tok_.assign(tokens, tokens + t);
     burst_n_ = t;
@@ -21336,7 +21435,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         ro_verify_ = true;
     } else {
         if (rec_n_ > 0) {
-            ck(cudaMemcpyAsync(snap_, state_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "burst snap");
+            save_snap(snap_, state_, rec_n_);
         }
         const size_t eb = extra_bytes();
         if (eb > 0) {
@@ -21401,11 +21500,10 @@ void Engine::burst_keep(int n) {
         if (n < burst_n_) on_keep_truncate(pos_ + n, n, burst_n_);
     } else if (n < burst_n_) {
         if (rec_n_ > 0) {
-            if (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float)) {
-                throw std::logic_error("burst_keep: snap_ buffer too small for FP32 recurrent state restore");
+            if (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes()) {
+                throw std::logic_error("burst_keep: snap_ buffer too small for recurrent state restore");
             }
-            ck(cudaMemcpyAsync(state_, snap_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-               "burst restore");
+            restore_snap(state_, snap_, rec_n_);
         }
         if (!burst_extra_.empty()) restore_extra_only(burst_extra_.data(), pos_);
         on_burst_rollback();
@@ -21421,6 +21519,7 @@ void Engine::burst_keep(int n) {
             }
         }
     }
+    check_snap_overflow_and_fallback();
     if (draft_) draft_rows(burst_tok_.data(), ahead_pos_ == pos_ && burst_tok_[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
     if (prompt_scratch_) end_read();

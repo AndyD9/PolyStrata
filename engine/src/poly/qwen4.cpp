@@ -8196,10 +8196,11 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
     // card), keep each lin() call strictly below kStageRows (chunked by <= 8, matching native_mmvq's 8-row tile).
     q4_mtp_eh_concat(cur_, h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, n, rms_eps_, st_);
     const int total_s = n * hc_;
-    if (total_s <= rows_ && !(prompt_lent_ || work_lent_)) {
+    const int max_lin_rows = std::min(rows_, buf_rows_);
+    if (total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
         lin(d_proj_, gr_xn_, r_, total_s);
     } else {
-        const int chunk = std::max(1, std::min({8, kStageRows - 1, rows_}));
+        const int chunk = std::max(1, std::min({8, kStageRows - 1, max_lin_rows}));
         for (int s = 0; s < total_s; s += chunk) {
             const int ms = std::min(chunk, total_s - s);
             lin(d_proj_, gr_xn_ + (size_t) s * (size_t) (2 * n_embd_), r_ + (size_t) s * e, ms);
@@ -8254,7 +8255,7 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     if (draft_pos_ < pos_) {
         zero_draft_gap(draft_pos_, pos_ + n);
     } else if (block_layer_ && first < n) {
-        const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, rows_ / hc_)));
+        const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)));
         for (int at = first; at < n; at += step_cap) {
             const int m = std::min(step_cap, n - at);
             draft_input_q4(tokens + at, pos_ + at, hn_ + (size_t) at * dh, m);
@@ -8546,7 +8547,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
     CacheSlot& S = slots_[(size_t) n_layer_];
     const size_t e = (size_t) n_embd_;
     const size_t dh = (size_t) hc_dim_;
-    const int step_cap = std::max(1, std::min({8, buf_rows_ / 2, std::max(1, rows_ / hc_)}));
+    const int step_cap = std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
     const int home = bound_;
     struct RestoreBound {
         Qwen4& self;
@@ -8726,10 +8727,11 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 
         q4_mtp_eh_concat(cur_, chunk_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
         const int total_s = m * hc_;
-        if (total_s < kStageRows && total_s <= rows_ && !(prompt_lent_ || work_lent_)) {
+        const int max_lin_rows = std::min(rows_, buf_rows_);
+        if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
             lin(d_proj_, gr_xn_, r_, total_s);
         } else {
-            const int sub = std::max(1, std::min({8, kStageRows - 1, rows_}));
+            const int sub = std::max(1, std::min({8, kStageRows - 1, max_lin_rows}));
             for (int s_off = 0; s_off < total_s; s_off += sub) {
                 const int ms = std::min(sub, total_s - s_off);
                 lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
@@ -8970,7 +8972,9 @@ void Qwen4::sync_hot_ring(int64_t pos) {
     // The ring is rebuilt for a state that was rewound (load_extra()) or a layout that changed: cells older than the ring may have been
     // rewritten since a block that holds them was cached.
     if (hostkv_on()) hk_clear_all();
+    if (qsa_mc_hi_ > 0) qsa_mc_clear();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "sync_hot_ring kv_stream");
+    sync_st("sync_hot_ring");
     prefetched_il_ = -1;
     if (pos <= 0) return;
     cover(pos);
