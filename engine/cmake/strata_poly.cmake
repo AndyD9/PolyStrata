@@ -785,6 +785,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_basinkv_test COMMAND poly_basinkv_test)
     set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    if(STRATA_ENABLE_CUDA)
+      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite (WHI-1644).
+      add_executable(poly_basinkv_paged_test src/poly/basinkv_paged_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
+      target_include_directories(poly_basinkv_paged_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_basinkv_paged_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+      add_test(NAME poly_basinkv_paged_test COMMAND poly_basinkv_paged_test)
+      set_tests_properties(poly_basinkv_paged_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
+
     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
     add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp

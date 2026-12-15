@@ -86,7 +86,7 @@ template<class T>
 struct HasPrepareSaveRows<T, std::void_t<decltype(std::declval<T&>().prepare_save_rows(int64_t{}))>>
     : std::true_type {};
 
-/// Engines with BasinKV copy-on-write prefix snapshots (--basinkv-pool-mib / --basinkv-paged on Metal).
+/// Engines with BasinKV copy-on-write prefix snapshots (--basinkv-pool-mib / --basinkv-paged on CUDA and Metal).
 template<class T, class = void>
 struct HasCowPrefixApi : std::false_type {};
 
@@ -404,9 +404,11 @@ public:
     }
 
     /// One more checkpoint of the prompt resume() took up: where its static system/tools prefix ends.
-    /// Strict no-op when auto_prefix_mib == 0 so the default path stays byte-identical.
+    /// Records `known_prefix` for same-session eviction isolation even when `auto_prefix_mib == 0`,
+    /// while remaining a strict no-op for checkpoints and read splitting when `auto_prefix_mib == 0`.
     void prefix_at(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        if (at > 0) cur().known_prefix = at;
         if (o_.auto_prefix_mib < 1) return;
         prefix_ = at;
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
@@ -1338,11 +1340,7 @@ public:
             const uint64_t eff_avail = (*avail > UINT64_MAX - pending) ? UINT64_MAX : (*avail + pending);
             if (eff_avail >= min_free_bytes) break;
             last_avail = *avail;
-            size_t out = slots_.size();
-            for (size_t i = 0; i < slots_.size(); ++i)
-                if (i != cur_ && !slots_[i].seq.empty() &&
-                    (out == slots_.size() || slots_[i].stamp < slots_[out].stamp))
-                    out = i;
+            const size_t out = pick_eviction_victim(slots_.size());
             if (out == slots_.size()) break;
 #if STRATA_POLY_HAVE_DISK_STORE
             if (prefault_) prefault_->drain();
@@ -1643,6 +1641,7 @@ private:
         int64_t prompt = 0;             // seq's first tokens that the client sent
         int64_t last_turn = -1;         // latest recorded turn_at() checkpoint position; -1: none
         int64_t last_prefix = -1;       // latest recorded prefix_at() checkpoint position; -1: none
+        int64_t known_prefix = -1;      // latest caller-reported prefix_at() position (eviction metadata only); -1: none
         std::vector<Checkpoint> marks;  // by position
         std::vector<Rows> rows;         // back to back from row 0; a parked conversation has all of its rows
         std::vector<std::pair<uint64_t, uint64_t>> disk_blocks;  // (prefix_key, content_key) of whole 4096-cell blocks on disk
@@ -2249,6 +2248,7 @@ private:
         s.prompt = std::min(s.prompt, at);
         if (s.last_turn > at) s.last_turn = -1;
         if (s.last_prefix > at) s.last_prefix = -1;
+        if (s.known_prefix > at) s.known_prefix = -1;
         while (!s.marks.empty() && s.marks.back().pos > at) s.marks.pop_back();
         while (!s.rows.empty() && s.rows.back().first >= at) s.rows.pop_back();
         if (!s.rows.empty()) s.rows.back().keep = std::min(s.rows.back().keep, at - s.rows.back().first);
@@ -2790,21 +2790,184 @@ private:
         return h;
     }
 
+    // Bytes held by non-evictable slots (`cur_` and, when valid, `keep`), deduplicated and excluding
+    // shared pinned / auto-prefix blobs. Used to preflight `fit()` before evicting any parked slot.
+    size_t irreducible_held_bytes(size_t keep) const {
+        std::vector<const Blob*> seen;
+        auto collect = [&](const Slot& s) {
+            if (s.seq.empty()) return;
+            for (const Checkpoint& m : s.marks) seen.push_back(m.state.get());
+            for (const Rows& r : s.rows) seen.push_back(r.blob.get());
+        };
+        collect(slots_[cur_]);
+        if (keep < slots_.size() && keep != cur_) collect(slots_[keep]);
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+        size_t bytes = 0;
+        for (const Blob* b : seen)
+            if (!is_pinned_blob(b) && !is_auto_prefix_blob(b)) bytes += b->bytes();
+        return bytes;
+    }
+
+    // Highest restorable token length of a slot (`marks.back().pos` when marked, else `len(s)`).
+    static int64_t deepest_pos(const Slot& s) {
+        if (s.marks.empty()) return len(s);
+        return std::min(len(s), s.marks.back().pos);
+    }
+
+    static bool prefix_matches(const Slot& a, const Slot& b, int64_t n) {
+        if (n <= 0 || n > len(a) || n > len(b)) return false;
+        if (a.seq[0] != b.seq[0] || a.seq[(size_t) (n - 1)] != b.seq[(size_t) (n - 1)]) return false;
+        return std::memcmp(a.seq.data(), b.seq.data(), (size_t) n * sizeof(int32_t)) == 0;
+    }
+
+    // Longest known static/shared prefix length of `s`, consulting caller-reported `prefix_at()`,
+    // explicit `pinned_` entries, and `auto_prefixes_` even when `auto_prefix_mib == 0`.
+    int64_t known_shared_prefix_len(const Slot& s) const {
+        int64_t best = std::max(s.last_prefix, s.known_prefix);
+        for (const PinnedEntry& p : pinned_) {
+            const int64_t pl = len(p.slot);
+            if (pl > best && prefix_matches(p.slot, s, pl)) best = pl;
+        }
+        for (const PinnedEntry& p : auto_prefixes_) {
+            const int64_t pl = len(p.slot);
+            if (pl > best && prefix_matches(p.slot, s, pl)) best = pl;
+        }
+        return best;
+    }
+
+    // Aligned with DiskConversationStore::superseded_locked(), tightened to preserve RAM's
+    // intermediate checkpoints (`last_turn`, `last_prefix`): `newer` strictly supersedes `old` only
+    // when `old`'s deepest checkpoint is an exact prefix of `newer` AND every restorable checkpoint
+    // of `old` (in `[1, old_end]`) is also present in `newer`. A checkpoint-poor duplicate (e.g. from
+    // batch `adopt()`) therefore never proactively deletes a richer `old` slot under abundant RAM,
+    // while Tier 1 (`same_session_older_than`) still evicts `old` first under budget pressure.
+    static bool strictly_superseded_by(const Slot& old, const Slot& newer) {
+        const int64_t old_end = deepest_pos(old);
+        const int64_t new_end = deepest_pos(newer);
+        if (old_end <= 0 || old_end > new_end) return false;
+        if (!prefix_matches(old, newer, old_end)) return false;
+        if (old_end < new_end && !has_mark(newer, old_end)) return false;
+        for (const Checkpoint& m : old.marks) {
+            if (m.pos > 0 && m.pos <= old_end && m.state && !has_mark(newer, m.pos)) return false;
+        }
+        return true;
+    }
+
+    // True when `old` is an older/shallower snapshot of the same conversation as `newer`, even when
+    // `newer` does not carry an intermediate checkpoint right at `old`'s tip (e.g. after batch `adopt()`,
+    // `park_checkpoints` compaction, or a thinking-stripped continuation past `old.last_turn`).
+    bool same_session_older_than(const Slot& old, const Slot& newer) const {
+        const int64_t old_end = deepest_pos(old);
+        const int64_t new_end = deepest_pos(newer);
+        if (old_end <= 0 || new_end <= 0) return false;
+        if (old_end <= new_end && prefix_matches(old, newer, old_end)) return true;
+        // Thinking-stripped continuation: `old.last_turn` must lie strictly past any known static prefix
+        // of EITHER slot (including pinned/auto prefixes), both slots must match through `old.last_turn`,
+        // and `newer` must advance to a strictly later turn (covering shorter/equal thinking-stripped
+        // continuations while rejecting divergent siblings whose turn boundary sits at the shared prefix).
+        // When no static-prefix boundary is known (e.g. --shared-prefix-mib 0 where the server omits
+        // prefix_at), conservatively require `old.last_turn` to sit within a near-tip turn header
+        // (<= 64 tokens before `old_end`, matching chat templates' assistant/think tail) so divergent
+        // siblings sharing a static prefix with different later turn boundaries cannot be misclassified.
+        const int64_t pfx_floor = std::max({int64_t{0}, known_shared_prefix_len(old), known_shared_prefix_len(newer)});
+        const bool turn_safe = (pfx_floor > 0) ? (old.last_turn > pfx_floor)
+                                               : (old.last_turn > 0 && (old_end - old.last_turn) <= 64);
+        if (turn_safe && old.last_turn < old_end && old.last_turn < new_end &&
+            prefix_matches(old, newer, old.last_turn)) {
+            if (newer.last_turn > old.last_turn) return true;
+            if (newer.last_turn <= 0 && new_end > old_end) return true;
+        }
+        return false;
+    }
+
+    // Asymmetric order between slots: `cur_` always wins on equal depth; between two parked slots of
+    // equal depth the newer stamp (or higher index on equal stamp) supersedes the older one.
+    bool equal_depth_older(size_t old_idx, size_t new_idx) const {
+        if (new_idx == cur_) return true;
+        if (slots_[old_idx].stamp != slots_[new_idx].stamp) return slots_[old_idx].stamp < slots_[new_idx].stamp;
+        return old_idx < new_idx;
+    }
+
+    bool slot_strictly_superseded_by(size_t old_idx, size_t new_idx) const {
+        if (!strictly_superseded_by(slots_[old_idx], slots_[new_idx])) return false;
+        if (deepest_pos(slots_[old_idx]) == deepest_pos(slots_[new_idx])) return equal_depth_older(old_idx, new_idx);
+        return true;
+    }
+
+    bool slot_same_session_older_than(size_t old_idx, size_t new_idx) const {
+        if (!same_session_older_than(slots_[old_idx], slots_[new_idx])) return false;
+        if (deepest_pos(slots_[old_idx]) == deepest_pos(slots_[new_idx])) return equal_depth_older(old_idx, new_idx);
+        return true;
+    }
+
+    // Chooses which parked slot (never `cur_` and never `keep`) to evict next:
+    //   0) strictly superseded by `cur_` (exact DiskConversationStore::superseded_locked() semantics)
+    //   1) older snapshot of the same conversation as `cur_` (exact prefix or post-last_turn continuation)
+    //   2) strictly superseded by another live/parked slot
+    //   3) older snapshot of the same conversation as another live/parked slot
+    //   4) global LRU (oldest `stamp`)
+    // Ties within a tier break by oldest `stamp`.
+    size_t pick_eviction_victim(size_t keep) const {
+        size_t best = slots_.size();
+        int best_tier = 5;
+        const bool cur_live = !slots_[cur_].seq.empty();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == cur_ || i == keep || slots_[i].seq.empty()) continue;
+            int tier = 4;
+            if (cur_live && slot_strictly_superseded_by(i, cur_)) {
+                tier = 0;
+            } else if (cur_live && slot_same_session_older_than(i, cur_)) {
+                tier = 1;
+            } else if (best_tier > 2 || (best_tier == 2 && slots_[i].stamp < slots_[best].stamp)) {
+                const bool want_t3 = best_tier > 3 || (best_tier == 3 && slots_[i].stamp < slots_[best].stamp);
+                for (size_t j = 0; j < slots_.size(); ++j) {
+                    if (j == i || j == cur_ || slots_[j].seq.empty()) continue;
+                    if (slot_strictly_superseded_by(i, j)) {
+                        tier = 2;
+                        break;
+                    }
+                    if (want_t3 && tier > 3 && slot_same_session_older_than(i, j)) tier = 3;
+                }
+            }
+            if (tier < best_tier || (tier == best_tier && slots_[i].stamp < slots_[best].stamp)) {
+                best = i;
+                best_tier = tier;
+            }
+        }
+        return best;
+    }
+
+    // Drops any parked slot strictly superseded by the newly parked `cur_` (aligned with
+    // DiskConversationStore::superseded_locked()), immediately freeing redundant RAM without
+    // waiting for budget pressure. Never touches `keep` (the slot about to take the engine).
+    void drop_strictly_superseded_by_cur(size_t keep) {
+        if (slots_[cur_].seq.empty()) return;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == cur_ || i == keep || slots_[i].seq.empty()) continue;
+            if (slot_strictly_superseded_by(i, cur_)) slots_[i] = Slot{};
+        }
+    }
+
     // Makes the parked conversations, the current one among them and `extra` bytes more, fit the budget and the
-    // slots.  The least recently used goes first, whatever its length: a long conversation can lose its place to
-    // several short ones.  Slot `keep` stays; it is the one about to take the engine, if any, so it frees a slot.
+    // slots.  Superseded / same-session older snapshots go first (aligned with DiskConversationStore::superseded_locked()),
+    // and only when still over budget does global LRU evict other conversations.  Slot `keep` stays; it is the one
+    // about to take the engine, if any, so it frees a slot.
     // False: it does not fit, or the host cannot spare the bytes.
     bool fit(size_t extra, size_t keep) {
         const size_t budget = (size_t) o_.park_mib << 20;
+        if (o_.park_slots < 1) return false;
+        // Preflight BEFORE evicting any parked slot (especially same-session fallbacks):
+        // 1) Host RAM admission must accept `extra` (matches pin_auto_prefix / restore_auto_prefix and
+        //    preserves fallback snapshots under size-dependent admission or delayed OS reclamation).
+        if (extra > 0 && o_.admit && !o_.admit(extra)) return false;
+        // 2) Even evicting every evictable slot cannot make irreducible bytes (cur_ + live keep) + extra fit.
+        if (irreducible_held_bytes(keep) + extra > budget) return false;
         for (;;) {
             const Held h = held(cur_);
             const size_t leaving = keep < slots_.size() && keep != cur_ && !slots_[keep].seq.empty() ? 1 : 0;
             if (h.bytes + extra <= budget && h.count - leaving <= (size_t) o_.park_slots) break;
-            size_t out = slots_.size();
-            for (size_t i = 0; i < slots_.size(); ++i)
-                if (i != cur_ && i != keep && !slots_[i].seq.empty() &&
-                    (out == slots_.size() || slots_[i].stamp < slots_[out].stamp))
-                    out = i;
+            const size_t out = pick_eviction_victim(keep);
             if (out == slots_.size()) return false;
 #if STRATA_POLY_HAVE_DISK_STORE
             if (disk_ && disk_->enabled()) {
@@ -2816,7 +2979,7 @@ private:
             slots_[out] = Slot{};
             ++evictions_;
         }
-        return extra == 0 || !o_.admit || o_.admit(extra);
+        return true;
     }
 
     // Copies the rows the current conversation still has only in the engine, up to its last checkpoint; what it
@@ -2866,6 +3029,7 @@ private:
             }
             return false;
         }
+        drop_strictly_superseded_by_cur(keep);
         if (pre_trim_marks && trimmed) *pre_trim_marks = std::move(saved_marks);
         say("parked", end, t0, cur_);
         return true;
@@ -2873,11 +3037,14 @@ private:
 
     // An empty slot other than `keep`.
     size_t take(size_t keep) {
-        size_t out = slots_.size();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == keep) continue;
             if (slots_[i].seq.empty()) return i;
-            if (out == slots_.size() || slots_[i].stamp < slots_[out].stamp) out = i;
+        }
+        size_t out = pick_eviction_victim(keep);
+        if (out == slots_.size()) {
+            for (size_t i = 0; i < slots_.size(); ++i)
+                if (i != keep && (out == slots_.size() || slots_[i].stamp < slots_[out].stamp)) out = i;
         }
         slots_[out] = Slot{};   // park() left one empty, so this is not reached
         ++evictions_;
@@ -2915,8 +3082,9 @@ private:
         Slot b;
         b.seq.assign(a.seq.begin(), a.seq.begin() + (std::ptrdiff_t) at);
         b.prompt = std::min(a.prompt, at);
-        b.last_turn = (a.last_turn <= at) ? a.last_turn : -1;
+        b.last_turn = -1;
         b.last_prefix = (a.last_prefix <= at) ? a.last_prefix : -1;
+        b.known_prefix = (a.known_prefix <= at) ? a.known_prefix : -1;
         for (const Checkpoint& m : src_marks)
             if (m.pos <= at) b.marks.push_back(m);
         for (const Rows& r : a.rows)
@@ -3170,6 +3338,7 @@ private:
                     s.rows = std::move(aligned_rows);
                     for (Rows& r : added) s.rows.push_back(std::move(r));
                     if (fit(0, keep)) {
+                        drop_strictly_superseded_by_cur(keep);
                         say("parked", end, t0, cur_);
                         return true;
                     }
