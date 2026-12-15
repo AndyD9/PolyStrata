@@ -600,6 +600,63 @@ void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float*
     }
 }
 
+// ---- the PLE convolution of a read-only verify window (qwen4.cu's q4_ple_conv_res_ro / q4_ple_hist_commit)
+//
+// q4_ple_conv_res_ro(): ple_conv_res_body() with `hist` only read and each row's input stashed in ro_in, so `hidden`
+// gets its bits; q4_ple_hist_commit() then shifts the accepted rows' inputs into `hist`, as ple_conv_res_body() would
+// have left it after those rows.
+
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream) {
+    if (rows <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res_ro: hist_len must be 1..16");
+    plain(stream, grid(groups(channels, 256), 1, 1, 256), [=](const sycl::nd_item<3>& it) {
+        const int c = (int) (it.get_group(2) * 256 + it.get_local_id(2));
+        if (c >= channels) return;
+        float h[16];
+        const float* hc_ptr = hist + (size_t) c * hlen;
+        for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+        const float* wc = w_conv + (size_t) c * conv_k;
+        for (int t = 0; t < rows; ++t) {
+            const size_t idx = (size_t) t * channels + c;
+            const float x_cur = conv_in[idx];
+            ro_in[idx] = x_cur;
+            float sum = 0.0f;
+            for (int k = 0; k < conv_k - 1; ++k) sum = sycl::fma(h[k * dil], wc[k], sum);
+            sum = sycl::fma(x_cur, wc[conv_k - 1], sum);
+            const float act = sum * q4_sigmoid(sum);
+            hidden[idx] += gated[idx] + act;
+            for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+            h[hlen - 1] = x_cur;
+        }
+    });
+}
+
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream) {
+    if (n_keep <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_hist_commit: hist_len must be 1..16");
+    Q4CommitPath p{};
+    if (path) p = *path;
+    const bool use_path = path != nullptr;
+    plain(stream, grid(groups(channels, 256), 1, 1, 256), [=](const sycl::nd_item<3>& it) {
+        const int c = (int) (it.get_group(2) * 256 + it.get_local_id(2));
+        if (c >= channels) return;
+        float h[16];
+        float* hc_ptr = hist + (size_t) c * hlen;
+        for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = use_path ? (int) p.idx[step] : step;
+            for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+            h[hlen - 1] = ro_in[(size_t) row * channels + c];
+        }
+        for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+    });
+}
+
 void q4_mtp_eh_concat(const float* e, const float* h, const float* w_enorm, const float* w_hnorm,
                       float* eh_in, int n_embd, int hc, int rows, float eps, void* stream) {
     if (rows <= 0) return;

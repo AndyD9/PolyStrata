@@ -39684,6 +39684,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_BATCH_TC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2088,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4 DFlash2: =0 the drafter's batched products without dpas (gemm_batch_tc off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_BF16_F32",
    "backends": [
     "cuda-hip"
@@ -57542,6 +57570,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_DF2_ATTN_PAIR",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/dflash2_kernels.cpp",
+     "line": 1098,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4 DFlash2: =0 the drafter's attention a work-group a query tile (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_EXIT_DRAIN",
    "backends": [
     "sycl"
@@ -58025,6 +58081,34 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[reviewed] Documented, off on Battlemage; =1 forces staging (hardware workaround). [docs/INTEL.md:402]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GEMV_PICK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 190,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 gemv without the sub-group-per-output kernels for several rows / 256+ outputs (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -58688,6 +58772,34 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL: =0 the XMX products read B through local memory",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMVQ_SPLIT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 658,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 mmvq without splitting the columns over the grid (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
