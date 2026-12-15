@@ -729,6 +729,126 @@ kernel void df2_gemm_q8(constant Df2Args& a [[buffer(0)]], uint grp [[threadgrou
     }
 }
 
+// 2 warps = 2 rows/TG, 64 threads/TG. Doubles TG occupancy on wide Apple10 GPUs
+// while preserving 128-bit coalesced uint4 weight reads per warp.
+kernel void df2_gemm_q8_2(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int row_g = int(grp) * 2 + int(sg);
+    if (row_g >= a.n[7]) return;
+
+    const int seg = df2_pick_seg(a, row_g);
+    const int n_out = a.n[seg * 2];
+    const int local_row = row_g - a.n[seg * 2 + 1];
+    const int n_in = a.n[8], ncols = a.n[9];
+    const int nb = n_in >> 5;
+
+    device const char* wq = static_cast<device const char*>(a.p[seg * 3 + 0]) + ulong(local_row) * ulong(n_in);
+    device const half* wd = static_cast<device const half*>(a.p[seg * 3 + 1]) + ulong(local_row) * ulong(nb);
+    device float* y = static_cast<device float*>(a.p[seg * 3 + 2]);
+    device const char* xq = static_cast<device const char*>(a.p[9]);
+    device const float* xd = static_cast<device const float*>(a.p[10]);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (ncols == 8) {
+        for (int start = int(lane) * 16; start < n_in; start += 512) {
+            const int blk = start >> 5;
+            const float dw = float(wd[blk]);
+            const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
+            const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
+            const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 8; ++c) {
+                const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
+                const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
+                const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
+                             + int4(w1 * short4(as_type<char4>(xu.y)))
+                             + int4(w2 * short4(as_type<char4>(xu.z)))
+                             + int4(w3 * short4(as_type<char4>(xu.w)));
+                acc[c] = fma(dw * dx, float((p.x + p.y) + (p.z + p.w)), acc[c]);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 8; ++c) {
+            const float sum = simd_sum(acc[c]);
+            if (lane == 0u) y[ulong(c) * ulong(n_out) + ulong(local_row)] = sum;
+        }
+    } else {
+        for (int start = int(lane) * 16; start < n_in; start += 512) {
+            const int blk = start >> 5;
+            const float dw = float(wd[blk]);
+            const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
+            const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
+            const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
+            for (int c = 0; c < 8; ++c) {
+                if (c >= ncols) break;
+                const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
+                const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
+                const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
+                             + int4(w1 * short4(as_type<char4>(xu.y)))
+                             + int4(w2 * short4(as_type<char4>(xu.z)))
+                             + int4(w3 * short4(as_type<char4>(xu.w)));
+                acc[c] = fma(dw * dx, float((p.x + p.y) + (p.z + p.w)), acc[c]);
+            }
+        }
+        for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
+            const float sum = simd_sum(acc[c]);
+            if (lane == 0u) y[ulong(c) * ulong(n_out) + ulong(local_row)] = sum;
+        }
+    }
+}
+
+// 4 warps = 1 row/TG split-K across 4 warps (128 threads/TG) for small-row projections (e.g. 256 rows).
+kernel void df2_gemm_q8_k4(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float red[4][8];
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int row_g = int(grp);
+    if (row_g >= a.n[7]) return;
+
+    const int seg = df2_pick_seg(a, row_g);
+    const int n_out = a.n[seg * 2];
+    const int local_row = row_g - a.n[seg * 2 + 1];
+    const int n_in = a.n[8], ncols = a.n[9];
+    const int nb = n_in >> 5;
+
+    device const char* wq = static_cast<device const char*>(a.p[seg * 3 + 0]) + ulong(local_row) * ulong(n_in);
+    device const half* wd = static_cast<device const half*>(a.p[seg * 3 + 1]) + ulong(local_row) * ulong(nb);
+    device float* y = static_cast<device float*>(a.p[seg * 3 + 2]);
+    device const char* xq = static_cast<device const char*>(a.p[9]);
+    device const float* xd = static_cast<device const float*>(a.p[10]);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int start = int(tid) * 16; start < n_in; start += 2048) {
+        const int blk = start >> 5;
+        const float dw = float(wd[blk]);
+        const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
+        const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
+        const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
+        for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
+            const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
+            const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
+            const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
+                         + int4(w1 * short4(as_type<char4>(xu.y)))
+                         + int4(w2 * short4(as_type<char4>(xu.z)))
+                         + int4(w3 * short4(as_type<char4>(xu.w)));
+            acc[c] = fma(dw * dx, float((p.x + p.y) + (p.z + p.w)), acc[c]);
+        }
+    }
+    for (int c = 0; c < 8; ++c) {
+        if (c >= ncols) break;
+        const float sum = simd_sum(acc[c]);
+        if (lane == 0u) red[sg][c] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && int(lane) < ncols) {
+        y[ulong(lane) * ulong(n_out) + ulong(local_row)] =
+            (red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]);
+    }
+}
+
 // 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for planar Q8_0
 // (1..3 fused segments, 4..8 cols, n_in % 256 == 0, every segment n_out % 8 == 0).
 template<int NSG, int NT>

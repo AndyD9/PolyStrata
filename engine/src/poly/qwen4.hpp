@@ -460,13 +460,11 @@ private:
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                    const float* r_xn = nullptr, const float* r_fused = nullptr);
-#if defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
 #endif
-#if !defined(STRATA_GPU_METAL)
-    float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream (gr_no_xn() on SYCL, gr_up_fused() on CUDA)
-#endif
+    float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream (gr_no_xn() on SYCL/Metal, gr_up_fused() on CUDA)
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
                      bool upload_gpu = true);

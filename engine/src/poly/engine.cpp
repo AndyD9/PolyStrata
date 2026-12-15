@@ -8568,6 +8568,18 @@ void Engine::load(const Options& o) {
             (void) cudaGetLastError();
         }
     }
+#elif defined(STRATA_GPU_METAL)
+    // Large-RAM Apple10 Macs (>= 64 GiB unified memory) amortize dense Q8_0 dequant and boost MoE matmul2d
+    // tile utilization 4x by using prompt_batch=4096 when the caller left the default 1024.
+    // Small-RAM Macs (<= 32 GiB) keep prompt_batch=1024 to stay strictly inside memory headroom.
+    if (!opt_.dump && opt_.metal_optimize && opt_.prompt_batch == 1024 && opt_.max_context >= 4096 &&
+        metal_small_ram_cap() == SIZE_MAX && metal_host_total_bytes() >= (uint64_t(64) << 30)) {
+        gpu::DeviceProp prop{};
+        if (gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
+            std::string_view(prop.gcnArchName) == "apple10") {
+            opt_.prompt_batch = 4096;
+        }
+    }
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {
@@ -10882,6 +10894,12 @@ bool Engine::quantize_once() {
         return !(v && v[0] == '0');
     }();
     return on;
+#elif defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_QUANTIZE_ONCE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
 #else
     return false;
 #endif
@@ -10912,10 +10930,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
-        if (n >= kStageRows && w.type == kTypeBF16 &&
-            gemm_bf16((const uint16_t*) w.p, x, xq_is_half ? xq : nullptr, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n,
-                      st_))
-            return;
+        if (n >= kStageRows && w.type == kTypeBF16) {
+            const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
+            const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+            const void* xh = xq_is_half ? xq : (held ? mqx_ : nullptr);
+            if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
+                if (!xh) {
+                    held_x_ = keep ? x : nullptr;
+                    held_cols_ = w.n_in;
+                    held_n_ = n;
+                    held_type_ = (int) w.type;
+                }
+                return;
+            }
+        }
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
             const float* wf = fp(w);
@@ -10940,7 +10968,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             return;
         }
         const bool keep = quantize_once() && same_x_ > 0 && !guard;
+#if defined(STRATA_GPU_METAL)
+        // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
+        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+#else
         const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
+#endif
         if (!held) {
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
