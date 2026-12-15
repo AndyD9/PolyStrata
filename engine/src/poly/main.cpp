@@ -1551,6 +1551,7 @@ struct Session {
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
+                            ++drafts_called;
                             if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
