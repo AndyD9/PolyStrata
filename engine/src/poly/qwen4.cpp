@@ -6495,7 +6495,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         gr_read(B.hc_attn, r_, xn_, gr_xq, gr_inj_attn_, n);
     }
     dbg("attn_in", il, xn_, n_embd_);
-    if (df2_ && df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+    if (df2_ && df2_tap_block_input_ && !rows_of_ && !in_step_ && !in_co_read_ && il < (int) df2_tap_slot_.size()) {
         const bool allow_df2_tap =
             !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
         const int slot = allow_df2_tap ? df2_tap_slot_[(size_t) il] : -1;
@@ -6542,7 +6542,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             }
         }
     }
-    if (dmtp_ && !rows_of_ && !in_step_ && il < (int) dmtp_next_tap_slot_.size()) {
+    if (dmtp_ && !rows_of_ && !in_step_ && !in_co_read_ && il < (int) dmtp_next_tap_slot_.size()) {
         const bool allow_dmtp_tap =
             !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
         const int slot = allow_dmtp_tap ? dmtp_next_tap_slot_[(size_t) il] : -1;
@@ -6604,7 +6604,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         if (allow_df2_tap && !loop_cd_here && df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
             il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
-            if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                 const int nt = df2_->n_taps();
                 tap_dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 tap_stride = (int64_t) nt * n_embd_;
@@ -6779,7 +6779,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             }
         }
     }
-    if (dmtp_ && dmtp_l39_slot_ >= 0 && il == n_layer_ - 1 && !rows_of_ && !in_step_ && !recording_ &&
+    if (dmtp_ && dmtp_l39_slot_ >= 0 && il == n_layer_ - 1 && !rows_of_ && !in_step_ && !in_co_read_ && !recording_ &&
         !dmtp_in_replay_ && (in_read_ || dmtp_row_off_ + n > DmtpDrafter::kMaxWindowRows)) {
         gr_read(out_hc_, r_, ao_, nullptr, nullptr, n);
         dmtp_record_prompt_tap(ao_, dmtp_l39_slot_, pos_, n);
@@ -7059,35 +7059,40 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
 void Qwen4::on_eval_done(int64_t pos0, int n) {
     df2_l36_ev_ready_ = false;
     if (dmtp_ && n > 0) {
-        dmtp_early_n_ = 0;
         dmtp_in_window_out_ = false;
-        const bool defer_dmtp = in_read_ && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
-        if (defer_dmtp) {
-            if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+        if (!in_read_ && !dmtp_ring_dirty_ && dmtp_early_n_ > 0 && dmtp_early_pos0_ == pos0 && n <= dmtp_early_n_) {
+            dmtp_early_n_ = 0;
+            dmtp_pending_n_ = 0;
         } else {
-            const bool ring_covers_eval = dmtp_ring_dirty_ && dmtp_ring_end_ >= pos0 + n;
-            if (dmtp_ring_dirty_ && !ring_covers_eval) {
+            dmtp_early_n_ = 0;
+            const bool defer_dmtp = in_read_ && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
+            if (defer_dmtp) {
                 if (dmtp_pending_n_ > 0) flush_dmtp_pending();
-                if (dmtp_ring_start_ >= 0 && dmtp_ring_end_ > dmtp_ring_start_)
-                    upload_dmtp_ring(dmtp_ring_start_, dmtp_ring_end_ - dmtp_ring_start_);
-                else
-                    dmtp_ring_dirty_ = false;
-            }
-            if (dmtp_ring_dirty_) {
-                if (dmtp_pending_n_ > 0) flush_dmtp_pending();
-                const int64_t p0 = dmtp_ring_start_ >= 0 ? dmtp_ring_start_ : pos0;
-                const int64_t pe = dmtp_ring_end_ > p0 ? dmtp_ring_end_ : (pos0 + n);
-                upload_dmtp_ring(p0, pe - p0);
-            } else if (!in_read_ && n <= DmtpDrafter::kMaxWindowRows) {
-                if (dmtp_l39_slot_ >= 0) {
-                    const int nt = dmtp_->n_taps();
-                    gr_read(out_hc_, hn_ + (size_t) hc_dim_, ao_, nullptr, nullptr, n);
-                    float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
-                    DmtpDrafter::tap_copy_rows(ao_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+            } else {
+                const bool ring_covers_eval = dmtp_ring_dirty_ && dmtp_ring_end_ >= pos0 + n;
+                if (dmtp_ring_dirty_ && !ring_covers_eval) {
+                    if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+                    if (dmtp_ring_start_ >= 0 && dmtp_ring_end_ > dmtp_ring_start_)
+                        upload_dmtp_ring(dmtp_ring_start_, dmtp_ring_end_ - dmtp_ring_start_);
+                    else
+                        dmtp_ring_dirty_ = false;
                 }
-                ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
-                dmtp_pending_pos0_ = pos0;
-                dmtp_pending_n_ = n;
+                if (dmtp_ring_dirty_) {
+                    if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+                    const int64_t p0 = dmtp_ring_start_ >= 0 ? dmtp_ring_start_ : pos0;
+                    const int64_t pe = dmtp_ring_end_ > p0 ? dmtp_ring_end_ : (pos0 + n);
+                    upload_dmtp_ring(p0, pe - p0);
+                } else if (!in_read_ && n <= DmtpDrafter::kMaxWindowRows) {
+                    if (dmtp_l39_slot_ >= 0) {
+                        const int nt = dmtp_->n_taps();
+                        gr_read(out_hc_, hn_ + (size_t) hc_dim_, ao_, nullptr, nullptr, n);
+                        float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
+                        DmtpDrafter::tap_copy_rows(ao_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+                    }
+                    ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
+                    dmtp_pending_pos0_ = pos0;
+                    dmtp_pending_n_ = n;
+                }
             }
         }
     }
@@ -7097,8 +7102,15 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
             bkv->truncate_layer(bl, (int32_t) (pos0 + n), st_);
     }
     if (!df2_ || n <= 0) return;
-    df2_early_n_ = 0;
     df2_fused_n_ = 0;
+    if (!in_read_ && !df2_ring_dirty_ && df2_early_n_ > 0 && df2_early_pos0_ == pos0 && n <= df2_early_n_) {
+        df2_early_n_ = 0;
+        df2_pending_n_ = 0;
+        df2_synced_pos_ = pos0 + n;
+        df2_warm_tokens_ += n;
+        return;
+    }
+    df2_early_n_ = 0;
     ensure_df2_owner_for_pos(pos0);
     const bool defer_df2 =
         in_read_ && df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;

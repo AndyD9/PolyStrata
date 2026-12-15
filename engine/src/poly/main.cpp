@@ -1211,7 +1211,7 @@ struct Session {
             int32_t* const w = w_buf.data();
             constexpr int kMaxDraftArr = strata::spec::DraftPolicy::kMaxT > 16 ? strata::spec::DraftPolicy::kMaxT : 16;
             int32_t d[kMaxDraftArr];
-            float dp[kMaxDraftArr];
+            float dp[kMaxDraftArr] = {};
             strata::poly::PolyTreeSpec pruned_tree{};
             strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
@@ -1525,8 +1525,10 @@ struct Session {
                         engine.finish_fused_draft();
                         const int avail = std::min(max_d, engine.block_drafts());
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+                            const float p = engine.block_prob(i);
                             d[n_d] = engine.block_token(i);
-                            if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                            dp[n_d] = p;
+                            if (!guesses.takes(n_d, p, 0.0)) break;
                             ++n_d;
                         }
                     } else if (use_mtp_cum) {
@@ -1537,6 +1539,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            dp[n_d] = p;
                             if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
@@ -1544,6 +1547,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            dp[n_d] = p;
                             ++drafts_called;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
@@ -1786,11 +1790,8 @@ struct Session {
                                 if (got2 > 0) {
                                     ema_chain_draft_ms = 0.85 * ema_chain_draft_ms + 0.15 * cms;
                                     const int avail2 = std::min(got2, ext_cap - 1 - n_blk1);
-                                    for (int i = 0; i < avail2; ++i) {
-                                        d[n_blk1 + i] = d2[i];
-                                        dp[n_blk1 + i] = dp2[i];
-                                    }
                                     // Pick optimal quantized M in {most, 12, 15} (<=2 CUDA Graph sizes -> zero capture thrash!)
+                                    // Evaluate using dp2[] before writing d[]/dp[] so a rejected Block 2 preserves any Tier 2 SAM-tail.
                                     double p_reach = 1.0;
                                     double e_acc = 1.0;
                                     for (int i = 0; i < n_blk1; ++i) {
@@ -1802,7 +1803,7 @@ struct Session {
                                     const int max_m = 1 + n_blk1 + avail2;
                                     for (int j = 0; j < avail2; ++j) {
                                         const int m_cand = most + 1 + j;
-                                        p_reach *= std::clamp((double) dp[n_blk1 + j] * ema_blk2_cal, 0.0, 0.995);
+                                        p_reach *= std::clamp((double) dp2[j] * ema_blk2_cal, 0.0, 0.995);
                                         e_acc += p_reach;
                                         if (m_cand != 12 && m_cand != max_m) continue;
                                         const double frac = (double) (m_cand - most) / 7.0;
@@ -1814,6 +1815,11 @@ struct Session {
                                         }
                                     }
                                     if (best_m > most) {
+                                        const int take2 = std::min(avail2, best_m - 1 - n_blk1);
+                                        for (int i = 0; i < take2; ++i) {
+                                            d[n_blk1 + i] = d2[i];
+                                            dp[n_blk1 + i] = dp2[i];
+                                        }
                                         ext_total = best_m - 1;
                                         did_chain = true;
                                     }
