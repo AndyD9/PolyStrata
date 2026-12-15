@@ -10650,11 +10650,17 @@ void Engine::warn_host_ram_config() const {
 
 size_t Engine::pending_cold_expert_ram_bytes() const {
     size_t pending = 0;
-    // The preferred mapped LUT pages have not been faulted in at load, except for successful locks.
-    if (cold_lut_mapped_) {
-        for (size_t x = 0; x < cold_lut_preferred_.size(); ++x)
-            if (cold_lut_preferred_[x] && !cold_lut_locked_[x] && !cold_lut_touched_[x])
-                pending += up_to(cold_lut_layers_[x / size_t(n_expert_)].packed(), page_bytes());
+    // Any unlocked, untouched expert in a file-backed .tmaclut mapping can fault on CPU misses
+    // whenever routed experts live outside VRAM (both unpreferred cold experts and VRAM experts
+    // later evicted by swaps). Only this card's MoE layers are summed so split cards do not double-count.
+    if (cold_lut_mapped_ && !all_cached()) {
+        std::vector<size_t> layer_packed(layers_.size(), 0);
+        for (size_t il = 0; il < layers_.size() && il < cold_lut_layers_.size(); ++il) {
+            if (layers_[il].moe) layer_packed[il] = cold_lut_layers_[il].packed();
+        }
+        pending = saturating_add_sz(
+            pending, pending_mapped_cold_lut_bytes(/*all_cached=*/false, (size_t) n_expert_, page_bytes(),
+                                                   layer_packed, cold_lut_locked_, cold_lut_touched_));
     }
     if (!all_cached() && mirror_of_.empty()) {
         if (pool_ && !opt_.lock_experts) pending = saturating_add_sz(pending, pool_bytes_);
@@ -10673,6 +10679,12 @@ size_t Engine::pending_cold_expert_ram_bytes() const {
         }
     }
     return next_ ? saturating_add_sz(pending, next_->pending_cold_expert_ram_bytes()) : pending;
+}
+
+size_t Engine::conversation_cache_ram_bytes() const {
+    return opt_.conversation_cache_mib > 0
+               ? saturating_mul_sz((size_t) opt_.conversation_cache_mib, size_t(1) << 20)
+               : 0;
 }
 
 // The bytes of the experts outside VRAM that take pct% of their uses in the profile (prior_), the most used first;
@@ -10928,6 +10940,28 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                 metal_dq_cache_used_ = false;
             }
         }
+#endif
+    }
+    // Stop architecture-owned background mmap warmers and release their mapped pages (e.g. Qwen4 PLE)
+    // before evicting hot cold routed experts. Always invoke the hook so an active warmer stops even
+    // when temporary scratch buffers already met target_bytes.
+    {
+        const size_t arch_target =
+            target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0);
+#ifdef _WIN32
+        const size_t avail_before = (target_bytes != SIZE_MAX && arch_target > 0) ? ram_available() : 0;
+#endif
+        const size_t arch_freed = shrink_arch_host_ram(arch_target);
+#ifdef _WIN32
+        if (target_bytes != SIZE_MAX && avail_before > 0) {
+            const size_t avail_after = ram_available();
+            const size_t gained = avail_after > avail_before ? (avail_after - avail_before) : 0;
+            freed = saturating_add_sz(freed, std::min(arch_freed, gained));
+        } else {
+            freed = saturating_add_sz(freed, arch_freed);
+        }
+#else
+        freed = saturating_add_sz(freed, arch_freed);
 #endif
     }
     const size_t ne = (size_t) n_expert_;
