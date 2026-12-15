@@ -23,7 +23,9 @@ struct ThinSeg {
 
 class DenseTc {
 public:
-    DenseTc() noexcept;
+    /// `keep_scratch`: reserve() may allocate the prompt scratch once and keep it (Qwen4, default ON;
+    /// STRATA_POLY_DENSE_TC_KEEP=0 disables). Otherwise it is allocated in each read and freed at its end.
+    explicit DenseTc(bool keep_scratch = false) noexcept;
     ~DenseTc();
     DenseTc(const DenseTc&) = delete;
     DenseTc& operator=(const DenseTc&) = delete;
@@ -68,9 +70,16 @@ public:
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                              int n_seg, int n_in, const float* x, int n, void* stream);
 
-    /// True when any prefill scratch buffer is currently allocated.
+    /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
+    void note(int ggml_type, int n_in, int n_out) noexcept;
+
+    /// Allocates the scratch for prompt batches of up to `max_rows` rows of the noted matrices and keeps it: called
+    /// at load, before the expert cache takes the card, preventing silent ~9x slower decode-kernel fallback on 8 GB GPUs.
+    void reserve(int max_rows) noexcept;
+
+    /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
-        return x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr;
+        return !kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr);
     }
 
     /// Frees lazy prefill scratch buffers (called from Engine::end_read() so decode keeps 100% VRAM).
@@ -85,6 +94,12 @@ private:
                       int n_in, int n_out, float* y, int n, void* stream);
 
     bool sm80_ = false;
+    bool keep_ = false;
+    bool kept_ = false;
+    int note_bf16_in_ = 0;
+    size_t note_bf16_w_ = 0;
+    int note_q8_in_ = 0;
+    size_t note_q8_sc_ = 0;
     size_t w_cap_bytes_ = size_t(16) << 20;
     uint16_t* x_bf16_ = nullptr;
     size_t x_bytes_ = 0;

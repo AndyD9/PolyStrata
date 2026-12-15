@@ -60,17 +60,27 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
 ///   inject[t, c] = in[t, hc_lr + c],      c in [0, hc)
 /// When lo_xq != nullptr (requires hc_lr % 32 == 0), also quantizes lo to Q8_1 blocks in the same launch.
+/// lo_bf16 (optional): lo again in BF16, round to nearest even, for q4_gr_up_mean_tc.
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
-                            int hc_lr, int hc, int rows, void* stream);
+                            int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16 = nullptr);
 
 /// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 quantization into lo_xq.
-void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream);
+void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16 = nullptr);
 
 /// Gated stream mean over [rows, hc, n_embd]:
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).
 /// When mixed_xq != nullptr (requires n_embd % 32 == 0), also quantizes mixed to Q8_1 blocks in the same launch.
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream);
+/// q4_gr_[write_]norm_quant (block_out set: the write first) that also writes each row's inverse RMS to rs[rows * hc]
+/// for q4_gr_up_mean_tc; xn may be nullptr (not written).  xq optional; the same bits.
+void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                         float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream);
+/// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
+/// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
+/// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
+bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
+                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
@@ -432,6 +442,14 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
 void q4_gr_fast_override(int mode);
+
+/// CUDA sm_80+ Split-K INT8 Tensor Core (m16n8k32) Q8_0 GR down(+inject) + deterministic reduce + SiLU(/hc) +
+/// inline Q8_1 quantization (rows in 1..16, eliminates separate q4_gr_quant_lo_pdl launch).
+/// `splitk_scratch` must hold at least `8 * (hc_lr + hc) * rows` floats (e.g. `gr_gate_`, which is dead during down).
+/// Returns false (nothing launched) if unsupported on this GPU/geometry.
+bool q4_gr_down_q8_mma(const void* w, const void* xn_xq,
+                       float* lo, void* lo_xq, float* inject, float* splitk_scratch, size_t scratch_floats,
+                       int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
 
 // ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels (v3 & Open-Channel v4 delta_rms_match) ----
 
