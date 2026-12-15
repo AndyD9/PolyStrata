@@ -37761,6 +37761,74 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CHAIN_CASCADE",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1202,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-15",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "strata-poly: =0 disables 3-tier lossless SAM/DFlash2 2-block chain cascade (B=8->15)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CHAIN_THRESH",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1206,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "number",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "strata-poly: confidence threshold for 2-block DFlash2 chaining (default auto)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CONV_DISK_DIR",
    "backends": [
     "cuda-hip"
@@ -38189,6 +38257,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DEFER_GR",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 6638,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-15",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "strata-poly Qwen4: =0 disables deferred FFN GR residual write fusion into next layer hc_attn",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DENSE_TC",
    "backends": [
     "cuda-hip"
@@ -38429,6 +38531,40 @@
    "status": "research",
    "owner": "",
    "note": "DFlash2 drafter Q4_0 codebook quantization override for lower VRAM (internal research/tuning)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DF2_CHAIN",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dflash2_poly.cu",
+     "line": 4815,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-15",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "strata-poly DFlash2: =0 disables 2-block self-speculative chaining (spec_kv scratch)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39767,6 +39903,45 @@
    "status": "research",
    "owner": "poly",
    "note": "1: opt-in pass-graph hit/capture/eviction diagnostic logging on stderr (default OFF; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_GR_DOWN_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2826,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 4949,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "strata-poly CUDA Qwen4: =1 enables split-K INT8 MMA GR down projection for rows >= 3",
    "retire_after": "",
    "retired_in": ""
   },
