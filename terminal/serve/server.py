@@ -728,11 +728,45 @@ def parse_strata_pin(req: dict) -> dict | None:
     return {"name": name, "prefill_only": prefill_only, "resident": resident, "anchor": anchor or None}
 
 
-def configured_pin_dir(cfg: dict) -> str | None:
-    """Resolved pin directory from explicit config (`pin_dir` / `cache_dir`) or existing default `.pins/*.bin`."""
+def _cli_pin_dir_from_args(args) -> str | None:
+    """Last non-empty --pin-dir PATH or --pin-dir=PATH, ignoring a dangling flag."""
+    if not isinstance(args, (list, tuple)):
+        return None
+    tokens = iter(args)
+    value = None
+    for token in tokens:
+        if token == "--pin-dir":
+            raw = next(tokens, None)
+        elif isinstance(token, str) and token.startswith("--pin-dir="):
+            raw = token.removeprefix("--pin-dir=")
+        else:
+            continue
+        if isinstance(raw, str) and raw.strip():
+            value = raw.strip()
+    return value
+
+
+def _engine_cli_pin_dir(engine) -> str | None:
+    args = getattr(engine, "args", None)
+    if args is None:
+        spawn = getattr(engine, "spawn", None)  # StrataEngine keeps its argv for restarts
+        if isinstance(spawn, (list, tuple)) and len(spawn) > 1:
+            args = spawn[1]
+    return _cli_pin_dir_from_args(args)
+
+
+def _explicit_pin_dir(cfg: dict) -> str | None:
     raw = cfg.get("pin_dir")
-    if isinstance(raw, str) and raw.strip():
-        return os.path.abspath(raw.strip())
+    if not isinstance(raw, str) or not raw.strip():
+        raw = _cli_pin_dir_from_args(_cfg_arg_tokens(cfg, None))
+    return os.path.abspath(raw.strip()) if raw else None
+
+
+def configured_pin_dir(cfg: dict) -> str | None:
+    """Prefer pin_dir, then engine arguments, cache_dir/pins and existing config-side pins."""
+    explicit = _explicit_pin_dir(cfg)
+    if explicit:
+        return explicit
     cache = cfg.get("cache_dir")
     if isinstance(cache, str) and cache.strip():
         return os.path.join(os.path.abspath(cache.strip()), "pins")
@@ -6123,6 +6157,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
     parallel_n = cfg.get("parallel")
     if poly:
+        # Strip raw flags before appending options that a dangling --pin-dir could consume.
+        args = _strip_arg_flag(args, "--pin-dir")
         # strata-poly manages its own embedded MTP (--no-draft) and external drafter (--draft-model, e.g. Inkling
         # DSpark / Qwen4 DFlash2 safetensors); Flash-Next's drafting.apply() would strip --draft-model as unsupported.
         asked = drafting.normalize(cfg.get("drafting"))
@@ -6223,7 +6259,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args += pool_cores_args(cfg, args)
     if poly:
         pin_dir = configured_pin_dir(cfg)
-        if pin_dir and "--pin-dir" not in args:
+        if pin_dir:
             args += ["--pin-dir", pin_dir]
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
@@ -6967,6 +7003,15 @@ def alias_list(aliases) -> list[str]:
     return [x.strip() for x in aliases if x.strip()]
 
 
+_REASONING_BUDGET_KEYS = (
+    "reasoning_budget_tokens",
+    "reasoning_budget",
+    "thinking_token_budget",
+    "thinking_budget",
+    "thinking_budget_tokens",
+)
+
+
 def budget_tokens(value) -> int | None:
     """#123: a reasoning_budget_tokens value as the most tokens to think, or None for no budget (0 or less).
     ValueError (a 400) for anything that is not a whole number."""
@@ -7671,6 +7716,9 @@ class Service:
     def default_pin_dir(self) -> Path | None:
         if self.pin_dir:
             return Path(self.pin_dir)
+        cli_pin = _engine_cli_pin_dir(self.engine)
+        if cli_pin:
+            return Path(cli_pin)
         if self.cache_dir:
             return Path(self.cache_dir) / "pins"
         if self.config_path:
@@ -7679,13 +7727,14 @@ class Service:
         return None
 
     def load_saved_pins(self, *, fifo_held: bool = False) -> None:
-        """Reload persisted `<name>.bin` (RAM) and `disk/<name>.bin` (SSD-only lazy) named pins when engine starts
-        without `--pin-dir` CLI or after an engine restart."""
+        """Restore RAM and SSD-only pins on start or restart when the engine has no --pin-dir."""
         info = getattr(self.engine, "info", None) or {}
         if "pinned_tokens" not in info:
             return
         if int(info.get("pinned_slots") or 0) > 0:
             return
+        if _engine_cli_pin_dir(self.engine):
+            return  # load_pin_dir already loads RAM pins and indexes disk/ on every engine start
         d = self.default_pin_dir()
         if d is None or not d.is_dir():
             return
@@ -8409,17 +8458,13 @@ class Service:
         return bool(self.hy4 and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def reasoning_budget(self, req) -> int | None:
-        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
-        llama.cpp reads it, `thinking_budget_tokens`; or vLLM's `thinking_token_budget`, or Qwen's `thinking_budget`: the
-        three names pi's thinkingTokenBudgetField can send), else the config's.  The request's own `reasoning_budget_tokens`
-        wins; of the other names the first in that order does.  0 (or less) means no budget, so a request can
-        turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
-        req = req if isinstance(req, dict) else {}
-        value = req.get("reasoning_budget_tokens")
-        for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
-            if value is None:                            # a null does not hide the other names
-                value = req.get(alias)
-        return budget_tokens(self.reasoning_budget_tokens if value is None else value)
+        """Use the first non-null request budget in priority order, then the configured default.
+        Zero or less disables the budget. Invalid values raise ValueError (HTTP 400)."""
+        if isinstance(req, dict):
+            for key in _REASONING_BUDGET_KEYS:
+                if req.get(key) is not None:
+                    return budget_tokens(req[key])
+        return budget_tokens(self.reasoning_budget_tokens)
 
     def _script_vocab(self) -> ScriptVocab:
         tid = id(self.tok)
@@ -10360,7 +10405,7 @@ class Service:
         return list(ids[:n])
 
     def _pin_file_path(self, name: str, resident: str = "ram") -> str | None:
-        if self.pin_dir or self.cache_dir:
+        if self.pin_dir or self.cache_dir or _engine_cli_pin_dir(self.engine):
             return None   # --pin-dir already configured on the engine
         d = self.default_pin_dir()
         if d is None:
@@ -10373,7 +10418,7 @@ class Service:
         return str(d / f"{name}.bin")
 
     def _cleanup_opposite_pin_file(self, name: str, resident: str) -> None:
-        if self.pin_dir or self.cache_dir:
+        if self.pin_dir or self.cache_dir or _engine_cli_pin_dir(self.engine):
             return
         d = self.default_pin_dir()
         if d is None:
@@ -10662,6 +10707,9 @@ class Service:
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            if any(k in req_values for k in _REASONING_BUDGET_KEYS):
+                for key in _REASONING_BUDGET_KEYS:
+                    defaults.pop(key, None)
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
@@ -14043,7 +14091,7 @@ def make_handler(svc: Service):
             # request did not ask for thinking/effort/budget and the prompt is near the context ceiling.
             req_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
             asked_thinking = (req.get("thinking") is not None or bool(req_effort)
-                              or req.get("reasoning_budget_tokens") is not None)
+                              or any(req.get(k) is not None for k in _REASONING_BUDGET_KEYS))
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
@@ -14488,7 +14536,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "anthropic_think_unasked": mode == "model",
         "tool_call_recovery": flag("tool_call_recovery"),                    # opt-in: see OutputParser's recover
         "warm_start": warm,                                                  # opt-in: see Service.start_warm
-        "pin_dir": over["pin_dir"] if "pin_dir" in over else cfg.get("pin_dir") or None,
+        "pin_dir": over["pin_dir"] if "pin_dir" in over else _explicit_pin_dir(cfg),
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "shared_prefix_mib": sp_mib,
@@ -15093,7 +15141,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
     except ValueError as e:
         ap.error(str(e))
-    if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir"):
+    if a.config and not configured_pin_dir(cfg):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
         if default_pins.is_dir() and (
             any(default_pins.glob("*.bin"))

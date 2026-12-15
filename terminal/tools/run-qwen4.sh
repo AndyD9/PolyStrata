@@ -29,6 +29,7 @@ fi
 TOKENIZER_DIR="${POLYSTRATA_TOKENIZER:-$PKG_DIR/tokenizer}"
 CACHE_DIR="$PKG_DIR/.cache"
 PREFIX_DIR=""
+PIN_DIR=""
 
 MODE="multi"
 MODEL_INPUT=""
@@ -89,6 +90,7 @@ usage() {
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
+  --pin-dir <DIR>            指定 RAM 和 SSD 前缀 pin 的持久化目录，也支持在 -- 后传入 --pin-dir=<DIR>
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，其余默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
@@ -132,7 +134,27 @@ need_val() {
   fi
 }
 
+# Accept both spellings before and after --. Only a non-empty value replaces an earlier path.
+PASSTHROUGH=0
 while [ $# -gt 0 ]; do
+  if [[ "$1" == --pin-dir || "$1" == --pin-dir=* ]]; then
+    if [ "$1" = "--pin-dir" ]; then
+      shift
+      if [ "$#" -eq 0 ]; then break; fi
+      pin_value="$1"
+    else
+      pin_value="${1#--pin-dir=}"
+    fi
+    if [ -n "${pin_value//[[:space:]]/}" ]; then
+      PIN_DIR="$pin_value"
+    fi
+    shift
+    continue
+  elif [ "$PASSTHROUGH" = "1" ]; then
+    EXTRA_ARGS+=("$1")
+    shift
+    continue
+  fi
   case "$1" in
     --model) need_val "$@"; MODEL_INPUT="$2"; shift 2;;
     --mode) need_val "$@"; MODE="$2"; shift 2;;
@@ -169,7 +191,7 @@ while [ $# -gt 0 ]; do
     --force-fast) FORCE_FAST="1"; shift;;
     --dry-run) DRY_RUN="1"; shift;;
     -h|--help) usage; exit 0;;
-    --) shift; EXTRA_ARGS+=("$@"); break;;
+    --) PASSTHROUGH=1; shift;;
     *) echo "错误: 未知参数 '$1'（运行 --help 查看用法）" >&2; exit 2;;
   esac
 done
@@ -240,6 +262,11 @@ fi
 
 if [ -z "$PREFIX_DIR" ]; then
   PREFIX_DIR="$CACHE_DIR/shared-prefix"
+fi
+
+if [ -n "$PIN_DIR" ]; then
+  # Resolve from the caller's directory before changing to TERMINAL_DIR.
+  PIN_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1].strip()))' "$PIN_DIR")"
 fi
 
 if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ -z "$API_KEY" ]; then
@@ -717,6 +744,9 @@ if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   )
 fi
 
+if [ -n "$PIN_DIR" ]; then
+  ARGS+=("--pin-dir" "$PIN_DIR")
+fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   ARGS+=("${EXTRA_ARGS[@]}")
 fi
@@ -726,12 +756,12 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$LOG_FILE" "$EFFORT_POSITION" \
+    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, pin_dir, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -758,6 +788,8 @@ if int(sp_mib) > 0:
     cfg["shared_prefix_dir"] = sp_dir
 if dflash2_path:
     cfg["drafting"] = "dflash2"
+if pin_dir:
+    cfg["pin_dir"] = pin_dir
 if mmproj_path:
     cfg["vision"] = {
         "exe": vision_exe,
@@ -788,6 +820,9 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 mkdir -p "$CACHE_DIR"
+if [ -n "$PIN_DIR" ]; then
+  mkdir -p "$PIN_DIR"
+fi
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
 fi
