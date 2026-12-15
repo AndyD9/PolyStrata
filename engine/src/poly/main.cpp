@@ -608,11 +608,16 @@ private:
     std::thread th_;
 };
 
+struct Session;
 uint64_t session_binds(const Engine& engine);
 std::filesystem::path session_path(const std::string& name);
 std::string path_utf8(const std::filesystem::path& p);
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
-                                                     const strata::poly::PrefixStreamLoader& load);
+                                                     const strata::poly::PrefixStreamLoader& load,
+                                                     bool touch_mtime = true,
+                                                     const char* label = "shared prefix cache",
+                                                     bool unlink_on_corrupt = true);
+std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io);
 
 // What the conversation cache is told on the command line.
 struct CacheFlags {
@@ -779,6 +784,12 @@ struct Session {
                 return load_shared_prefix_file(e, sp_binds, path, load);
             };
         }
+        const uint64_t pin_binds = sp_binds ? sp_binds : (cd_binds ? cd_binds : session_binds(e));
+        o.load_disk_pin = [&e, pin_binds](const std::string& path,
+                                          const strata::poly::PrefixStreamLoader& load) {
+            return load_shared_prefix_file(e, pin_binds, path, load, /*touch_mtime=*/false, "disk pin",
+                                           /*unlink_on_corrupt=*/false);
+        };
         if (!f.conv_cache_dir.empty() && cd_writer) {
             const std::filesystem::path dir = session_path(f.conv_cache_dir);
             o.spill_disk_conv = [cd_writer, dir, cd_binds](strata::poly::ConvDiskPayload&& payload,
@@ -993,7 +1004,7 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids);
+        r.resume = kept.resume(ids, prefill_only);
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -2338,6 +2349,14 @@ bool save_pin_file(Session& ss, const std::filesystem::path& path,
         if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
     } catch (const std::exception& e) {
         if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+        if (ss.engine.basinkv_paged() &&
+            (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr ||
+             dynamic_cast<const strata::poly::BasinKvPoolExhausted*>(&e) != nullptr ||
+             dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) != nullptr)) {
+            out.close();
+            fs::remove(part, ec);
+            throw;
+        }
         ok = false;
         why = e.what();
     }
@@ -2387,6 +2406,31 @@ void load_pin_dir(Session& ss) {
         }
         bool io = false;
         if (const std::string why = pin_session_named(ss, name, true, p_utf8, io); !why.empty()) {
+            std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
+        }
+    }
+    // SSD-only disk pins (<pin-dir>/disk/<name>.bin): index token headers only with 0 KV/state RAM payload bytes.
+    const fs::path disk_dir = dir / "disk";
+    ec.clear();
+    if (!fs::is_directory(disk_dir, ec)) return;
+    std::vector<fs::path> disk_bins;
+    for (const fs::directory_entry& ent : fs::directory_iterator(disk_dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const fs::path& p = ent.path();
+        if (p.extension() == ".bin") disk_bins.push_back(p);
+    }
+    std::sort(disk_bins.begin(), disk_bins.end());
+    for (const fs::path& p : disk_bins) {
+        const auto u8stem = p.stem().u8string();
+        const std::string name(reinterpret_cast<const char*>(u8stem.data()), u8stem.size());
+        const std::string p_utf8 = path_utf8(p);
+        if (!is_valid_pin_name(name)) {
+            std::fprintf(stderr, "strata-poly: --pin-dir skipping %s: invalid pin name\n", p_utf8.c_str());
+            continue;
+        }
+        if (ss.kept.pinned_tokens(name) > 0) continue;   // RAM pin of the same name takes precedence
+        bool io = false;
+        if (const std::string why = index_disk_pin_named(ss, name, p_utf8, io); !why.empty()) {
             std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
         }
     }
@@ -2637,8 +2681,38 @@ bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds,
     return true;
 }
 
+std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io) {
+    namespace fs = std::filesystem;
+    const Clock::time_point t0 = Clock::now();
+    io = false;
+    const fs::path path = session_path(file_name);
+    uint64_t disk_size = 0;
+    int64_t disk_mtime = 0;
+    if (!stat_pin_file(path, disk_size, disk_mtime)) {
+        io = true;
+        return "the file cannot be read";
+    }
+    PrefixFileHeader hdr;
+    if (!inspect_prefix_file(path, session_binds(ss.engine), ss.engine, /*read_tokens=*/true, hdr)) {
+        if (hdr.foreign_binds) return "the file is for another model or engine version";
+        return "the file is not a valid session of this model within --max-context";
+    }
+    // Header-only indexing does NOT verify the full payload checksum; `disk_verified` stays false until full
+    // persistence or a CRC-verified restore succeeds.  Existing healthy pins are preserved until registration succeeds.
+    if (!ss.kept.register_disk_pin(slot_name, std::move(hdr.tokens), path_utf8(path), disk_size, disk_mtime,
+                                   /*disk_verified=*/false))
+        return "invalid disk pin metadata";
+    const long long tok = ss.kept.pinned_tokens(slot_name);
+    std::fprintf(stderr,
+                 "strata-poly: indexed disk pin '%s': %lld tokens, 0 MiB KV/state RAM (%llu MiB disk) in %.1f ms; "
+                 "loads from SSD on demand\n",
+                 slot_name.c_str(), tok, (unsigned long long) (disk_size >> 20), ms_since(t0));
+    return {};
+}
+
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
-                                                     const strata::poly::PrefixStreamLoader& load) {
+                                                     const strata::poly::PrefixStreamLoader& load, bool touch_mtime,
+                                                     const char* label, bool unlink_on_corrupt) {
     namespace fs = std::filesystem;
     using strata::poly::DiskPrefixLoad;
     using strata::poly::Restored;
@@ -2646,14 +2720,14 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     const fs::path path = session_path(file_name);
     const uint64_t total = fs::file_size(path, ec);
     if (ec || total < kSessionFrame) {
-        if (!ec && total < kSessionFrame) fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): %s\n",
-                     file_name.c_str(), ec ? "cannot stat file" : "truncated file (unlinked)");
+        if (!ec && total < kSessionFrame && unlink_on_corrupt) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
+                     ec ? "cannot stat file" : (unlink_on_corrupt ? "truncated file (unlinked)" : "truncated file"));
         return DiskPrefixLoad::corrupt;
     }
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): cannot open file\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): cannot open file\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::corrupt;
     }
@@ -2668,21 +2742,21 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     uint64_t bound = 0;
     if (!get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) {
         in.close();
-        fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): bad magic (unlinked)\n",
-                     file_name.c_str());
+        if (unlink_on_corrupt) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
+                     unlink_on_corrupt ? "bad magic (unlinked)" : "bad magic");
         return DiskPrefixLoad::corrupt;
     }
     if (!get(&bound, 8) || bound != binds) {
         in.close();
         // Foreign model/version binds: never delete another model's file.
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): model/version mismatch\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): model/version mismatch\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::corrupt;
     }
     const Restored r = load(total - kSessionFrame, engine.max_context(), kSessionPiece, get);
     if (r == Restored::memory) {
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): memory/budget limit\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): memory/budget limit\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::memory;
     }
@@ -2694,13 +2768,20 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     }
     in.close();
     if (!intact) {
-        fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): corrupt checksum/payload (unlinked)\n",
-                     file_name.c_str());
+        // Never unlink on header/sequence mismatch (`Restored::other`) — another process or command may have replaced
+        // the file with a newer valid session; only unlink confirmed truncated/corrupt files when caller owns them.
+        const bool should_unlink = unlink_on_corrupt && r != Restored::other;
+        if (should_unlink) fs::remove(path, ec);
+        const char* why_msg =
+            r == Restored::other ? "stale or mismatched header/tokens"
+                                 : (should_unlink ? "corrupt checksum/payload (unlinked)" : "corrupt checksum/payload");
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(), why_msg);
         return DiskPrefixLoad::corrupt;
     }
-    // Keep on-disk mtime synchronized with MRU hydration.
-    fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    if (touch_mtime) {
+        // Keep on-disk mtime synchronized with MRU hydration for LRU-pruned shared prefixes.
+        fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    }
     return DiskPrefixLoad::ok;
 }
 
@@ -3086,7 +3167,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3702,14 +3783,14 @@ int serve(Session& ss) {
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
     const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
-                               size_t* yielded_slot_out = nullptr) {
+                               size_t* yielded_slot_out = nullptr, bool allow_exact = false) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
         ss.drain_completed_prefix_saves();
-        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids));
+        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids, allow_exact));
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
@@ -4029,8 +4110,9 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // PIN_CUR <name> [resident=ram|spill] [save=0|1] [path=<file>]: capture the current KV prefix into a named
-        // host-RAM slot, optionally persisting <pin-dir>/<name>.bin (or <file>).
+        // PIN_CUR <name> [resident=ram|disk|spill] [save=0|1] [path=<file>]: capture the current KV prefix into a
+        // named slot (`ram`: resident in host RAM + persisted `<pin-dir>/<name>.bin`; `disk` / compat `spill`:
+        // persisted to `<pin-dir>/disk/<name>.bin` and immediately dehydrated to 0 RAM with lazy SSD loading).
         if (line.rfind("PIN_CUR ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             const auto refuse = [&](strata::core::SessionError kind, const std::string& why) {
@@ -4052,6 +4134,7 @@ int serve(Session& ss) {
                 continue;
             }
             bool resident = true;
+            bool want_disk_only = false;
             int save_mode = -1;
             std::string save_path;
             bool bad_opt = false;
@@ -4065,9 +4148,16 @@ int serve(Session& ss) {
                 }
                 const size_t nxt = rest.find(' ', cur_pos);
                 const std::string opt = nxt == std::string::npos ? rest.substr(cur_pos) : rest.substr(cur_pos, nxt - cur_pos);
-                if (opt == "resident=ram") resident = true;
-                else if (opt == "resident=spill") resident = false;
-                else if (opt == "save=1") save_mode = 1;
+                if (opt == "resident=ram") {
+                    resident = true;
+                    want_disk_only = false;
+                } else if (opt == "resident=disk") {
+                    resident = false;
+                    want_disk_only = true;
+                } else if (opt == "resident=spill") {
+                    resident = false;
+                    want_disk_only = false;
+                } else if (opt == "save=1") save_mode = 1;
                 else if (opt == "save=0") save_mode = 0;
                 else {
                     bad_opt = true;
@@ -4082,6 +4172,92 @@ int serve(Session& ss) {
             if (!slots.empty()) engine.bind(0);
             if ((long long) ss.kept.seq().size() != engine.pos() || ss.kept.seq().empty()) {
                 refuse(strata::core::SessionError::invalid, "no active conversation to pin");
+                continue;
+            }
+            if (want_disk_only && save_mode == 0) {
+                refuse(strata::core::SessionError::invalid, "resident=disk cannot be combined with save=0");
+                continue;
+            }
+            std::filesystem::path disk_path;
+            if (!save_path.empty()) disk_path = session_path(save_path);
+            else if (save_mode != 0 && !ss.pin_dir.empty()) {
+                disk_path = resident ? (session_path(ss.pin_dir) / (slot_name + ".bin"))
+                                     : (session_path(ss.pin_dir) / "disk" / (slot_name + ".bin"));
+            }
+            if (want_disk_only && disk_path.empty()) {
+                refuse(strata::core::SessionError::invalid, "resident=disk requires --pin-dir or path=");
+                continue;
+            }
+            if (save_mode == 1 && disk_path.empty()) {
+                refuse(strata::core::SessionError::invalid, "save=1 needs --pin-dir or path=");
+                continue;
+            }
+            if (!resident && !disk_path.empty()) {
+                // SSD-only disk pin: stream directly from VRAM to SSD (no 200+ MiB Spill allocation), index token
+                // sequence lazily with 0 KV/state RAM payload bytes, and drop cur_ + release grown KV so subsequent
+                // warm-ups never park it into RAM.
+                const std::string disk_path_utf8 = path_utf8(disk_path);
+                Conversations<Engine>::PinDiskInfo existing_disk;
+                const bool seq_matched = ss.kept.match_pinned_current(slot_name, &existing_disk);
+                uint64_t cur_size = 0;
+                int64_t cur_mtime = 0;
+                const bool disk_ok = seq_matched && existing_disk.verified && existing_disk.path == disk_path_utf8 &&
+                                     stat_pin_file(disk_path, cur_size, cur_mtime) &&
+                                     cur_size == existing_disk.size && cur_mtime == existing_disk.mtime_ns;
+                bool pin_reused = false;
+                uint64_t disk_bytes = cur_size;
+                if (disk_ok) {
+                    pin_reused = true;
+                    ss.kept.dehydrate_pinned(slot_name, disk_path_utf8, cur_size, cur_mtime, true);
+                } else {
+                    strata::core::SessionError kind = strata::core::SessionError::io;
+                    std::string why;
+                    bool saved_ok = false;
+                    try {
+                        saved_ok = save_pin_file(ss, disk_path, kind, why);
+                    } catch (const std::exception& e) {
+                        if (!paged_error(e)) throw;
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        refuse(strata::core::SessionError::memory, e.what());
+                        continue;
+                    }
+                    if (!saved_ok) {
+                        refuse(kind, why);
+                        continue;
+                    }
+                    uint64_t saved_size = 0;
+                    int64_t saved_mtime = 0;
+                    const bool st_ok = stat_pin_file(disk_path, saved_size, saved_mtime);
+                    disk_bytes = saved_size;
+                    std::vector<int32_t> seq_copy = ss.kept.seq();
+                    if (!ss.kept.register_disk_pin(slot_name, std::move(seq_copy), disk_path_utf8, saved_size,
+                                                   saved_mtime, st_ok)) {
+                        refuse(strata::core::SessionError::invalid, "no active conversation to pin");
+                        continue;
+                    }
+                }
+                if (save_path.empty() && !ss.pin_dir.empty()) {
+                    std::error_code rm_ec;
+                    const std::filesystem::path stale_ram = session_path(ss.pin_dir) / (slot_name + ".bin");
+                    std::filesystem::remove(stale_ram, rm_ec);
+                    ss.kept.invalidate_pinned_disk_path(path_utf8(stale_ram));
+                }
+                ss.kept.drop();
+                engine.reset();
+                try {
+                    (void) engine.release_kv();
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                }
+                const long long tok = ss.kept.pinned_tokens(slot_name);
+                const size_t bytes = ss.kept.pinned_bytes(slot_name);
+                std::fprintf(stderr,
+                             "strata-poly: pinned slot '%s': %lld tokens, %zu MiB KV/state RAM (%llu MiB disk, "
+                             "disk%s) in %.1f ms\n",
+                             slot_name.c_str(), tok, bytes >> 20, (unsigned long long) (disk_bytes >> 20),
+                             pin_reused ? ", reused" : "", ms_since(t0));
+                std::printf("PINNED %lld %zu %.1f\n", tok, bytes, ms_since(t0));
+                std::fflush(stdout);
                 continue;
             }
             bool pin_reused = false;
@@ -4104,9 +4280,6 @@ int serve(Session& ss) {
                 refuse(strata::core::SessionError::invalid, "no active conversation to pin");
                 continue;
             }
-            std::filesystem::path disk_path;
-            if (!save_path.empty()) disk_path = session_path(save_path);
-            else if (save_mode != 0 && !ss.pin_dir.empty()) disk_path = session_path(ss.pin_dir) / (slot_name + ".bin");
             if (!disk_path.empty()) {
                 const std::string disk_path_utf8 = path_utf8(disk_path);
                 uint64_t cur_size = 0;
@@ -4117,7 +4290,16 @@ int serve(Session& ss) {
                 if (!disk_ok) {
                     strata::core::SessionError kind = strata::core::SessionError::io;
                     std::string why;
-                    if (!save_pin_file(ss, disk_path, kind, why)) {
+                    bool saved_ok = false;
+                    try {
+                        saved_ok = save_pin_file(ss, disk_path, kind, why);
+                    } catch (const std::exception& e) {
+                        if (!paged_error(e)) throw;
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        refuse(strata::core::SessionError::memory, e.what());
+                        continue;
+                    }
+                    if (!saved_ok) {
                         refuse(kind, why);
                         continue;
                     }
@@ -4126,9 +4308,12 @@ int serve(Session& ss) {
                     const bool st_ok = stat_pin_file(disk_path, saved_size, saved_mtime);
                     ss.kept.set_pinned_disk_path(slot_name, disk_path_utf8, saved_size, saved_mtime, st_ok);
                 }
-            } else if (save_mode == 1) {
-                refuse(strata::core::SessionError::invalid, "save=1 needs --pin-dir or path=");
-                continue;
+                if (resident && save_path.empty() && !ss.pin_dir.empty()) {
+                    std::error_code rm_ec;
+                    const std::filesystem::path stale_disk = session_path(ss.pin_dir) / "disk" / (slot_name + ".bin");
+                    std::filesystem::remove(stale_disk, rm_ec);
+                    ss.kept.invalidate_pinned_disk_path(path_utf8(stale_disk));
+                }
             }
             const long long tok = ss.kept.pinned_tokens(slot_name);
             const size_t bytes = ss.kept.pinned_bytes(slot_name);
@@ -4139,7 +4324,8 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // PIN_LOAD <name> <path>: load a persisted session file into a named RAM slot.
+        // PIN_LOAD <name> [resident=ram|disk|spill] <path>: load a persisted session file into a named RAM slot
+        // (default) or index it lazily as an SSD-only disk pin (`resident=disk` / compat `resident=spill`).
         if (line.rfind("PIN_LOAD ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             if (writing()) {
@@ -4156,14 +4342,26 @@ int serve(Session& ss) {
             size_t fp = 0;
             while (fp < file_path.size() && file_path[fp] == ' ') ++fp;
             file_path = file_path.substr(fp);
+            bool resident = true;
+            const size_t opt_sp = file_path.find(' ');
+            if (opt_sp != std::string::npos) {
+                const std::string maybe_opt = file_path.substr(0, opt_sp);
+                if (maybe_opt == "resident=ram" || maybe_opt == "resident=disk" || maybe_opt == "resident=spill") {
+                    resident = (maybe_opt == "resident=ram");
+                    size_t next_p = opt_sp + 1;
+                    while (next_p < file_path.size() && file_path[next_p] == ' ') ++next_p;
+                    file_path = file_path.substr(next_p);
+                }
+            }
             if (!is_valid_pin_name(slot_name) || file_path.empty()) {
-                std::printf("SERR invalid 0 expected: PIN_LOAD <name> <path>\n");
+                std::printf("SERR invalid 0 expected: PIN_LOAD <name> [resident=ram|disk] <path>\n");
                 std::fflush(stdout);
                 continue;
             }
-            ss.maybe_shrink_host_ram(true);
+            if (resident) ss.maybe_shrink_host_ram(true);
             bool io = false;
-            const std::string why = pin_session_named(ss, slot_name, true, file_path, io);
+            const std::string why = resident ? pin_session_named(ss, slot_name, true, file_path, io)
+                                             : index_disk_pin_named(ss, slot_name, file_path, io);
             if (why.empty()) {
                 std::printf("PINNED %lld %zu %.1f\n", (long long) ss.kept.pinned_tokens(slot_name),
                             ss.kept.pinned_bytes(slot_name), ms_since(t0));
@@ -4187,12 +4385,22 @@ int serve(Session& ss) {
                     unlink_disk = opt == "unlink=1";
                 }
                 if (is_valid_pin_name(name)) {
+                    const std::string recorded_path = unlink_disk ? ss.kept.pinned_disk_path(name) : std::string();
                     ss.kept.unpin_named(name);
-                    if (unlink_disk && !ss.pin_dir.empty()) {
+                    if (unlink_disk) {
                         std::error_code ec;
-                        const std::filesystem::path p = session_path(ss.pin_dir) / (name + ".bin");
-                        std::filesystem::remove(p, ec);
-                        ss.kept.invalidate_pinned_disk_path(path_utf8(p));
+                        if (!recorded_path.empty()) {
+                            std::filesystem::remove(session_path(recorded_path), ec);
+                            ss.kept.invalidate_pinned_disk_path(recorded_path);
+                        }
+                        if (!ss.pin_dir.empty()) {
+                            const std::filesystem::path p = session_path(ss.pin_dir) / (name + ".bin");
+                            std::filesystem::remove(p, ec);
+                            ss.kept.invalidate_pinned_disk_path(path_utf8(p));
+                            const std::filesystem::path pd = session_path(ss.pin_dir) / "disk" / (name + ".bin");
+                            std::filesystem::remove(pd, ec);
+                            ss.kept.invalidate_pinned_disk_path(path_utf8(pd));
+                        }
                     }
                 }
             }
@@ -4306,8 +4514,9 @@ int serve(Session& ss) {
         if (line == "PINS") {
             const auto items = ss.kept.pinned_info();
             for (const auto& item : items) {
+                const char* tier = item.resident ? "ram" : (item.disk_lazy ? "disk" : "spill");
                 std::printf("PIN_ITEM %s %lld %zu %s\n", item.name.empty() ? "-" : item.name.c_str(),
-                            (long long) item.tokens, item.bytes, item.resident ? "ram" : "spill");
+                            (long long) item.tokens, item.bytes, tier);
             }
             std::printf("PINS %zu %lld %zu\n", items.size(), (long long) ss.kept.pinned_tokens(),
                         ss.kept.pinned_bytes());
@@ -4400,7 +4609,7 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids, &resumed_yielded_unread, &yielded_slot);
+                from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
