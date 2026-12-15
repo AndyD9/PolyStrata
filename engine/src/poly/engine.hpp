@@ -304,6 +304,7 @@ struct Options {
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
+    int64_t conversation_cache_mib = 0;   ///< reserved host RAM for --conversation-cache-mib (for load-time RAM admission)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -1030,6 +1031,11 @@ protected:
     uint64_t host_ram_total() const;
     /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
     size_t pending_cold_expert_ram_bytes() const;
+    /// Reserved host RAM budget for parked conversations in bytes (from Options::conversation_cache_mib).
+    size_t conversation_cache_ram_bytes() const;
+    /// Optional architecture hook called by shrink_host_ram() to stop background mmap warmers and
+    /// release architecture-owned mapped host pages (e.g. Qwen4's mmap'd PLE table).
+    virtual size_t shrink_arch_host_ram(size_t target_bytes) { (void) target_bytes; return 0; }
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.

@@ -13,6 +13,7 @@
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
@@ -111,6 +112,7 @@ protected:
     void on_graph_launch() override;
     void on_whole_window_graph_launch() override;
     void on_loaded() override;
+    size_t shrink_arch_host_ram(size_t target_bytes) override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -506,6 +508,7 @@ private:
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
     void stop_ple_warmer();
+    size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
@@ -632,8 +635,7 @@ private:
     bool gr_deferred_moe_combine_ = false;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
-    std::atomic<bool> ple_warm_stop_{false};
-    std::thread ple_warmer_;
+    PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
