@@ -576,7 +576,8 @@ void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
 
 // The window layers' rows alone, as load_extra() reads them back: what burst_window() saves before a burst and puts
 // back when not all of its guesses were right.  The engine's default saves nothing, and the rings were put back as
-// zeros.  A burst saves and puts back only with a draft model loaded; without one it verifies read-only.
+// zeros.  Gemma 4 has no read-only verify (ro_verify_active() is false), so every burst saves and puts back, with or
+// without a draft model.
 void Gemma4::save_extra_only(uint8_t* dst) {
     for (int il = 0; il < (int) blocks_.size(); ++il)
         if (blocks_[(size_t) il].swa) save_ring(il, pos_, dst);
