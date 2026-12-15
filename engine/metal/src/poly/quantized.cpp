@@ -201,12 +201,18 @@ bool use_gemm_64() {
     return on;
 }
 bool is_valid_mm_tile(const MmTile& t) {
-    return (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) ||
+    return (t.tm==128 && t.tn==64 && t.tk==64 && t.sg==4) ||
+           (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) ||
            (t.tm==32 && t.tn==64 && t.tk==64 && t.sg==4) ||
            (t.tm==64 && t.tn==64 && t.tk==32 && t.sg==4) ||
            (t.tm==32 && t.tn==64 && t.tk==32 && t.sg==2) ||
            (t.tm==16 && t.tn==64 && t.tk==64 && t.sg==2) ||
            (t.tm==16 && t.tn==64 && t.tk==32 && t.sg==2);
+}
+bool mm_128_supported(int type) {
+    // Only heavy LUT quants benefit from TM=128 (halving LUT dequant cost); K-quants/Q8_0
+    // run faster on double-buffered 64x64x64 with 2x higher threadgroup occupancy across M5 cores.
+    return type == 17 || type == 18 || type == 23;
 }
 bool parse_mm_tile(const char* s,MmTile& out) {
     if(!s || !*s) return false;
@@ -1103,6 +1109,11 @@ Mmq::Mmq() {
             gpu::metal::pipeline("poly_quantized",source.c_str(),
                                  (std::string("poly_mul_k1_gu_situ_q8_")+name+"_l8").c_str(),error);
     }
+    if(gpu::metal::optimize() && is_apple10()) {
+        (void) mm_ready();
+        prewarm_gdn_mpp();
+        prewarm_qsa_mpp();
+    }
 }
 Mmq::~Mmq() = default;
 bool Mmq::fits(int t,int64_t rows,int64_t cols) {
@@ -1161,6 +1172,9 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
             const auto& e32=env_mm_tile_32();
             if(e32.set && nc%e32.tile.tk==0) t=e32.tile;
             else if(t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) t.tm=32;
+        } else if(rows>64 && is_apple10() && mm_128_supported(type) &&
+                  t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4 && nc%64==0) {
+            t.tm=128;
         }
     }
     const std::string name=std::string(from?"poly_mm_idx_":"poly_mm_")+quant_name(type)+"_"+std::to_string(t.tm)+"_"+std::to_string(t.tn)+"_"+

@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::poly {
@@ -60,6 +63,80 @@ inline size_t q8_bytes(int cols, int rows) {
 const std::string& qwen4_source() {
     static const std::string src = metal_detail::read_source(STRATA_POLY_QWEN4_SOURCE);
     return src;
+}
+
+bool qsa_is_apple10() {
+    static const bool a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return a10;
+}
+
+const std::string& qsa_mpp_source() {
+    static const std::string src = [] {
+        std::filesystem::path p(STRATA_POLY_QWEN4_SOURCE);
+        p.replace_filename("qsa_mpp.metal");
+        return metal_detail::read_source(p.string().c_str());
+    }();
+    return src;
+}
+
+bool qsa_mpp_ready() {
+    static const bool ok = [] {
+        std::string err;
+        const char* src = qsa_mpp_source().c_str();
+        return gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_score_mpp_32x64", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_pack_q", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_attend_union_split_mpp_f16", err) != nullptr;
+    }();
+    return ok;
+}
+
+struct QsaMppStore {
+    std::mutex mu;
+    void* buf = nullptr;
+    size_t bytes = 0;
+    std::vector<void*> retired;
+    ~QsaMppStore() {
+        if (buf || !retired.empty()) {
+            gpu::device_synchronize();
+            if (buf) gpu::free_device(buf);
+            for (void* p : retired) gpu::free_device(p);
+        }
+    }
+    void* ensure(size_t need) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (need > bytes) {
+            void* next = nullptr;
+            if (gpu::malloc_device_raw(&next, need) != gpu::kSuccess) return nullptr;
+            if (buf) retired.push_back(buf);
+            buf = next;
+            bytes = need;
+        }
+        return buf;
+    }
+};
+QsaMppStore& qsa_mpp_store() {
+    static QsaMppStore s;
+    return s;
+}
+
+bool qsa_mpp_enabled() {
+    const char* v = std::getenv("STRATA_METAL_QSA_MPP");
+    if (v && *v) return std::string_view(v) != "0";
+    return qsa_is_apple10();
+}
+
+void prewarm_qsa_mpp_impl() {
+    if (gpu::metal::optimize() && qsa_mpp_enabled()) (void) qsa_mpp_ready();
+}
+
+template <class Args>
+void run_qsa_mpp(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
+                 gpu::metal::Resources res) {
+    metal_detail::dispatch("poly_qsa_mpp", qsa_mpp_source(), name, a, stream, groups, threads, res);
 }
 
 template <class Args>
@@ -549,14 +626,24 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, b, fl});
     }
     const bool aligned16 = ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
-    if (gpu::metal::optimize() && at == nullptr && rows >= 4 && idx_dim == 128 &&
+    if (gpu::metal::optimize() && rows >= 4 && idx_dim == 128 &&
         idx_heads >= 1 && idx_heads <= 16 && idx_block > 0 && aligned16) {
-        run("q4_qsa_score_batch_mma", a, stream,
-            {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
-            {a.p, 3, true, nullptr, modes, sizes});
-        return;
+        if (rows > 16 && qsa_mpp_enabled() && qsa_mpp_ready()) {
+            run_qsa_mpp("q4_qsa_score_mpp_32x64", a, stream,
+                        {grid_div(size_t(max_blocks), 64), grid_div(size_t(rows), 32), 1}, 128,
+                        {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+            return;
+        }
+        if (at == nullptr) {
+            run("q4_qsa_score_batch_mma", a, stream,
+                {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
+                {a.p, 3, true, nullptr, modes, sizes});
+            return;
+        }
     }
-    run("q4_qsa_score_kernel", a, stream, {grid_div(size_t(max_blocks), 8), uint32_t(rows), 1}, 256,
+    const int bpw = (max_blocks >= 512) ? 4 : 1;
+    a.n[6] = bpw;
+    run("q4_qsa_score_kernel", a, stream, {grid_div(size_t(max_blocks), size_t(8 * bpw)), uint32_t(rows), 1}, 256,
         {a.p, 4, true, nullptr, modes, sizes});
 }
 
@@ -615,6 +702,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     a.n[3] = n_head;
     a.n[4] = n_kv;
     a.n[5] = ring;
+    a.n[6] = rows;
     a.f[0] = scale;
 
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
@@ -629,6 +717,52 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     }
 
     if (rows <= 16 && part_buf != nullptr && part_floats >= need_floats) {
+        if (rows >= 4 && dim == 256 && G <= 8 && gpu::metal::optimize() && qsa_mpp_enabled() && qsa_mpp_ready()) {
+            const size_t rows_pad = size_t((rows + 7) & ~7);
+            const size_t qh_b = size_t(n_kv) * rows_pad * 8ULL * 256ULL * 2ULL;
+            if (void* qh = qsa_mpp_store().ensure(qh_b)) {
+                const int n_splits = std::min(8, std::max(1, n_chunks));
+                const size_t acc_s = size_t(rows) * size_t(n_head) * size_t(n_splits) * size_t(dim);
+                const size_t ml_s = size_t(rows) * size_t(n_head) * size_t(n_splits);
+                float* part_acc = part_buf;
+                float* part_m = part_buf + acc_s;
+                float* part_l = part_m + ml_s;
+                a.n[1] = n_splits;
+                a.p[9] = part_acc;
+                a.p[10] = part_m;
+                a.p[11] = part_l;
+                a.p[12] = out;
+                a.p[13] = qh;
+
+                const void* rp[2] = {q, qh};
+                const gpu::metal::Access mp[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sp[2] = {q_b, qh_b};
+                run_qsa_mpp("q4_qsa_pack_q", a, stream, {uint32_t(n_kv), grid_div(size_t(rows), 8), 1}, 256,
+                            {rp, 2, true, nullptr, mp, sp});
+
+                const gpu::metal::Access m1[14] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+                    gpu::metal::Access::W, gpu::metal::Access::R
+                };
+                const size_t s1[14] = {q_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, ids_b, cnt_b,
+                                       4ULL * acc_s, 4ULL * ml_s, 4ULL * ml_s, 0ULL, qh_b};
+                const char* kunion = is_q8 ? "q4_qsa_attend_union_split_mpp_q8" : "q4_qsa_attend_union_split_mpp_f16";
+                run_qsa_mpp(kunion, a, stream,
+                            {uint32_t(n_kv), grid_div(size_t(rows), 4), uint32_t(n_splits)}, 256,
+                            {a.p, 14, true, nullptr, m1, s1});
+
+                const void* r2[4] = {part_acc, part_m, part_l, out};
+                const gpu::metal::Access m2[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                                  gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t s2[4] = {4ULL * acc_s, 4ULL * ml_s, 4ULL * ml_s, q_b};
+                run("q4_qsa_merge_kernel", a, stream, {uint32_t(n_head), uint32_t(rows), 1}, 256,
+                    {r2, 4, true, nullptr, m2, s2});
+                return;
+            }
+        }
         float* part_acc = part_buf;
         float* part_m = part_buf + acc_floats;
         float* part_l = part_m + ml_floats;
@@ -2355,5 +2489,11 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
     }
 }
 
+
+namespace metal_detail {
+void prewarm_qsa_mpp() {
+    prewarm_qsa_mpp_impl();
+}
+}  // namespace metal_detail
 
 }  // namespace strata::poly
