@@ -642,6 +642,134 @@ class TestReasoningBudgetSafetyGuard(unittest.TestCase):
             S.main(["--engine", "mock", "--reasoning-budget-tokens", "-5"])
         self.assertEqual(cm.exception.code, 2)
 
+    def test_reasoning_budget_alias_precedence_and_validation(self):
+        self.svc.reasoning_budget_tokens = 256
+        # Recognized alias when reasoning_budget_tokens is omitted
+        self.assertEqual(self.svc.reasoning_budget({"reasoning_budget": 64}), 64)
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget_tokens": 100,
+                "reasoning_budget": 50,
+                "thinking_token_budget": 25,
+            }),
+            100,
+        )
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget": 50,
+                "thinking_token_budget": 25,
+                "thinking_budget": 15,
+                "thinking_budget_tokens": 10,
+            }),
+            50,
+        )
+        # 0 disables configured default
+        self.assertIsNone(self.svc.reasoning_budget({"reasoning_budget": 0}))
+        # None falls through to later aliases, then to config default
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget_tokens": None,
+                "reasoning_budget": None,
+                "thinking_token_budget": 40,
+            }),
+            40,
+        )
+        self.assertEqual(
+            self.svc.reasoning_budget({"reasoning_budget_tokens": None, "reasoning_budget": None}),
+            256,
+        )
+        # Invalid types raise ValueError
+        for bad in ("64", True, 12.5, [64], {"tokens": 64}):
+            with self.assertRaises(ValueError, msg=f"bad={bad!r}"):
+                self.svc.reasoning_budget({"reasoning_budget": bad})
+
+    def test_shared_settings_overridden_by_request_reasoning_budget_and_anthropic_near_limit(self):
+        self.svc.reasoning_budget_tokens = 0
+        self.svc.shared = {"reasoning_budget_tokens": 512}
+        for value, expected in ((64, 64), (0, None), (None, 512)):
+            with self.subTest(reasoning_budget=value):
+                self.engine.prompts.clear()
+                status, body = self._post("/v1/chat/completions", {
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_budget": value,
+                    "max_tokens": 4096,
+                })
+                self.assertEqual(status, 200)
+                thought = body["choices"][0]["message"]["reasoning_content"]
+                if expected is None:
+                    self.assertEqual(thought, _ThinkingEngine.THOUGHT)
+                    self.assertEqual(len(self.engine.prompts), 1)
+                else:
+                    self.assertTrue(thought.startswith(_ThinkingEngine.THOUGHT[:expected]))
+                    self.assertLess(len(thought), 200 if expected == 64 else len(_ThinkingEngine.THOUGHT))
+                    self.assertEqual(len(self.engine.prompts), 2)
+
+        # Above 85% of the context limit, only the explicit budget keeps thinking enabled.
+        self.svc.shared = {}
+        req = {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "x" * 28200}],
+            "max_tokens": 1024,
+        }
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/messages", req)
+        self.assertEqual(status, 200)
+        self.assertFalse([b for b in body["content"] if b["type"] == "thinking"])
+        self.assertEqual(len(self.engine.prompts), 1)
+
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/messages", {**req, "reasoning_budget": 128})
+        self.assertEqual(status, 200)
+        thought = "".join(b.get("thinking", "") for b in body["content"] if b["type"] == "thinking")
+        self.assertTrue(thought.startswith(_ThinkingEngine.THOUGHT[:128]))
+        self.assertLess(len(thought), len(_ThinkingEngine.THOUGHT))
+        self.assertEqual(len(self.engine.prompts), 2)
+
+
+class TestLoadSavedPins(unittest.TestCase):
+    def test_load_saved_pins_skips_when_cli_pin_dir_present_and_reloads_when_absent(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate(QWEN4_TPL)
+        with tempfile.TemporaryDirectory() as td:
+            pins_dir = Path(td) / "pins"
+            (pins_dir / "disk").mkdir(parents=True)
+            ram_pin = pins_dir / "sys.bin"
+            disk_pin = pins_dir / "disk" / "lazy.bin"
+            ram_pin.write_bytes(b"pin-bytes")
+            disk_pin.write_bytes(b"disk-pin-bytes")
+
+            def load(eng):
+                eng.info = {"pinned_tokens": 0, "pinned_slots": 0, "disk_pins": 1}
+                eng.pin_load = mock.Mock(return_value={"tokens": 16, "bytes": 1024})
+                svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
+                svc.pin_dir = str(pins_dir)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    svc.load_saved_pins()
+                return eng.pin_load.call_args_list
+
+            # The engine handles both tiers even when INFO reports no pinned slots.
+            for args in (
+                ["--model", "m.gguf", "--pin-dir", str(pins_dir)],
+                ["--model", "m.gguf", f"--pin-dir={pins_dir}"],
+            ):
+                with self.subTest(args=args):
+                    eng = MockEngine(tok, "ok", max_context=8192)
+                    eng.args = args
+                    self.assertEqual(load(eng), [])
+                    self.assertEqual(load(StrataEngine("strata-poly", args, lazy=True)), [])
+
+            # Without a usable CLI path, the server restores RAM pins and indexes disk pins.
+            for args in (None, [], ["--model", "m.gguf", "--pins"], ["--pin-dir", ""], ["--pin-dir="]):
+                with self.subTest(args=args):
+                    eng = MockEngine(tok, "ok", max_context=8192)
+                    if args is not None:
+                        eng.args = args
+                    self.assertEqual(load(eng), [
+                        mock.call("sys", str(ram_pin)),
+                        mock.call("lazy", str(disk_pin), resident="disk"),
+                    ])
+
 
 class TestMetalPolySetupAndLauncher(unittest.TestCase):
     def setUp(self):
@@ -1090,6 +1218,82 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "fp16")
                 else:
                     self.assertNotIn("--snap-dtype", cfg_ll["args"])
+
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_forwards_pin_dir_to_config_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            cache_dir = Path(td) / "cache"
+            work_cwd = Path(td) / "caller-cwd"
+            work_cwd.mkdir()
+            env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "POLYSTRATA_TEST_CHIP": "Apple M4"}
+
+            def render_cfg(*extra: str, cwd: Path | None = None) -> dict:
+                proc = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                     "--dry-run", "--mode", "linger", *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                    cwd=str(cwd) if cwd is not None else None,
+                )
+                idx = proc.stdout.index("Config JSON (")
+                raw = proc.stdout[proc.stdout.index("\n", idx) + 1:].strip()
+                self.assertFalse(cache_dir.exists())
+                return json.loads(raw)
+
+            def assert_canonical_pin_dir(cfg: dict, expected: str) -> None:
+                args = cfg["args"]
+                self.assertEqual(cfg.get("pin_dir"), expected)
+                self.assertEqual(P.flag_value(args, "--pin-dir"), expected)
+                self.assertEqual(args.count("--pin-dir"), 1, args)
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in args), args)
+
+            # 1) Omitting --pin-dir leaves "pin_dir" absent from runtime JSON and engine args (opt-in preserved).
+            cfg_base = render_cfg()
+            self.assertNotIn("pin_dir", cfg_base)
+            self.assertNotIn("--pin-dir", cfg_base["args"])
+            self.assertFalse(any(a.startswith("--pin-dir=") for a in cfg_base["args"]))
+
+            # 2) First-class `--pin-dir /custom/pins` emits matching JSON pin_dir and single two-token --pin-dir.
+            cfg_first_class = render_cfg("--pin-dir", "/custom/pins")
+            assert_canonical_pin_dir(cfg_first_class, "/custom/pins")
+
+            # 3) Space-separated `-- --pin-dir /path/to/pins` populates cfg["pin_dir"] and keeps single canonical flag.
+            cfg_space = render_cfg("--", "--pin-dir", "/path/to/pins")
+            assert_canonical_pin_dir(cfg_space, "/path/to/pins")
+
+            # 4) Equals form `-- --pin-dir=/path/to/eq-pins` is normalized to two-token `--pin-dir <path>`
+            #    (strata-poly rejects `--pin-dir=` as unknown option).
+            cfg_eq = render_cfg("--", "--pin-dir=/path/to/eq-pins")
+            assert_canonical_pin_dir(cfg_eq, "/path/to/eq-pins")
+
+            # 5) Relative `--pin-dir ./rel-pins` and `-- --pin-dir=./rel-eq-pins` resolve against caller cwd.
+            cfg_rel_fc = render_cfg("--pin-dir", "./rel-pins", cwd=work_cwd)
+            assert_canonical_pin_dir(cfg_rel_fc, str(work_cwd.resolve() / "rel-pins"))
+            cfg_rel_eq = render_cfg("--", "--pin-dir=./rel-eq-pins", cwd=work_cwd)
+            assert_canonical_pin_dir(cfg_rel_eq, str(work_cwd.resolve() / "rel-eq-pins"))
+
+            # 6) Combined `--pin-dir /a/pins -- --pin-dir /b/pins`: last non-empty wins, single two-token flag.
+            cfg_both = render_cfg("--pin-dir", "/a/pins", "--", "--pin-dir", "/b/pins")
+            assert_canonical_pin_dir(cfg_both, "/b/pins")
+
+            # 7) Combined `--pin-dir /a/pins -- --pin-dir ""`: trailing empty does not clobber earlier non-empty.
+            for trailing in (("--pin-dir", ""), ("--pin-dir=",), ("--", "--pin-dir", ""), ("--", "--pin-dir=")):
+                with self.subTest(trailing=trailing):
+                    cfg_keep = render_cfg("--pin-dir", "/a/pins", *trailing)
+                    assert_canonical_pin_dir(cfg_keep, "/a/pins")
+
+            # 8) Multiple occurrences: last non-empty value wins, all raw --pin-dir[=] tokens normalized away.
+            cfg_multi = render_cfg(
+                "--", "--pin-dir", "/first/pins", "--pin-dir=/second/pins", "--pin-dir=", "--pin-dir", ""
+            )
+            assert_canonical_pin_dir(cfg_multi, "/second/pins")
+
+            # 9) Empty/dangling `-- --pin-dir= --pin-dir` leaves "pin_dir" absent and strips broken tokens from args.
+            cfg_empty = render_cfg("--", "--pin-dir=", "--pin-dir")
+            self.assertNotIn("pin_dir", cfg_empty)
+            self.assertNotIn("--pin-dir", cfg_empty["args"])
+            self.assertFalse(any(a.startswith("--pin-dir=") for a in cfg_empty["args"]))
 
 
 class _SubwordTok(ByteTokenizer):
