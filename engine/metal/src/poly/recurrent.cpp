@@ -16,20 +16,26 @@ bool gdn_is_apple10() {
     return a10;
 }
 const std::string& gdn_mpp_source() {
-    static const std::string src = [] {
-        std::filesystem::path p(STRATA_POLY_RECURRENT_SOURCE);
-        p.replace_filename("gdn_mpp.metal");
-        return metal_detail::read_source(p.string().c_str());
+    static const std::string src = []() -> std::string {
+        try {
+            std::filesystem::path p(STRATA_POLY_RECURRENT_SOURCE);
+            p.replace_filename("gdn_mpp.metal");
+            return metal_detail::read_source(p.string().c_str());
+        } catch (...) {
+            return {};
+        }
     }();
     return src;
 }
 bool gdn_mpp_ready() {
     static const bool ok = [] {
+        const std::string& src = gdn_mpp_source();
+        if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_gdn_mpp", gdn_mpp_source().c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", gdn_mpp_source().c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", gdn_mpp_source().c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", gdn_mpp_source().c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
+        return gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
+               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
+               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
+               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
     }();
     return ok;
 }

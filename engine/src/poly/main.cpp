@@ -1030,7 +1030,7 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
-        if (!pictures_any) engine.set_prompt_end_hint(n);
+        if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";

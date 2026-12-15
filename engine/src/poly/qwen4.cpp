@@ -7425,6 +7425,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 }
 
 void Qwen4::on_reset() {
+    prompt_end_hint_ = -1;
     qsa_mc_clear();
     if (hostkv_on()) hk_clear_all();
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's

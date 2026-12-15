@@ -74,22 +74,27 @@ bool qsa_is_apple10() {
 }
 
 const std::string& qsa_mpp_source() {
-    static const std::string src = [] {
-        std::filesystem::path p(STRATA_POLY_QWEN4_SOURCE);
-        p.replace_filename("qsa_mpp.metal");
-        return metal_detail::read_source(p.string().c_str());
+    static const std::string src = []() -> std::string {
+        try {
+            std::filesystem::path p(STRATA_POLY_QWEN4_SOURCE);
+            p.replace_filename("qsa_mpp.metal");
+            return metal_detail::read_source(p.string().c_str());
+        } catch (...) {
+            return {};
+        }
     }();
     return src;
 }
 
 bool qsa_mpp_ready() {
     static const bool ok = [] {
+        const std::string& src = qsa_mpp_source();
+        if (src.empty()) return false;
         std::string err;
-        const char* src = qsa_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_score_mpp_32x64", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_pack_q", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src, "q4_qsa_attend_union_split_mpp_f16", err) != nullptr;
+        return gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_f16", err) != nullptr;
     }();
     return ok;
 }
