@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 241 folders and 3 loose files, 5068 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 242 folders and 3 loose files, 5076 files in all.
 
 
 ## 2026-09
@@ -267,6 +267,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-13-community-rtx-3070-qwen4-35b-a3b-ud-q3-k-xl-standard](2026-12-13-community-rtx-3070-qwen4-35b-a3b-ud-q3-k-xl-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 3070 | 11 |
 | [2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs](2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/) | Community benchmark on AMD  Radeon RX 7800 XT | 2 |
 | [2026-12-13-rtx3060-poly14-official](2026-12-13-rtx3060-poly14-official/) | Community benchmark on NVIDIA RTX 3060 12 GB | 12 |
+| [2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard](2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 4060 | 8 |
 
 ## Loose files
 
