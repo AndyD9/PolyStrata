@@ -4,6 +4,7 @@
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
 #include "dev.hpp"
+#include "q4_split_view.hpp"
 
 #include "strata/poly/kernels.hpp"
 
@@ -499,6 +500,8 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("conv4_silu: F32 snapshots only on SYCL");
     float* snap = static_cast<float*>(snap_v);
     if (rows <= 0) return;
+    size_t pitch;   // a prompt's rows may lie in q4_split_2d()'s source (q4_split_view.hpp)
+    const float* xs = q4_split_view(x, size_t(channels), &pitch);
     q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
         const int c = (int) id[0];
         const float* wc = w + 4 * size_t(c);
@@ -506,7 +509,7 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
         float s0 = st[0], s1 = st[1], s2 = st[2];
         for (int row = 0; row < rows; ++row) {
             const size_t at = size_t(row) * channels + c;
-            const float v = x[at];
+            const float v = xs[size_t(row) * pitch + c];
             const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
             s0 = s1;
             s1 = s2;

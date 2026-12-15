@@ -491,7 +491,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (250)
+## Switches that go back to earlier behaviour (252)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -734,6 +734,8 @@ version made it the default.
 | `STRATA_SYCL_Q4_DEFER_GR` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_GDN_COLS` | number | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_GR_NO_XN` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_IDX_BATCH` | on / off | Intel Arc | - | - |
+| `STRATA_SYCL_Q4_SPLIT_VIEW` | on / off | Intel Arc | - | - |
 | `STRATA_SYCL_QSA_CHUNK_DOWN` | on / off | Intel Arc | v0.2.16 | - |
 | `STRATA_SYCL_QSA_VALUE8_K8_VEC` | on / off | Intel Arc | v0.2.16 | - |
 | `STRATA_SYCL_QUANTIZE_ONCE` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |

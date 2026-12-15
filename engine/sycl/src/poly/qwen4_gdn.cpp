@@ -7,6 +7,7 @@
 // sums in the same order.  A row quantized here has the bytes native_quantize_q8_1() gives it (mmvq.cpp's
 // quantize_one()), as on CUDA.  Also the B6 mode of native_mmvq.hpp, which Qwen4 sets.
 #include "dev.hpp"
+#include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -272,12 +273,15 @@ void gdn_norm_gates(float* qkv, float* alpha, float* beta, const float* dt, cons
 // value head
 void gdn_out_sigmoid(float* out, const float* z, const float* o_norm, int dim, int n_head, int rows, float norm_eps,
                      void* stream) {
+    size_t pitch;   // a prompt's z may lie in q4_split_2d()'s source (q4_split_view.hpp)
+    const float* zs = q4_split_view(z, size_t(n_head) * dim, &pitch);
     with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
         const size_t at = size_t(c.bx()) * dim + c.tx();
         const float o = out[at];
         const float os = block_sum(o * o, part, it, dim);
-        const float gate = z[at];
+        const int row = c.bx() / n_head, h = c.bx() - row * n_head;
+        const float gate = zs[size_t(row) * pitch + size_t(h) * dim + c.tx()];
         out[at] = o / sycl::sqrt(os / float(dim) + norm_eps) * o_norm[c.tx()] * sigmoid(gate);
     });
 }

@@ -540,6 +540,8 @@ the bits.
 | `STRATA_SYCL_MMQ_SWIGLU` | On | `=0`: the experts' gate/up product and SwiGLU are two launches |
 | `STRATA_SYCL_MMQ_PRE` | On | `=0`: the XMX expert products read their weights two blocks ahead in every format |
 | `STRATA_SYCL_GEMV_SG` | On | `=0`: one token's BF16 and F32 products on the work-group kernel |
+| `STRATA_SYCL_Q4_SPLIT_VIEW` | On | `=0`: a prompt's delta-net layers copy the two parts of their projection apart before reading them |
+| `STRATA_SYCL_Q4_IDX_BATCH` | On | `=0`: a prompt's QSA indexer scores one token and block at a time, not 8 tokens at once |
 | `STRATA_SYCL_GEMV_PICK` | On | `=0`: the BF16 and F32 products of several tokens on the work-group kernel, and of one token with fewer than 256 outputs too |
 | `STRATA_SYCL_MMVQ_SPLIT` | On | `=0`: a guess window's dense products keep all of its tokens in one work-group |
 | `STRATA_SYCL_DF2_ATTN_PAIR` | On | `=0`: the DFlash2 drafter's attention loads its keys once for each group of 4 heads, not once for 8 |
