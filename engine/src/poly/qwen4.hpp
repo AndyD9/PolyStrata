@@ -449,7 +449,7 @@ private:
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                    const float* r_xn = nullptr);
-#if defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
     float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream, when xn is not written (gr_no_xn())
