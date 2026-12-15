@@ -922,6 +922,52 @@ class SmallerModelSetup(unittest.TestCase):
                     M.setup_poly(a, {"ram_gb":32}, root, [])
                 download.assert_not_called()
 
+    def test_gemma4_qat_asset_prefers_model_sha256_table(self):
+        """Mac setup asset() must verify Gemma 4 QAT draft/mmproj against the QAT model's own sha256 table (#711)."""
+        from contextlib import ExitStack
+        fam = setup.FAMILIES["gemma4"]
+        model = "QAT-UD-Q4_K_XL"
+        spec = fam["models"][model]
+        draft_name = Path(spec["draft_model"]).name
+        qat_draft_pin = spec["sha256"][draft_name]
+        fam_draft_pin = fam["sha256"][draft_name]
+        self.assertNotEqual(qat_draft_pin, fam_draft_pin)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            (root / setup.model_file(fam, model, 1)).write_bytes(b"fixture")
+            (root / draft_name).write_bytes(b"fixture draft")
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            patch(M, "ROOT", new=root)
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(setup, "feed_models_setup")
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={"chip": "M4", "ram_gb": 32, "macos": "27.0", "arm64": True,
+                                               "clt": "/tools", "perf_cores": 8})
+            patch(setup, "data_folder", return_value=(root, []))
+            patch(setup, "free_gb", return_value=1000)
+            patch(setup, "pip_install")
+            patch(setup, "llama_override", return_value=root / "llama")
+            patch(M, "build_engine", return_value=root / "strata-poly")
+            patch(setup, "download", side_effect=AssertionError("model download"))
+            patch(setup, "done", return_value=True)
+            verify = patch(setup, "verify_sha256")
+            patch(setup, "check_shards")
+            patch(setup, "run")
+            patch(setup, "find_in", return_value=None)
+            patch(M.shutil, "copyfile")
+            patch(setup, "write_setup_config")
+            patch(setup, "write_run_script", return_value=root / "run.sh")
+            patch(M, "start", side_effect=AssertionError("server start"))
+            for fn in ("say", "ok", "step", "warn"):
+                patch(setup, fn)
+            rc = M.main(["--family", "gemma4", "--model", model, "--gguf-dir", str(root),
+                         "--yes", "--no-start", "--no-download-models", "--vision", "no"])
+            self.assertEqual(rc, 0)
+            draft_calls = [c.args for c in verify.call_args_list if Path(c.args[0]).name == draft_name]
+            self.assertEqual(len(draft_calls), 1, verify.call_args_list)
+            self.assertEqual(draft_calls[0][1:], qat_draft_pin)
+
     def test_missing_local_file_stops_before_build(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(M, "build_engine") as build, \
                 mock.patch.object(setup, "pip_install") as pip, mock.patch.object(setup, "download") as download:

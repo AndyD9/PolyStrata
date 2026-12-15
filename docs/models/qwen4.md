@@ -115,7 +115,11 @@ Optional helper files (all pinned and SHA-256 verified):
 - **Standalone MTP file:** `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2,006,805,984 bytes, `unsloth/Qwen4-35B-A3B-GGUF`).
 - **DFlash2 drafter:** `model.safetensors` (790,326,352 bytes) + `config.json` (2,072 bytes) from
   [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) commit
-  `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`.
+  `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`. Note: DFlash2 taps the target model's intermediate hidden states and
+  remains lossless under greedy verification across both pre- and post-2026-12-07 Unsloth shards, though acceptance
+  rate and net speedup can vary across shard revisions and small-VRAM cards compared to the updated embedded MTP
+  head; if DFlash2 acceptance drops on a given shard, switching back to embedded MTP (omitting `--draft-model`) is
+  recommended.
 
 ## GSQ-RCO builds (--family qwen4-gsq)
 

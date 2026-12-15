@@ -529,7 +529,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *S.shard_pin(fam, path.name))
+        pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
+        S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
