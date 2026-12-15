@@ -355,7 +355,10 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
 #endif
 }
 
-DenseTc::~DenseTc() { release(); }
+DenseTc::~DenseTc() {
+    kept_ = false;
+    release();
+}
 
 bool DenseTc::enabled() noexcept {
     static const bool on = [] {

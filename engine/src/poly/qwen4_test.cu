@@ -2149,7 +2149,7 @@ void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
     ck(cudaMemset(d_cnt, 0, 128 * sizeof(unsigned)), "z");
 
     for (int hc_lr : {256, 320, 512}) {
-        for (int rows : {1, 2, 4, 8}) {
+        for (int rows : {1, 2, 3, 4, 5, 7, 8}) {
             auto xn = rand_vec((size_t) rows * hc_dim, rng, 0.6f);
             float *d_xn, *d_li, *d_lo_ref, *d_lo_old, *d_lo_fast, *d_inj_ref, *d_inj_old, *d_inj_fast;
             float *d_gate, *d_mix_ref, *d_mix_old, *d_mix_fast;
@@ -2225,6 +2225,52 @@ void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
                 }
                 q4_gr_fast_override(-1);
                 ck(cudaStreamSynchronize(st), "sync");
+#if !defined(STRATA_USE_HIP)
+                if (wt == 8 && rows >= 1 && rows <= 16) {
+                    float* d_sk = nullptr;
+                    float* d_lo_mma = nullptr;
+                    float* d_inj_mma = nullptr;
+                    void* d_loq_mma = nullptr;
+                    const size_t sk_f = (size_t) rows * (size_t) hc_dim;
+                    ck(cudaMalloc(&d_sk, sk_f * 4), "m");
+                    ck(cudaMalloc(&d_lo_mma, (size_t) rows * hc_lr * 4), "m");
+                    ck(cudaMalloc(&d_inj_mma, (size_t) rows * hc * 4), "m");
+                    ck(cudaMalloc(&d_loq_mma, loq_b), "m");
+                    if (!q4_gr_down_q8_mma(dw, d_xnq, d_lo_mma, d_loq_mma, d_inj_mma, d_sk, sk_f,
+                                           hc_dim, hc_lr, hc, true, rows, st)) {
+                        std::fprintf(stderr, "FAIL q4_gr_down_q8_mma returned false (hc_lr=%d rows=%d)\n", hc_lr, rows);
+                        std::exit(1);
+                    }
+                    ck(cudaStreamSynchronize(st), "sync");
+                    std::vector<float> lm((size_t) rows * hc_lr), im((size_t) rows * hc);
+                    std::vector<float> lr0((size_t) rows * hc_lr), ir0((size_t) rows * hc);
+                    ck(cudaMemcpy(lm.data(), d_lo_mma, lm.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(im.data(), d_inj_mma, im.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(lr0.data(), d_lo_ref, lr0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(ir0.data(), d_inj_ref, ir0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                    const float dl = max_diff(lr0, lm);
+                    const float di = max_diff(ir0, im);
+                    if (dl > 5e-4f || di > 5e-4f) {
+                        std::fprintf(stderr, "FAIL q4_gr_down_q8_mma (hc_lr=%d rows=%d): lo=%.3e inj=%.3e\n",
+                                     hc_lr, rows, dl, di);
+                        for (int k = 0; k < std::min<int>(8, (int) lm.size()); ++k)
+                            std::fprintf(stderr, "  lo[%d]: ref=%.6f mma=%.6f\n", k, lr0[k], lm[k]);
+                        for (int k = 0; k < std::min<int>(8, (int) im.size()); ++k)
+                            std::fprintf(stderr, "  inj[%d]: ref=%.6f mma=%.6f\n", k, ir0[k], im[k]);
+                        std::exit(1);
+                    }
+                    std::vector<uint8_t> qm(loq_b), qr0(loq_b);
+                    ck(cudaMemcpy(qm.data(), d_loq_mma, loq_b, cudaMemcpyDeviceToHost), "c");
+                    strata::kernels::native_quantize_q8_1(d_lo_mma, d_loq_ref, hc_lr, rows, st);
+                    ck(cudaStreamSynchronize(st), "sync");
+                    ck(cudaMemcpy(qr0.data(), d_loq_ref, loq_b, cudaMemcpyDeviceToHost), "c");
+                    if (qm != qr0) {
+                        std::fprintf(stderr, "FAIL q4_gr_down_q8_mma Q8_1 mismatch (hc_lr=%d rows=%d)\n", hc_lr, rows);
+                        std::exit(1);
+                    }
+                    cudaFree(d_sk); cudaFree(d_lo_mma); cudaFree(d_inj_mma); cudaFree(d_loq_mma);
+                }
+#endif
 
                 std::vector<float> lr((size_t) rows * hc_lr), lf((size_t) rows * hc_lr);
                 std::vector<float> ir((size_t) rows * hc), ifa((size_t) rows * hc);

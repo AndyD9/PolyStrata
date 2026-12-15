@@ -443,6 +443,14 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
 void q4_gr_fast_override(int mode);
 
+/// CUDA sm_80+ Split-K INT8 Tensor Core (m16n8k32) Q8_0 GR down(+inject) + deterministic reduce + SiLU(/hc) +
+/// inline Q8_1 quantization (rows in 1..16, eliminates separate q4_gr_quant_lo_pdl launch).
+/// `splitk_scratch` must hold at least `8 * (hc_lr + hc) * rows` floats (e.g. `gr_gate_`, which is dead during down).
+/// Returns false (nothing launched) if unsupported on this GPU/geometry.
+bool q4_gr_down_q8_mma(const void* w, const void* xn_xq,
+                       float* lo, void* lo_xq, float* inject, float* splitk_scratch, size_t scratch_floats,
+                       int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
+
 // ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels (v3 & Open-Channel v4 delta_rms_match) ----
 
 /// Prepares HCWorkspaceEntry inputs for [rows, hc, n_embd]:
