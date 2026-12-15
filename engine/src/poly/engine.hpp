@@ -652,6 +652,13 @@ public:
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
     virtual int draft_block_cap() const { return opt_.window; }
+    /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
+    virtual bool can_draft_extend() const { return false; }
+    /// Extend the last Block 1 draft from `anchor2` at position `pos() + offset` into `toks`/`probs`.
+    /// Returns number of additional drafted tokens written (0 if unsupported/unavailable).
+    virtual int draft_extend(int32_t /*anchor2*/, int /*offset*/, int32_t* /*toks*/, float* /*probs*/) { return 0; }
+    /// True when DMTP drafter is active (already applies its own adaptive confidence cut inside guess_block()).
+    virtual bool is_dmtp_active() const { return false; }
     bool fused_draft_ready() const { return fused_draft_ready_; }
     virtual void finish_fused_draft() {}
     virtual void clear_fused_draft() { fused_draft_ready_ = false; }
@@ -1487,6 +1494,8 @@ protected:
     /// The routed experts' rows a call routed on the card has room for (d_): a window of a model that guesses its
     /// own block, or kSumRows.  The others keep kSumRows, whose windows past it are routed on the host as before.
     int card_rows() const;
+    /// Far-fetch / staging floor row budget (stays bounded by opt_.window * n_used_ on partial-VRAM offload).
+    int far_rows() const;
     void moe_add(int n);
     // record(): null when the card has no VRAM for the recording even after drop_recordings(); `work` has then run
     // unrecorded (run_direct()), unless `run_if_not` is false, when the caller runs it with run_direct() itself.
@@ -2132,6 +2141,7 @@ protected:
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
+    int d_picks_rows_ = 0;                                ///< allocated rows in d_picks_ / h_picks_
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);

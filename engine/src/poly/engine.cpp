@@ -4870,6 +4870,9 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     const bool is_custom_mat = false;
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+#endif
     return d;
 }
 
@@ -6877,8 +6880,8 @@ void Engine::trim_stage() {
         miss = std::max(miss, (size_t) std::min(lacks + spare, n_expert_) * (L.gu_step + L.d_bytes));
     }
     const size_t stride = (slot_max_ + 4095) / 4096 * 4096;   // ahead_stride_, set later in load()
-    // vram_ahead()'s groups, and card_rows() slots so that far_plan()'s buffer still fits (STRATA_POLY_CARD_FAR)
-    const size_t floor = (size_t) std::max((kAheadGroups + 1) * kAheadSlots, card_rows()) * stride;
+    // vram_ahead()'s groups, and far_rows() slots so that far_plan()'s buffer still fits (STRATA_POLY_CARD_FAR)
+    const size_t floor = (size_t) std::max((kAheadGroups + 1) * kAheadSlots, far_rows()) * stride;
     const size_t want = std::min(stage_bytes_, std::max(miss, floor));
     const size_t piece = stage_map_.pieces.empty() ? kArenaPiece : stage_map_.pieces.front().second;
     const size_t had = stage_map_.mapped, now = up_to(want + 256 + kTail, piece);
@@ -8517,7 +8520,13 @@ void Engine::load(const Options& o) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (DenseTc::enabled()) dense_tc_ = std::make_unique<DenseTc>();
+    if (DenseTc::enabled()) {
+        // Opt-in resident DenseTc prompt scratch (STRATA_POLY_DENSE_TC_KEEP=1) for VRAM-tight setups that see
+        // prompt scratch fallback; default OFF to preserve expert cache VRAM and match baseline prefill bits.
+        const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
+        const bool keep_on = keep && keep[0] == '1';
+        dense_tc_ = std::make_unique<DenseTc>(keep_on);
+    }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(20) << 30)) {
@@ -8757,6 +8766,9 @@ void Engine::load(const Options& o) {
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
     const char* bg = std::getenv("STRATA_BLOCK_GUESS");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->reserve(opt_.prompt_batch);   // before alloc() and the expert cache
+#endif
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
@@ -9423,8 +9435,10 @@ void Engine::alloc() {
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
-    d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
-    h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
+    const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? 16u : 0u);
+    d_picks_rows_ = (int) pick_rows;
+    d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
+    h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -9505,7 +9519,8 @@ void Engine::alloc() {
     q8_ = dmalloc(q8_bytes, "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1});
+    const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
+                                              ro_verify_supported() ? 16 : 1});
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
     h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
@@ -10940,7 +10955,7 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // The routed experts' rows a call routed on the card can have: window()'s with guesses, and step()'s, every
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
 // host and waited for the card at every layer.
-int Engine::card_rows() const {
+int Engine::far_rows() const {
     const int step_rows = (batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1);
 #if defined(STRATA_GPU_METAL)
     const int bell_rr = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
@@ -10949,14 +10964,21 @@ int Engine::card_rows() const {
     const int bell_rr = (bell_multi_ && bells()) ? std::min(bell_rows * n_used_, bell_cap_jobs_) : 0;
 #endif
 #if defined(STRATA_GPU_SYCL)
-    // On SYCL every window's experts are routed on the card, as a token's alone (card_moe()).  A window of more than
-    // four tokens (the draft block's or lookup's, up to eight with snapshots spread) went the host's way, whose
-    // experts' sums had other bits than eval()'s, so guesses changed the answer's probabilities (Qwen3.6).
     const int window_rows = opt_.window;
 #else
     const int window_rows = block_guess_ ? opt_.window : 1;
 #endif
     return std::max({kSumRows, window_rows * n_used_, step_rows * n_used_, bell_rr});
+}
+
+int Engine::card_rows() const {
+    const int base = far_rows();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (ro_verify_supported() && block_guess_) {
+        return std::max(base, std::max(opt_.window, 15) * n_used_);
+    }
+#endif
+    return base;
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -13066,6 +13088,7 @@ bool Engine::card_moe(int n) {
     if (ecard_ && !bell) return false;
 #endif
     const bool mirrored = !all_cached() && !bell;   // with the doorbell the misses are the host's, not the mirror's
+    if (mirrored && n * n_used_ > far_rows()) return false;
     const auto far_of = [&](int il, int e) -> void* {
         return layers_[(size_t) il].slot[(size_t) e] ? nullptr : (void*) mirror(il, e);
     };
@@ -15314,15 +15337,16 @@ void Engine::build_mirror() {
         // the copy's picks: experts of the mirror of that size, each once, so that no copy reads what one before it read
         constexpr int kPicks = 4;   // a call's misses, as a layer of an answer has them
         std::vector<FarFetch> fetch;
-        for (int il = 0; il < n_layer_ && (int) fetch.size() < card_rows(); ++il) {
+        const int fcap = far_rows();
+        for (int il = 0; il < n_layer_ && (int) fetch.size() < fcap; ++il) {
             const Layer& L = layers_[(size_t) il];
             for (int e = 0; L.moe && (L.gu2() + L.d_bytes + 15) / 16 * 16 == bytes && e < n_expert_ &&
-                            (int) fetch.size() < card_rows(); ++e)
+                            (int) fetch.size() < fcap; ++e)
                 if (const uint8_t* m = !L.slot[(size_t) e] ? mirror(il, e) : nullptr)
                     fetch.push_back({m, stage_ + (fetch.size() % kPicks) * ahead_stride_});
         }
         const char* cf = std::getenv("STRATA_POLY_CARD_FAR");
-        const bool fits = d_far_ && opt_.batch == 0 && (size_t) card_rows() * ahead_stride_ <= stage_narrow_;
+        const bool fits = d_far_ && opt_.batch == 0 && (size_t) fcap * ahead_stride_ <= stage_narrow_;
         const int groups = (int) fetch.size() / kPicks;
         if (fits && !cf && !prior_.empty() && groups >= 2) {
             // each group of kPicks timed on its own, after one that wakes the bus; the median
@@ -17590,7 +17614,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
-    bool replay = opt_.graphs && can_record(n) && n <= opt_.window && (windowed_ || block_pass_ || n == 1) &&
+    const bool ro_burst_graph = ro_verify_ && burst_ro_verify_;
+    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, 15) : opt_.window;
+    bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
+                  (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
@@ -17623,7 +17650,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
+    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
     // (picks_like_alone() implies the window is not on the card: card_moe(n) has neither the doorbell nor
@@ -18592,7 +18620,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     carry_in(0, R);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
+    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
     const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -21316,6 +21345,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         throw;
     }
     ro_verify_ = false;
+    if (use_ro_burst) on_trunk_done(pos_, t);
 
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
@@ -21325,8 +21355,16 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
 
-    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
     const bool use_picks = picks && d_picks_ != nullptr;
+    if (use_picks && t <= std::min(d_picks_rows_, 16) && try_bitplane_picks(h, t, d_picks_)) {
+        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+           "burst logits");
+        picks_ = true;
+        sync_st("burst slice");
+        if (on_slice) (void) on_slice(0, t);
+        return;
+    }
+    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
         if (use_picks && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {

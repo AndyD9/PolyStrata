@@ -70,6 +70,9 @@ protected:
     bool can_fuse_draft() const override;
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
+    bool can_draft_extend() const override;
+    int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
+    bool is_dmtp_active() const override { return dmtp_ != nullptr; }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
@@ -128,11 +131,23 @@ protected:
     bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }
     bool card_route_supported() const override { return true; }
-    bool router_rows_to_host(int) const override {
+    bool router_rows_to_host(int n) const override {
 #if defined(STRATA_GPU_METAL)
+        (void) n;
         if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
-#endif
         return !(whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_)));
+#else
+        if (bell_) return false;
+        if (whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_))) return false;
+#if !defined(STRATA_GPU_SYCL)
+        if (all_card_routed_ && all_cached() && !split_ && !opt_.dump && !ecard_ && !in_read_ &&
+            d_slots_ != nullptr && card_routes() && n * n_used_ <= card_rows())
+            return false;
+#else
+        (void) n;
+#endif
+        return true;
+#endif
     }
     bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
                                 int* extra_words) override;
@@ -435,6 +450,9 @@ private:
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
                              const Q4GrMoeCombine* moe_combine = nullptr);
+    bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
+                     const float* rs = nullptr, const float* w_norm = nullptr);
+    bool gr_up_fusable(const GrWeights& w, int n) const;
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -446,13 +464,16 @@ private:
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
 #endif
-    // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm
+    // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm.  r_fused (CUDA):
+    // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const float* r_xn = nullptr);
+                   const float* r_xn = nullptr, const float* r_fused = nullptr);
 #if defined(STRATA_GPU_SYCL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
-    float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream, when xn is not written (gr_no_xn())
+#endif
+#if !defined(STRATA_GPU_METAL)
+    float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream (gr_no_xn() on SYCL, gr_up_fused() on CUDA)
 #endif
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
@@ -620,6 +641,9 @@ private:
     // Device scratch
     float *gr_xn_ = nullptr, *gr_lo_inj_ = nullptr, *gr_lo_ = nullptr, *gr_gate_ = nullptr;
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr, *gr_inj_def_ = nullptr, *d_def_ = nullptr;
+    uint16_t* gr_lob_ = nullptr;
+    uint16_t* gr_wup_ = nullptr;
+    float *gr_one_rs_ = nullptr, *gr_one_w_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
@@ -849,7 +873,8 @@ private:
     float* qsa_ro_kraw_ = nullptr;
     int qsa_ro_count_ = 0;
 #endif
-    bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
+    bool bells_on_ = false;
+    bool all_card_routed_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;
 
 #if defined(STRATA_GPU_METAL)

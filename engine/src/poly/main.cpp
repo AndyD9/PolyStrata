@@ -1180,22 +1180,47 @@ struct Session {
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
             const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
-            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(63, burst_max) : most;
             int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
-                (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
-            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 48}));
+                (size_t) std::max({most, aimd_cap, 16, (int) strata::spec::DraftPolicy::kMaxT}));
+            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 64}));
             int32_t sam2_buf[8] = {};
             int32_t* const w = w_buf.data();
-            int32_t d[strata::spec::DraftPolicy::kMaxT];
-            float dp[strata::spec::DraftPolicy::kMaxT];
+            constexpr int kMaxDraftArr = strata::spec::DraftPolicy::kMaxT > 16 ? strata::spec::DraftPolicy::kMaxT : 16;
+            int32_t d[kMaxDraftArr];
+            float dp[kMaxDraftArr];
             strata::poly::PolyTreeSpec pruned_tree{};
             strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
-            const bool use_dcut = engine.guesses_at_once() && !use_leviathan && Guesses::dcut_enabled();
+            const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
+                                  Guesses::dcut_enabled();
+            static const bool chain_cascade_on = [] {
+                const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
+                return !(v != nullptr && v[0] == '0');
+            }();
+            static const float chain_thresh_env = [] {
+                const char* v = std::getenv("STRATA_POLY_CHAIN_THRESH");
+                if (!v || !*v) return -1.0f;
+                return (float) std::atof(v);
+            }();
+            const bool all_cached_now = engine.total_experts() > 0 && engine.cached_experts() >= engine.total_experts();
+            const float cache_frac_now = engine.total_experts() > 0
+                                             ? (float) engine.cached_experts() / (float) engine.total_experts()
+                                             : 1.0f;
+            // Online EMA latency tracker for 8-row window() vs 9..15-row RO burst_window() and Block 2 draft.
+            double ema_win8_ms = all_cached_now ? 8.5 : 32.0;
+            double ema_burst15_ms = all_cached_now ? 12.0 : 40.0;
+            double ema_chain_draft_ms = 1.5;
+            double ema_blk2_cal = 0.85;
+            double ema_win8_tps = 0.0;
+            double ema_chain_tps = 0.0;
+            int chain_rounds = 0;
+            const float def_chain_thresh = all_cached_now ? 0.05f : (cache_frac_now >= 0.35f ? 0.10f : 0.20f);
+            float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
             const int mtp_cum_env = Guesses::mtp_cum_env();
             const bool use_mtp_cum =
                 !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
@@ -1292,14 +1317,17 @@ struct Session {
                 if (omni_tree_on && most > 1 && room) {
                     const int max_sam = std::max(most - 1, aimd_cap - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
-                    // Omni-Tree v2: high-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition).
-                    // Require >=2 full-window streaks when MEGA_GRAPH is active so short coincidental copies stay
-                    // inside captured CUDA Graphs, then ramp 15 (zero-replay RO) -> 32 -> 48 on real copy blocks.
+                    // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
+                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10),
+                    // or ramp 15 -> 31 -> 63 on verified copy streaks (100% lossless greedy equivalence).
                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
-                    if (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most && engine.can_burst_window()) {
+                    const bool instant_sam15 = (sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15);
+                    const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
+                    if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
+                        eff_burst_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                        const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
+                        const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
                         if (burst_want > most) {
                             const int bt = burst_want;
                             w[0] = t;
@@ -1352,7 +1380,9 @@ struct Session {
                             r.guessed_right += right + (more ? 0 : 1);
                             if (right == bt - 1 && more) {
                                 ++sam_streak;
-                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? std::max(bt, aimd_win) * 2 : aimd_win + 16);
+                                // Tile-aligned ramp: 15 -> 31 -> 63
+                                const int next_w = bt < 31 ? 31 : 63;
+                                aimd_win = std::min(aimd_cap, std::max(aimd_win, next_w));
                             } else if (right >= most) {
                                 // Partial RO burst still accepted > most tokens: keep streak alive at modest cap
                                 aimd_win = std::max(std::min(15, aimd_cap), std::min(aimd_win, right + 4));
@@ -1423,7 +1453,20 @@ struct Session {
                             dctx.clear();
                         }
                     }
-                    if (use_dcut && max_d > 0) {
+                    if (engine.is_dmtp_active() && !use_leviathan && max_d > 0) {
+                        // DMTP already applies its own adaptive confidence cut inside Qwen4::guess_block();
+                        // skip Guesses::dcut / takes() to eliminate double-cutting.
+                        const Clock::time_point asked_at = Clock::now();
+                        d[0] = engine.draft(t, 0, &dp[0]);
+                        ++drafts_called;
+                        const int avail = std::min(max_d, engine.block_drafts());
+                        for (int i = 1; i < avail; ++i) {
+                            d[i] = engine.block_token(i);
+                            dp[i] = engine.block_prob(i);
+                        }
+                        n_d = avail;
+                        (void) asked_at;
+                    } else if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
                         if (use_prefetched) {
@@ -1653,6 +1696,154 @@ struct Session {
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
                 }
+                // Tier 2 (Zero-Cost DFlash2 + SAM-Tail -> M<=15) & Tier 3 (2-Block Chained DFlash2 -> M<=15):
+                // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
+                // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
+                // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
+                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                    s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
+                    engine.max_burst_window() >= 15) {
+                    const int64_t ctx_room = engine.max_context() - draft_pos;
+                    const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                    const int ext_cap = (int) std::min<int64_t>({15, ctx_room, tok_room});
+                    if (ext_cap > most) {
+                        const int n_blk1 = use.t - 1;
+                        int ext_total = n_blk1;
+                        bool did_chain = false;
+                        // Tier 2: zero-cost SAM tail continuation right after Block 1's neural drafts [d[0..6]]
+                        if (omni_tree_on) {
+                            int32_t tail_buf[8] = {};
+                            int tail_match = 0;
+                            const int tail_k = sam.propose_after(d, n_blk1, ext_cap - 1 - n_blk1, tail_buf, &tail_match);
+                            if (tail_match >= 4 && tail_k >= 2) {
+                                for (int i = 0; i < tail_k; ++i) {
+                                    d[n_blk1 + i] = tail_buf[i];
+                                    dp[n_blk1 + i] = 0.92f;
+                                }
+                                ext_total = n_blk1 + tail_k;
+                            }
+                        }
+                        // Tier 3: 2-Block Self-Speculative Chained DFlash2 (B=8 -> B=15, 70 KB spec_kv scratch).
+                        // Require >=22% VRAM expert cache on offload GPUs so heavy RAM-offload quants (e.g., Q4_K_XL
+                        // on 8 GB VRAM) do not pay extra cold-expert CPU misses on rejected Block-2 tokens.
+                        if (ext_total < ext_cap - 2 && engine.can_draft_extend() && n_blk1 == 7 && ext_cap >= 11 &&
+                            (all_cached_now || cache_frac_now >= 0.22f || chain_thresh_env >= 0.0f)) {
+                            float prod_p = 1.0f;
+                            float sum_p = 0.0f;
+                            for (int i = 0; i < n_blk1; ++i) {
+                                prod_p *= std::clamp(dp[i], 0.0f, 1.0f);
+                                sum_p += dp[i];
+                            }
+                            const float avg_p = sum_p / (float) n_blk1;
+                            const bool conf_ok = (prod_p >= chain_prod_thresh) ||
+                                                 (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.72f && dp[n_blk1 - 1] >= 0.45f) ||
+                                                 (all_cached_now && avg_p >= 0.80f && dp[n_blk1 - 1] >= 0.65f);
+                            if (conf_ok) {
+                                int32_t d2[8] = {};
+                                float dp2[8] = {};
+                                const Clock::time_point ct0 = Clock::now();
+                                const int got2 = engine.draft_extend(d[n_blk1 - 1], n_blk1, d2, dp2);
+                                const double cms = ms_since(ct0);
+                                if (got2 > 0) {
+                                    ema_chain_draft_ms = 0.85 * ema_chain_draft_ms + 0.15 * cms;
+                                    const int avail2 = std::min(got2, ext_cap - 1 - n_blk1);
+                                    for (int i = 0; i < avail2; ++i) {
+                                        d[n_blk1 + i] = d2[i];
+                                        dp[n_blk1 + i] = dp2[i];
+                                    }
+                                    // Pick optimal quantized M in {most, 12, 15} (<=2 CUDA Graph sizes -> zero capture thrash!)
+                                    double p_reach = 1.0;
+                                    double e_acc = 1.0;
+                                    for (int i = 0; i < n_blk1; ++i) {
+                                        p_reach *= std::clamp((double) dp[i], 0.0, 0.995);
+                                        e_acc += p_reach;
+                                    }
+                                    int best_m = most;
+                                    double best_rate = e_acc / std::max(0.5, ema_win8_ms);
+                                    const int max_m = 1 + n_blk1 + avail2;
+                                    for (int j = 0; j < avail2; ++j) {
+                                        const int m_cand = most + 1 + j;
+                                        p_reach *= std::clamp((double) dp[n_blk1 + j] * ema_blk2_cal, 0.0, 0.995);
+                                        e_acc += p_reach;
+                                        if (m_cand != 12 && m_cand != max_m) continue;
+                                        const double frac = (double) (m_cand - most) / 7.0;
+                                        const double est_ms = ema_win8_ms + frac * std::max(0.5, ema_burst15_ms - ema_win8_ms);
+                                        const double rate = e_acc / std::max(0.5, est_ms);
+                                        if (rate > best_rate) {
+                                            best_rate = rate;
+                                            best_m = m_cand;
+                                        }
+                                    }
+                                    if (best_m > most) {
+                                        ext_total = best_m - 1;
+                                        did_chain = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ext_total > n_blk1) {
+                            const int bt = 1 + ext_total;
+                            w[0] = t;
+                            std::copy(d, d + ext_total, w + 1);
+                            prefetched_draft = false;
+                            engine.clear_fused_draft();
+                            strata::poly::dflash2_draw_context().clear();
+                            int right = 0;
+                            bool more = true;
+                            int32_t next_t = t;
+                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                                for (int j = 0; j < m; ++j) {
+                                    const int idx = off + j;
+                                    if (idx < bt - 1) {
+                                        next_t = engine.picked(j);
+                                        if (next_t == w[idx + 1]) {
+                                            more = show(next_t, /*flush=*/false);
+                                            if (!more) return false;
+                                            ++right;
+                                        } else {
+                                            return false;
+                                        }
+                                    } else {
+                                        next_t = engine.picked(j);
+                                    }
+                                }
+                                return true;
+                            });
+                            t = next_t;
+                            engine.burst_keep(right + 1);
+                            kept.read(w, right + 1);
+                            flush_tokens();
+                            const double rms = ms_since(round);
+                            if (!engine.took_record()) {
+                                const double frac = std::max(0.2, (double) (bt - most) / 7.0);
+                                const double implied15 = ema_win8_ms + (rms - ema_win8_ms) / frac;
+                                if (implied15 > 0.5 && implied15 < 500.0)
+                                    ema_burst15_ms = 0.85 * ema_burst15_ms + 0.15 * implied15;
+                                if (did_chain) {
+                                    const double round_tps = (double) (right + 1) * 1000.0 / std::max(0.5, rms);
+                                    ema_chain_tps = chain_rounds == 0 ? round_tps : (0.85 * ema_chain_tps + 0.15 * round_tps);
+                                    ++chain_rounds;
+                                    if (right >= n_blk1) {
+                                        const int b2_acc = right - n_blk1;
+                                        const double obs_cal = (double) (b2_acc + 1) / (double) (bt - most + 1);
+                                        ema_blk2_cal = std::clamp(0.85 * ema_blk2_cal + 0.15 * (0.55 + 0.55 * obs_cal), 0.50, 0.98);
+                                    }
+                                    if (chain_thresh_env < 0.0f && chain_rounds >= 4 && ema_win8_tps > 0.0) {
+                                        if (ema_chain_tps < ema_win8_tps * 0.96)
+                                            chain_prod_thresh = std::min(0.85f, chain_prod_thresh + 0.04f);
+                                        else if (ema_chain_tps > ema_win8_tps * 1.06)
+                                            chain_prod_thresh = std::max(all_cached_now ? 0.03f : 0.06f, chain_prod_thresh - 0.02f);
+                                    }
+                                }
+                            }
+                            r.guessed += bt - 1;
+                            r.guessed_right += right + (more ? 0 : 1);
+                            if (use_dcut && dcut_sent > 0) guesses.observe_block(n_blk1, std::min(right, n_blk1));
+                            if (!more) break;
+                            continue;
+                        }
+                    }
+                }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
                 if (card_picks) {
@@ -1775,14 +1966,21 @@ struct Session {
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
+                const double win_round_ms = ms_since(round);
+                const bool win_recorded = engine.took_record();
+                if (!win_recorded && !use.lookup && use.t == most && most >= 8) {
+                    ema_win8_ms = 0.85 * ema_win8_ms + 0.15 * win_round_ms;
+                    const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
+                    ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
+                }
                 policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready()));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
                         aimd_win = (aimd_win <= most)
                                        ? std::min(15, aimd_cap)
-                                       : std::min(aimd_cap, aimd_win < 32 ? 32 : aimd_win + 16);
+                                       : std::min(aimd_cap, aimd_win < 31 ? 31 : 63);
                     } else if (sam_match >= 6 && right < most - 1) {
                         sam_streak = 0;
                         aimd_win = std::max(most, aimd_win / 2);
@@ -3084,7 +3282,15 @@ int serve(Session& ss) {
                     if (ask) {
                         const int max_d = most - 1;
                         int n_d = 0;
-                        if (use_dcut && max_d > 0) {
+                        if (engine.is_dmtp_active() && max_d > 0) {
+                            d[0] = engine.draft(sl.next, 0, &dp[0]);
+                            const int avail = std::min(max_d, engine.block_drafts());
+                            for (int i = 1; i < avail; ++i) {
+                                d[i] = engine.block_token(i);
+                                dp[i] = engine.block_prob(i);
+                            }
+                            n_d = avail;
+                        } else if (use_dcut && max_d > 0) {
                             double ask_ms = 0.0;
                             int avail = 0;
                             if (have_prefetched && solo_df2.guesses.has_ask_ms()) {

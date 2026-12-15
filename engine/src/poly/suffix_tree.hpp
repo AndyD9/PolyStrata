@@ -167,6 +167,42 @@ public:
         return k1;
     }
 
+    /// Zero-cost read-only suffix continuation AFTER a speculative neural draft `extra[0..n_extra-1]`.
+    /// Walks the existing SAM states without mutating the automaton (< 1 us) and proposes up to `max_k`
+    /// historical continuation tokens following the longest earlier match ending with `extra`.
+    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                      int* out_match_len = nullptr) const noexcept {
+        if (out_match_len) *out_match_len = 0;
+        if (!extra || n_extra <= 0 || !out || max_k <= 0 || tokens_.empty()) return 0;
+        int st = cur_;
+        int len = states_[static_cast<size_t>(cur_)].len;
+        for (int i = 0; i < n_extra; ++i) {
+            const int32_t c = extra[i];
+            while (st > 0 && find_edge(st, c) < 0) {
+                st = states_[static_cast<size_t>(st)].link;
+                len = states_[static_cast<size_t>(st)].len;
+            }
+            const int nxt = find_edge(st, c);
+            if (nxt >= 0) {
+                st = nxt;
+                ++len;
+            } else {
+                st = 0;
+                len = 0;
+            }
+        }
+        if (len < 3 || st <= 0) return 0;
+        const int total = static_cast<int>(tokens_.size());
+        const int pos = states_[static_cast<size_t>(st)].last_pos;
+        const int start = pos + 1;
+        if (pos < 0 || start >= total - 1) return 0;
+        const int avail = std::min(max_k, (total - 1) - start);
+        if (avail <= 0) return 0;
+        for (int i = 0; i < avail; ++i) out[i] = tokens_[static_cast<size_t>(start + i)];
+        if (out_match_len) *out_match_len = len;
+        return avail;
+    }
+
     /// Rewind/sync automaton if tokens were rolled back or sequence reset.
     void sync_to(const int32_t* seq, int n) {
         if (!seq || n <= 0) {

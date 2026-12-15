@@ -15,6 +15,7 @@
 #include "hc_fp8.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #endif
 #include "runtime.hpp"
 #include "vram_physical.hpp"
@@ -54,6 +55,19 @@
 #endif
 
 namespace strata::poly {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+namespace {
+// Opt-in fused BF16 TC HC up projection + gate mean for prompt batches (n >= kStageRows; STRATA_POLY_HC_UP_FUSED=1).
+// Default OFF because sm_89/sm_120 FP8/MXFP8 cuBLASLt prefill is faster on Qwen4; useful on Ampere sm_80/sm_86.
+bool hc_up_fused_switch() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_POLY_HC_UP_FUSED");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+}  // namespace
+#endif
 namespace {
 #if defined(STRATA_GPU_SYCL)
 // layer_tail()'s deferred FFN residual write for a prompt batch (on unless STRATA_SYCL_Q4_DEFER_GR=0)
@@ -2308,6 +2322,16 @@ void Qwen4::alloc_caches() {
         }
     }
     if (hc_fp8_active()) {
+#if !defined(STRATA_USE_HIP)
+        if (hc_up_fused_switch()) {
+            const size_t rows1 = (size_t) rows_ * (size_t) hc_, w1 = (size_t) hc_dim_;
+            std::vector<float> ones(std::max(rows1, w1), 1.0f);
+            gr_one_rs_ = (float*) dmalloc(rows1 * sizeof(float), "GR fused up: ones");
+            gr_one_w_ = (float*) dmalloc(w1 * sizeof(float), "GR fused up: ones");
+            h2d(gr_one_rs_, ones.data(), rows1 * sizeof(float));
+            h2d(gr_one_w_, ones.data(), w1 * sizeof(float));
+        }
+#endif
         const size_t pb = hc_fp8::decode_part_bytes(hc_fp8::kMaxDecodeRows, hc_lr_, hc_);
         const size_t cb = hc_fp8::decode_cnt_bytes(hc_lr_, hc_);
         hc_fp8_part_ = (float*) dmalloc(pb, "HC FP8 split-K scratch");
@@ -2321,7 +2345,7 @@ void Qwen4::alloc_caches() {
 #endif
 #endif
     if (hc_lr_ % 32 == 0)
-        gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
+        gr_lo_q8_ = dmalloc(16 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
 #if defined(STRATA_GPU_METAL)
     if (draft_ && metal_mtp_chain_enabled()) {
         d_mtp_tok_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP chain tokens");
@@ -2384,6 +2408,13 @@ void Qwen4::assign_scratch() {
 #endif
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (hc_up_fused_switch()) {
+        gr_inv_ = fbuf(n * (size_t) hc_);
+        gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
+        gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
+    }
+#endif
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
     gr_inj_ffn_ = fbuf(n * (size_t) hc_);
     if (opt_.defer_rank >= 0) {
@@ -2748,7 +2779,7 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 // ---- Fused Gated Residual ----
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                      const float* r_xn) {
+                      const float* r_xn, const float* r_fused) {
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
         return mat_uses_q8_1(d, n);
@@ -2773,38 +2804,61 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 #if defined(STRATA_GPU_METAL)
         opt_.metal_optimize && (n >= 1 && n <= 8);
 #else
-        (n >= 1 && n <= 8 && gr_q8_cnt_ != nullptr);
+        (n >= 1 && n <= (r_fused ? kStageRows - 1 : 16) && gr_q8_cnt_ != nullptr);
 #endif
     if (try_down) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
-        if (w.down_inject.p && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
-            down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
-                                              q_first ? q8_ : nullptr, gr_xn_,
-                                              gr_lo_, dst_lo_q8, out_inj, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, true, n, st_);
-            if (down_done) lo_xq_buf = dst_lo_q8;
-        } else if (!w.down_inject.p && w.down.p && !w.inject.p && w.down.scale == 1.0f && (!q_up || dst_lo_q8)) {
-            down_done = q4_gr_down_silu_quant((int) w.down.type, w.down.p,
-                                              q_first ? q8_ : nullptr, gr_xn_,
-                                              gr_lo_, dst_lo_q8, nullptr, gr_q8_cnt_,
-                                              hc_dim_, hc_lr_, hc_, false, n, st_);
-            if (down_done) lo_xq_buf = dst_lo_q8;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // Use split-K INT8 MMA for M=9..15 burst verify where q4_gr_down_silu_quant (n<=8) cannot run,
+        // keeping n<=8 and n=16 (--batch 8 + MTP) bit-exact with the existing DP4A path.
+        static const bool mma_all_rows = [] {
+            const char* v = std::getenv("STRATA_POLY_GR_DOWN_MMA");
+            return v && v[0] == '1';
+        }();
+        if (((n > 8 && n < kStageRows) || (mma_all_rows && n >= 3)) && q_first && gr_gate_ != nullptr &&
+            (!q_up || dst_lo_q8)) {
+            const size_t gate_floats = (size_t) n * (size_t) hc_dim_;
+            if (w.down_inject.p && w.down_inject.type == 8u && w.down_inject.scale == 1.0f) {
+                down_done = q4_gr_down_q8_mma(w.down_inject.p, q8_, gr_lo_, dst_lo_q8, out_inj,
+                                              gr_gate_, gate_floats, hc_dim_, hc_lr_, hc_, true, n, st_);
+                if (down_done) lo_xq_buf = dst_lo_q8;
+            } else if (!w.down_inject.p && w.down.p && !w.inject.p && w.down.type == 8u && w.down.scale == 1.0f) {
+                down_done = q4_gr_down_q8_mma(w.down.p, q8_, gr_lo_, dst_lo_q8, nullptr,
+                                              gr_gate_, gate_floats, hc_dim_, hc_lr_, hc_, false, n, st_);
+                if (down_done) lo_xq_buf = dst_lo_q8;
+            }
+        }
+#endif
+        if (!down_done && n <= 8) {
+            if (w.down_inject.p && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
+                down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
+                                                  q_first ? q8_ : nullptr, gr_xn_,
+                                                  gr_lo_, dst_lo_q8, out_inj, gr_q8_cnt_,
+                                                  hc_dim_, hc_lr_, hc_, true, n, st_);
+                if (down_done) lo_xq_buf = dst_lo_q8;
+            } else if (!w.down_inject.p && w.down.p && !w.inject.p && w.down.scale == 1.0f && (!q_up || dst_lo_q8)) {
+                down_done = q4_gr_down_silu_quant((int) w.down.type, w.down.p,
+                                                  q_first ? q8_ : nullptr, gr_xn_,
+                                                  gr_lo_, dst_lo_q8, nullptr, gr_q8_cnt_,
+                                                  hc_dim_, hc_lr_, hc_, false, n, st_);
+                if (down_done) lo_xq_buf = dst_lo_q8;
+            }
         }
     }
     if (!down_done) {
         if (w.down_inject.p) {
             lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
-            q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_);
+            q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         } else {
             lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
             if (w.inject.p && out_inj)
                 lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
-            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_);
+            q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         }
     }
 
 #if !defined(STRATA_GPU_METAL)
-    if (n >= 1 && n <= 8 && w.up.p && w.up.scale == 1.0f &&
+    if (n >= 1 && n <= (r_fused ? kStageRows - 1 : 16) && w.up.p && w.up.scale == 1.0f &&
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
                                  n_embd_, hc_, hc_lr_, n, st_)) {
         return;
@@ -2816,6 +2870,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #endif
+    if (r_fused && gr_up_fused(w, r_fused, out_mixed, out_xq, n)) return;
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
 #if defined(STRATA_GPU_SYCL)
     if (r_xn) {
@@ -2826,6 +2881,29 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     (void) r_xn;
 #endif
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+}
+
+bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p &&
+           w.up.p && w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+           strata::kernels::dequant_bf16_supported((int) w.up.type);
+#else
+    (void) w; (void) n;
+    return false;
+#endif
+}
+
+bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n, const float* rs,
+                        const float* w_norm) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
+    return q4_gr_up_mean_tc(gr_lob_, gr_wup_, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm), out_mixed, out_xq, n,
+                            n_embd_, hc_, hc_lr_, st_);
+#else
+    (void) w; (void) r; (void) out_mixed; (void) out_xq; (void) n; (void) rs; (void) w_norm;
+    return false;
+#endif
 }
 
 bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
@@ -2905,9 +2983,10 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
     hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_);
     const bool q_up = mat_uses_q8_1(w.up, n) && (hc_lr_ % 32 == 0);
     void* lo_xq = q_up ? q8_ : nullptr;
+    const bool up_fused = gr_one_rs_ && gr_up_fusable(w, n);
     if (has_merged) {
         hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_inj_, hc_dim_, hc_lr_ + hc_, n, st_);
-        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_);
+        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
     } else {
         hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_, hc_dim_, hc_lr_, n, st_);
         if (w.inject.p && out_inj) {
@@ -2917,8 +2996,9 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
                 lin(w.inject, gr_xn_, out_inj, n, nullptr);
             }
         }
-        q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_);
+        q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
     }
+    if (up_fused && gr_up_fused(w, gr_xn_, out_mixed, out_xq, n, gr_one_rs_, gr_one_w_)) return true;
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
     return true;
@@ -2961,6 +3041,15 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         q4_gr_norm_half(r_in, fp(w.norm), gr_xn_, mqx_, n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
         hold_x(gr_xn_, hc_dim_, n, ht);
         gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_in : nullptr);
+        return;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (gr_up_fusable(w, n)) {
+        float* r = const_cast<float*>(r_in);
+        q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                            rms_eps_, st_);
+        gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
         return;
     }
 #endif
@@ -3015,6 +3104,14 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                               no_xn ? gr_inv_ : nullptr);
         hold_x(gr_xn_, hc_dim_, n, ht);
         gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr);
+        return;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (gr_up_fusable(w, n)) {
+        q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
+                            hc_, n, rms_eps_, st_);
+        gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r_io);
         return;
     }
 #endif
@@ -3557,6 +3654,16 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+    all_card_routed_ = true;
+    for (int il = lo_; il < hi_; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
+                      !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+                      !kernels::native_mmvq_ids_supported((int) L.d_type))) {
+            all_card_routed_ = false;
+            break;
+        }
+    }
     fdec_xor_warmup(device_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
@@ -6364,15 +6471,15 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         const int slot = allow_df2_tap ? df2_tap_slot_[(size_t) il] : -1;
         if (slot >= 0) {
             const int nt = df2_->n_taps();
-            if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                 float* dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
                 // Pillar 4A: all 5 block-input taps [20,24,28,32,36] are complete at Layer 36.
                 // Signal ev_df2_tap_ here (as an external graph event node when capturing) so Stream 2
                 // early_commit overlaps completely with Layer 36-39 + LM head (~1.6 ms window).
-                if (slot == nt - 1 && !halves_ && df2_early_commit_ && !df2_in_replay_ && !df2_ring_dirty_ &&
-                    !tree_verify_ && !split_ && df2_row_off_ == 0) {
+                if (slot == nt - 1 && n <= DFlash2Drafter::kLandingRows && !halves_ && df2_early_commit_ &&
+                    !df2_in_replay_ && !df2_ring_dirty_ && !tree_verify_ && !split_ && df2_row_off_ == 0) {
                     const unsigned ev_flags = recording_ ? cudaEventRecordExternal : cudaEventRecordDefault;
                     ck(cudaEventRecordWithFlags((cudaEvent_t) ev_df2_tap_, cs(st_), ev_flags), "ev_df2_tap l36");
                     df2_l36_ev_ready_ = true;
@@ -6496,6 +6603,28 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         gr_deferred_write_ = true;
         return;
     }
+#elif !defined(STRATA_USE_HIP)
+    // Defer FFN residual write into next layer's hc_attn gr_read_after_write (bitwise identical to q4_gr_write +
+    // q4_gr_norm, eliminates 39 q4_gr_write launches and 39 full r_ HBM round-trips per pass on both decode & prefill).
+    static const bool cuda_defer_gr = [] {
+        const char* v = std::getenv("STRATA_POLY_DEFER_GR");
+        return !(v && v[0] == '0');
+    }();
+    if (cuda_defer_gr && !moe_left_ && !loop_on() && !opt_.dump && il + 1 < hi_ &&
+        !blocks_[(size_t) (il + 1)].has_ple &&
+        !strata::kernels::cvec().covers(il) &&
+        !(opt_.defer_rank >= 0 && n <= kStageRows && gr_inj_def_ && can_defer_step(il)) &&
+        !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+          df2_tap_slot_[(size_t) il] >= 0)) {
+        const bool seq_layers = (whole_rec_ && !whole_chunk_end_) ||
+                                (!recording_ && !halves_ && !in_co_read_ &&
+                                 (!in_read_ || all_cached() || calls_.size() <= 1) &&
+                                 (n >= kStageRows || !opt_.graphs));
+        if (seq_layers) {
+            gr_deferred_write_ = true;
+            return;
+        }
+    }
 #endif
     if (std::exchange(moe_left_, false)) {
         float* tap_dst = nullptr;
@@ -6505,7 +6634,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         if (allow_df2_tap && !loop_cd_here && df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
             il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
-            if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                 const int nt = df2_->n_taps();
                 tap_dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 tap_stride = (int64_t) nt * n_embd_;
@@ -6557,7 +6686,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
             const int nt = df2_->n_taps();
-            if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                 float* dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 DFlash2Drafter::tap_hc_mean(r_, dst, (int64_t) nt * n_embd_, n_embd_, hc_, n, st_);
             } else if (!recording_) {
@@ -6846,7 +6975,7 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         dmtp_win_n_ = n;
     }
     if (!df2_ || !df2_early_commit_ || win_tree_verify_ || in_read_ || df2_in_replay_ || df2_ring_dirty_ || n < 1 ||
-        n > DFlash2Drafter::kMaxRows) {
+        n > DFlash2Drafter::kLandingRows) {
         df2_l36_ev_ready_ = false;
         return;
     }
@@ -7616,9 +7745,17 @@ void Qwen4::guess_block(int32_t token) {
     if (df2_pending_n_ > 0) {
         if (df2_pending_pos0_ + df2_pending_n_ == pos_) {
             ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
-            n_new = df2_pending_n_;
-            pos0 = df2_pending_pos0_;
-            taps = df2_->landing();
+            if (df2_pending_n_ <= DFlash2Drafter::kMaxRows) {
+                n_new = df2_pending_n_;
+                pos0 = df2_pending_pos0_;
+                taps = df2_->landing();
+            } else {
+                // M = 9..15 RO burst verify kept all taps GPU-resident in landing_[0..kLandingRows-1]:
+                // commit in one batched GPU context pass (zero D2H/H2D bounce), then run exec[0] graph.
+                std::string cerr;
+                if (!df2_->context_async(df2_->landing(), df2_pending_n_, df2_pending_pos0_, cerr))
+                    throw std::runtime_error("DFlash2 landing batch context failed: " + cerr);
+            }
         }
         df2_pending_n_ = 0;
     }
@@ -7633,6 +7770,23 @@ void Qwen4::guess_block(int32_t token) {
         h_block_[i].prob = probs[i];
     }
     block_n_ = nd;
+}
+
+bool Qwen4::can_draft_extend() const {
+    return df2_ != nullptr && !dmtp_ && df2_->chain_supported() && !next_ && !split_ && opt_.batch == 0 &&
+           ro_verify_supported() && can_burst_window() && dflash2_draw_context().temperature <= 0.0f;
+}
+
+int Qwen4::draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) {
+    if (!can_draft_extend() || !toks || !probs) return 0;
+    const int B = df2_->block_size();
+    if (offset != B - 1 || df2_->max_drafts() != B - 1) return 0;
+    const int64_t pos_blk2 = pos_ + (int64_t) offset;
+    if (pos_blk2 + B > opt_.max_context) return 0;
+    if (!df2_->config().use_sliding_window && pos_blk2 + B > DFlash2Drafter::kRing) return 0;
+    std::string err;
+    if (!df2_->draft_chain(pos_blk2, anchor2, toks, probs, err)) return 0;
+    return B - 1;
 }
 
 void Qwen4::output_rows(int first, int rows, float* h) {
