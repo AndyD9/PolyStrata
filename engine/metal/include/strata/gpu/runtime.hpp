@@ -58,6 +58,8 @@ struct Caps {
 };
 inline Caps caps() { return Caps{}; }
 void* host_view(const void* device_pointer);
+/// GPU address of a live pinned host range on UMA, or nullptr for the copy path.
+void* metal_host_ptr(void* host, size_t bytes);
 
 Error get_last_error();
 Error peek_last_error();

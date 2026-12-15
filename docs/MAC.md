@@ -645,3 +645,29 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
   to a base `--expert-profile` file and blend it with a chosen weight, use
   `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a new file while the
   server is stopped).
+
+### Automatic Metal tuning for `strata-poly`
+
+At startup, the engine reports the GPU family, core count and memory. It uses the core count to choose
+how much work to give each group of GPU threads. `STRATA_METAL_AUTOTUNE` defaults to `1`. Set it to `0`
+to turn off automatic feature selection. Individual settings take priority. The existing Apple10
+prompt batch of 4096 on Macs with at least 64 GiB of RAM keeps its own rules.
+
+- `STRATA_METAL_SERVE_WARMUP` follows autotune. Set it to `0` to skip the one-token graph warmup before serving.
+- With `--metal-optimize` and autotune, `STRATA_METAL_ZERO_COPY_RES` lets the GPU work directly on pinned
+  residual rows during long prompts. The engine copies the rows if it cannot map them.
+- `STRATA_METAL_MUL_AT` groups cached experts even when their slots are apart. It follows optimized autotune.
+  `STRATA_METAL_DEDUP_256` allows up to 256 expert picks per group on Apple10 or, with autotune, on GPUs with
+  at least 16 cores. Set it to `0` for 64 picks.
+- `STRATA_METAL_PREFILL_FUSE` follows autotune. It sets the defaults for `STRATA_METAL_MM_16X32` on short
+  matrix products and `STRATA_METAL_GEMM_AUTO_TILE` on Apple10. `STRATA_METAL_GEMM64` selects Apple10
+  dense tiles when automatic tile selection does not apply. It follows autotune.
+- `STRATA_METAL_IQ3S_K1` follows autotune for IQ3_S and IQ2_XXS experts. On Apple10, autotune also enables
+  `STRATA_METAL_IQ3_MMA` and `STRATA_METAL_Q8_KS4` for supported IQ3 and Q8_0 products.
+- On Apple10, `STRATA_METAL_MULR16=1` uses 16 rows for selected large Q8_0 and Q6_K matrices. This is the
+  autotuned default. Use `0` for eight rows or `all` to test every supported shape.
+- On Apple10, `STRATA_METAL_SMALL_N_MMVQ` selects vector products for small outputs during batched steps.
+  With autotune the output limit is 4096. Set it to `0` to disable it or supply a limit from 256 to 16384.
+- `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
+  and the buffers fit. This option is off by default.
+- For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.

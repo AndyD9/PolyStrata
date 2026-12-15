@@ -395,7 +395,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 29;
+constexpr uint32_t kPolyEngineAbiRev = 30;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -748,6 +748,10 @@ public:
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
     /// is given back.
     void trim();
+#if defined(STRATA_GPU_METAL)
+    /// Prime one-token serve graphs before accepting requests.
+    void warmup_serve_graphs();
+#endif
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
@@ -2515,7 +2519,13 @@ protected:
     // turns it off).  The int8 products only, whose rows do not depend on the launch: the same numbers in fewer
     // launches.
     bool expert_tiles_ = false;
-    bool metal_mul_at_ = false;                   ///< opt-in Metal Mmq::mul_at() cached-expert tile collapse (STRATA_METAL_MUL_AT=1)
+    bool metal_mul_at_ = false;   ///< collapse non-contiguous cached slots into one launch per class
+#if defined(STRATA_GPU_METAL)
+    bool metal_zero_copy_res_ = false;
+    size_t q8_bytes_ = 0;
+    bool metal_step_moe_card() const;
+    void pool_drain();
+#endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
     std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
     std::vector<uint8_t> sent_;
