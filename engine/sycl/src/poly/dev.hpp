@@ -59,11 +59,11 @@ inline float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += shfl_xor(x, o);
     return x;
 }
-// warp_sum() of P values (P = 1, 2, 4 or 8) at once, each the bits its own warp_sum() call gives: a reduce-scatter whose
+// warp_sum() of P values (P a power of two up to 32) at once, each the bits its own warp_sum() call gives: a reduce-scatter whose
 // additions are warp_sum()'s own (at each of the first log2(P) levels a lane keeps half of the values and adds its
 // partner's share of them, own + partner as warp_sum() does), then warp_sum()'s remaining levels.  P - 1 + 5 - log2(P)
 // exchanges instead of 5 P.  On return `col` is the value the lane holds; the lanes with (lane & (WARP / P - 1)) == 0
-// hold every value once.
+// hold every value once (P = 32: lane k holds value k).
 template <int P> inline float warp_sums(const float* v0, int lane, int& col) {
     float v[P];
 #pragma unroll

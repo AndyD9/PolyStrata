@@ -6,6 +6,7 @@
 // 32, with every sum, fma and reduction in the CUDA order.  A row quantized in the launch that makes it has the bytes
 // native_quantize_q8_1() gives it here (mmvq.cpp's quantize_one()), as in inkling.cpp.
 #include "dev.hpp"
+#include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -17,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -682,8 +684,53 @@ void q4_mtp_eh_concat(const float* e, const float* h, const float* w_enorm, cons
     });
 }
 
+namespace {
+// q4_split_view.hpp: the halves q4_split_2d() left in its source
+struct SplitRecord {
+    const float* in = nullptr;
+    const float* half[2] = {nullptr, nullptr};
+    size_t width[2] = {0, 0};
+    size_t rows = 0;
+    bool live[2] = {false, false};
+};
+SplitRecord g_split;
+std::mutex g_split_mu;
+}  // namespace
+
+const float* q4_split_view(const float* p, size_t pitch, size_t* pitch_out, bool take) {
+    *pitch_out = pitch;
+    std::lock_guard<std::mutex> lock(g_split_mu);
+    for (int k = 0; k < 2; ++k) {
+        if (!g_split.live[k] || pitch != g_split.width[k]) continue;
+        const float* h = g_split.half[k];
+        if (p < h || p >= h + g_split.rows * g_split.width[k]) continue;
+        const size_t off = size_t(p - h), row = off / pitch, col = off % pitch;
+        const size_t stride = g_split.width[0] + g_split.width[1];
+        if (take) g_split.live[k] = false;
+        *pitch_out = stride;
+        return g_split.in + row * stride + (k == 0 ? 0 : g_split.width[0]) + col;
+    }
+    return p;
+}
+
 void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, int rows, void* stream) {
     if (rows <= 0) return;
+    {
+        // the qkv | z split (its readers only read; beta | alpha, 32 + 32, is changed in place after: copied)
+        static const bool view = [] { const char* e = std::getenv("STRATA_SYCL_Q4_SPLIT_VIEW"); return !(e && e[0] == '0'); }();
+        std::lock_guard<std::mutex> lock(g_split_mu);
+        // a copied split (beta | alpha, right after qkv | z) leaves the record alone: its readers have not run yet
+        if (view && na >= 256 && nb >= 256) {
+            g_split.in = in;
+            g_split.half[0] = out_a;
+            g_split.half[1] = out_b;
+            g_split.width[0] = size_t(na);
+            g_split.width[1] = size_t(nb);
+            g_split.rows = size_t(rows);
+            g_split.live[0] = g_split.live[1] = true;
+            return;
+        }
+    }
     const size_t total = (size_t) rows * (na + nb);
     plain(stream, grid(groups(total, 256), 1, 1, 256), [=](const sycl::nd_item<3>& it) {
         const int width = na + nb;
