@@ -39940,6 +39940,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GRAMMAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5930,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:683"
+   ],
+   "status": "rollback",
+   "owner": "",
+   "note": "Set to 0 to disable XGrammar in strata-poly on CUDA, HIP, Metal and SYCL. The command-line equivalent is --no-grammar.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_GRAPH_STATS",
    "backends": [
     "cuda-hip"
