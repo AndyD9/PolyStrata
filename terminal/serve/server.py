@@ -4737,11 +4737,15 @@ class Vision:
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
-        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one, else the reader's
-        need at its image limit (strata_control/reader_room.py; 0 = no limit counts as 16,384), never below 2,048.  At the default limit of
-        1,024 tokens that is 2,048; at 16,384 it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
+        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
+        1,024 MiB on macOS (Metal mmproj-Q8_0 takes ~311-782 MiB, avoiding ~1.2 GiB of unnecessary expert eviction on
+        16/24 GB Macs), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no limit counts
+        as 16,384), never below 2,048.  At the default limit of 1,024 tokens that is 2,048 (1,024 on macOS); at 16,384
+        it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
+        if sys.platform == "darwin":
+            return 1024
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -4986,12 +4990,41 @@ class Vision:
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
+            box = getattr(self, "max_size", None)
+            keys = []
+            for src in sources:
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(k in self.cache for k in keys)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    def encode_cached_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]] | None:
+        """Return cached (entry, tokens) for every picture of `sources` without starting the encoder or taking
+        the engine turn, or None if any picture is not cached (or unreadable, so encode() reports the error)."""
+        box = getattr(self, "max_size", None)
+        keys: list[str] = []
+        try:
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                raw = src if isinstance(src, bytes) else self.load(src)
+                data = self.normalize(raw, box) if box else self.normalize(raw)
+                keys.append(hashlib.sha256(data).hexdigest()[:32])
+        except (ValueError, OSError):
+            return None
+        with self.lock:
+            self._ensure_dir()
+            if not all(k in self.cache for k in keys):
+                return None
+            out: list[tuple[Path | VisionShmEntry, int]] = []
+            for k in keys:
+                self.cache[k] = self.cache.pop(k)       # keep LRU order fresh
+                out.append(self.cache[k])
+            return out
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -6737,6 +6770,9 @@ class Service:
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
         self.pin_idle_cond = threading.Condition(self.status_lock)
+        self._vision_quiescing = False
+        self._vision_quiesce_depth = 0
+        self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -7910,6 +7946,51 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
+    def _quiesce_wait_s(self, timeout: float | None = None) -> float:
+        """How long _quiesce_batch() waits for active --batch slots before raising ModelBusy."""
+        if timeout is not None:
+            return max(0.0, float(timeout))
+        wait_s = max(0.0, float(getattr(self, "vram_wait_s", 300.0)))
+        q_timeout = getattr(self, "queue_timeout_s", None)
+        if q_timeout is not None and q_timeout > 0:
+            wait_s = min(wait_s, float(q_timeout))
+        return wait_s
+
+    @contextlib.contextmanager
+    def _quiesce_batch(self, cancel=None, timeout: float | None = None):
+        """Pause new --batch admissions and wait for active batch slots to finish before GPU vision work
+        (VRAM resize, encoder startup, or image encoding).  No-op when batch slots are off, and re-entrant
+        when prepare() already holds the quiesce gate around _vision_up() + encode_all()."""
+        if not getattr(self.engine, "batch", 0):
+            yield
+            return
+        deadline = time.monotonic() + self._quiesce_wait_s(timeout)
+        with self.status_lock:
+            self._vision_quiesce_depth += 1
+            self._vision_quiescing = True
+            try:
+                while self.live_reqs:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise ModelBusy("active batch requests did not finish in time for image encoding")
+                    self._vision_cond.wait(timeout=min(0.1, left))
+            except BaseException:
+                self._vision_quiesce_depth -= 1
+                if self._vision_quiesce_depth == 0:
+                    self._vision_quiescing = False
+                    self._vision_cond.notify_all()
+                raise
+        try:
+            yield
+        finally:
+            with self.status_lock:
+                self._vision_quiesce_depth -= 1
+                if self._vision_quiesce_depth == 0:
+                    self._vision_quiescing = False
+                    self._vision_cond.notify_all()
+
     def _vision_up(self, cancel=None):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
@@ -7927,48 +8008,46 @@ class Service:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
             return
-        if self.loaded() and not self._engine_has_vram_command():
-            self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
-        if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
-            if getattr(self.engine, "batch", 0):
-                deadline = time.time() + 30.0
-                while self.live_reqs and time.time() < deadline:
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGone()
-                    time.sleep(0.05)
+        with self._quiesce_batch(cancel):
+            if self.loaded() and not self._engine_has_vram_command():
+                self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                try:
+                    base_res = self._engine_reserve()
+                    if base_res is None:
+                        base_res = self._poly_startup_reserve()
+                    out = self.engine.vram(base_res + v.elastic_mib)
+                    self.vision_held = True
+                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                except ValueError as e:
+                    self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+                    note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
+                    self.vision_no_shrink_said = True
+                    self._vision_room_check(v, note)
+            elif self.vision_no_shrink:
+                self._vision_room_check(v, "")
+            if self.vision_held:
+                time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+            free0, t0 = self.free_vram_mib(), time.time()
             try:
-                base_res = self._engine_reserve()
-                if base_res is None:
-                    base_res = self._poly_startup_reserve()
-                out = self.engine.vram(base_res + v.elastic_mib)
-                self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
-            except ValueError as e:
-                self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
-                note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
-                self.vision_no_shrink_said = True
-                self._vision_room_check(v, note)
-        elif self.vision_no_shrink:
-            self._vision_room_check(v, "")
-        if self.vision_held:
-            time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
-        free0, t0 = self.free_vram_mib(), time.time()
-        try:
-            v.restart()
-        except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
-            raise EngineDied(f"the image encoder failed to start: {e}") from e
-        free1 = self.free_vram_mib()
-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
-        on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
-        if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-            # the CPU reader needs no VRAM: the cache takes back what it made room for
-            try:
-                self.engine.vram(self._engine_reserve())
-            except ValueError as e:
-                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
-            self.vision_held = False
+                v.restart()
+            except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                raise EngineDied(f"the image encoder failed to start: {e}") from e
+            free1 = self.free_vram_mib()
+            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+            on_cpu = getattr(v, "on_cpu", False)
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+            if on_cpu and self.vision_held:
+                # the CPU reader needs no VRAM: the cache takes back what it made room for
+                if hasattr(self.engine, "vram") and self.loaded():
+                    try:
+                        self.engine.vram(self._engine_reserve())
+                        self.vision_held = False
+                    except ValueError as e:
+                        print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+                else:
+                    self.vision_held = False
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -7990,23 +8069,47 @@ class Service:
             return "nothing"
         if not force and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
-        if getattr(self.engine, "batch", 0) and self.live_reqs:
-            return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
+        quiesced = False
         try:
-            v.unload()
+            if not (self.vision_held or v.alive()):
+                return "nothing"
+            if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+                return "busy"
+            if getattr(self.engine, "batch", 0):
+                # Non-blocking try-quiesce: never stall active --batch text traffic for idle teardown.
+                with self.status_lock:
+                    if self.live_reqs or self._vision_quiescing:
+                        return "busy"
+                    self._vision_quiesce_depth += 1
+                    self._vision_quiescing = True
+                    quiesced = True
+            was_alive = v.alive()
+            if was_alive:
+                v.unload()
             back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
+            if self.vision_held:
+                if hasattr(self.engine, "vram") and self.loaded():
+                    out = self.engine.vram(self._engine_reserve())
+                    back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                            f"{out.get('expert_cache_full_mib')} MiB)")
+                self.vision_held = False
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-            print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                  flush=True)
-            self.vision_held = False
+            if was_alive:
+                print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
+                      flush=True)
+            elif back:
+                print(f"[strata] images: the expert cache took its VRAM back after an earlier encoder stop{back[1:]}",
+                      flush=True)
             return "down"
         finally:
+            if quiesced:
+                with self.status_lock:
+                    self._vision_quiesce_depth -= 1
+                    if self._vision_quiesce_depth == 0:
+                        self._vision_quiescing = False
+                        self._vision_cond.notify_all()
             self.fifo.release()
 
     def start_vision_idle(self):
@@ -9138,12 +9241,24 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                            cached_hit = (
+                                self.vision.encode_cached_all([src], cancel) is not None
+                                if hasattr(self.vision, "encode_cached_all")
+                                else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                            )
+                            if not cached_hit:
+                                with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                                    with quiesce_ctx:
+                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                        self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                    except ModelBusy:
+                        raise
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -9277,19 +9392,36 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
         if images:                                      # (pad and start are the model's own marks, from image_marks above)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            self.warm_stop.set()
-            with self._turn(cancel):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up(cancel)
+            # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
+            # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
+            encoded = None
+            if hasattr(self.vision, "encode_cached_all"):
+                encoded = self.vision.encode_cached_all(images, cancel)
+            elif hasattr(self.vision, "all_cached") and self.vision.all_cached(images):
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
+                except ValueError:
+                    encoded = None
+            if encoded is not None:
+                self.last_image_at = time.time()
+            else:
+                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
+                # run on the GPU at the same time - an encode during a running request left that request stuck at
+                # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+                # same FIFO as the requests.
+                self.warm_stop.set()
+                with self._turn(cancel):
+                    use_quiesce = not getattr(self.vision, "cpu_only", False)
+                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                    with quiesce_ctx:
+                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                            self._vision_up(cancel)
+                        try:
+                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                       else [self.vision.encode(src) for src in images])
+                        finally:
+                            self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
@@ -10023,28 +10155,66 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
-                        with self._inference_fifo(deadline, cancel):
-                            self.ensure_loaded()
-                    with self.status_lock:
-                        if par:
-                            self.status["queued"] -= 1
-                            queued_counted = False
-                            self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
-                            self._terminal_event_locked(request_id, "admitted")
-                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                  generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
-                        if wrap_loops:
-                            st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
-                        elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
-                            self.status.pop("reasoning_hesitation_score")
-                            self.status.pop("reasoning_repeat_coverage", None)
-                        if par:
-                            self.live_reqs[id(st)] = (st, rate)
-                            self.status.update(st)
-                        self.last_request_at = time.time()
-                        rate.clear()                    # the previous request's samples must not leak into this one
+                        with self.status_lock:
+                            st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                      max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                            if wrap_loops:
+                                st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
+                            elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
+                                self.status.pop("reasoning_hesitation_score")
+                                self.status.pop("reasoning_repeat_coverage", None)
+                            self.last_request_at = time.time()
+                            rate.clear()                # the previous request's samples must not leak into this one
+                    else:
+                        last_q_beat = time.monotonic()
+                        while True:
+                            if not (self.loaded() and not self._vision_down()):
+                                with self._inference_fifo(deadline, cancel):
+                                    self.ensure_loaded()
+                            send_ping = False
+                            with self.status_lock:
+                                if self._vision_quiescing:
+                                    while self._vision_quiescing:
+                                        if cancel.is_set():
+                                            raise QueueCancelled("the client disconnected while waiting for the engine")
+                                        now_m = time.monotonic()
+                                        if deadline is not None:
+                                            left = deadline - now_m
+                                            if left <= 0:
+                                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                            wait_s = min(0.1, left)
+                                        else:
+                                            wait_s = 0.1
+                                        if now_m - last_q_beat >= QUEUE_BEAT_S:
+                                            last_q_beat = now_m
+                                            send_ping = True
+                                            break
+                                        self._vision_cond.wait(timeout=min(wait_s, max(0.005, QUEUE_BEAT_S - (now_m - last_q_beat))))
+                                    if send_ping:
+                                        pass
+                                    elif not (self.loaded() and not self._vision_down()):
+                                        continue
+                                if not send_ping and not self._vision_quiescing:
+                                    self.status["queued"] -= 1
+                                    queued_counted = False
+                                    self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
+                                    self._terminal_event_locked(request_id, "admitted")
+                                    st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                              generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                              max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                    if wrap_loops:
+                                        st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
+                                    elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
+                                        self.status.pop("reasoning_hesitation_score")
+                                        self.status.pop("reasoning_repeat_coverage", None)
+                                    self.live_reqs[id(st)] = (st, rate)
+                                    self.status.update(st)
+                                    self.last_request_at = time.time()
+                                    rate.clear()            # the previous request's samples must not leak into this one
+                                    break
+                            if send_ping:
+                                yield "ping", None
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
@@ -10718,6 +10888,7 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                                self._vision_cond.notify_all()
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,

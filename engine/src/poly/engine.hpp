@@ -17,6 +17,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
+#include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
 #endif
@@ -394,7 +395,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 25;
+constexpr uint32_t kPolyEngineAbiRev = 26;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1683,6 +1684,16 @@ protected:
     void held_is_budget();
     void settle_swaps();
     virtual void clear_arch_graphs() {}
+    /// Additional external reserve requested above the startup reserve via VRAM <mib>.
+    /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
+    /// without double-deducting an already-resident external process on system-wide host availability.
+    static size_t metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept;
+    static size_t metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept;
+    static size_t metal_effective_host_reserve(size_t base_host_reserve,
+                                               size_t external_reserve_bytes,
+                                               size_t small_cap = SIZE_MAX,
+                                               bool for_runtime_mind = false) noexcept;
+    size_t metal_external_reserve_bytes() const noexcept;
 #if defined(STRATA_GPU_METAL)
     struct MetalVmStats {
         uint64_t wired_bytes = 0;
@@ -1729,13 +1740,15 @@ protected:
     void metal_sync_memory();
     void metal_cover(int64_t end);
     virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory();
+    bool metal_mind_memory(bool allow_grow = true);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
     uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
+    MetalPendingFreeSnapshot metal_pending_free_{};
+    int64_t metal_last_resize_ms_ = -1;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
@@ -2358,6 +2371,7 @@ protected:
     friend struct StageNextTestAccess;
     friend struct InklingBellTestAccess;
     friend struct ColdLutTestAccess;
+    friend struct MetalElasticReserveTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;
