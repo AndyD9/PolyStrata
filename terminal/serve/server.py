@@ -1829,7 +1829,9 @@ class StrataEngine:
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
-        self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        if "_info_lock" not in self.__dict__:  # restart re-enters __init__ on the same engine
+            self._info_lock = threading.Lock()
+        start_info = {}                  # Build this process's INFO snapshot privately until READY.
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
@@ -1845,9 +1847,11 @@ class StrataEngine:
         self.last_err = None
         self._last_exit_code = None
         try:                            # a ready-made engine's BUILD.json says its version
-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+            start_info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
-            self.info["version"] = None
+            start_info["version"] = None
+        with self._info_lock:
+            self.info = start_info.copy()
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
@@ -1913,7 +1917,7 @@ class StrataEngine:
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                    start_info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1993,20 +1997,26 @@ class StrataEngine:
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
-        if self.info.get("engine"):
-            self.info["version"] = str(self.info["engine"])
+        if start_info.get("engine"):
+            start_info["version"] = str(start_info["engine"])
         self.terminal_stages = read_engine_stage_log(log, log_start) if log else []
-        self.info.pop("commit_warning", None)           # this start only: a restart that no longer warns clears it
+        warned = None
         try:                                            # #1607: the engine's Windows commit-limit warning, for the Monitor and the app
             warned = commit_limit.commit_warning(start_log_text(log, log_start)) if log else None
+        except Exception:                               # noqa: BLE001 - a note must never stop a start
+            pass
+        draft_info = None
+        try:                                            # which drafter runs, and in plain words why not the one that was asked for
+            draft_info = drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note())
+        except Exception:                               # noqa: BLE001 - a note must never stop a start
+            pass
+        with self._info_lock:
+            self.info = {**self.info, **start_info}
+            self.info.pop("commit_warning", None)       # this start only: a restart that no longer warns clears it
             if warned:
                 self.info["commit_warning"] = warned
-        except Exception:                               # noqa: BLE001 - a note must never stop a start
-            pass
-        try:                                            # which drafter runs, and in plain words why not the one that was asked for
-            self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
-        except Exception:                               # noqa: BLE001 - a note must never stop a start
-            pass
+            if draft_info:
+                self.info.update(draft_info)
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         self._pump_terminated = False
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
@@ -2087,6 +2097,42 @@ class StrataEngine:
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
+    _CACHE_STAT_KEYS = (
+        "expert_slots", "expert_slots_full", "experts", "all_cached",
+        "expert_cache_mib", "expert_cache_full_mib", "vram_free_mib", "vram_used_mib",
+    )
+
+    @staticmethod
+    def _cache_fields(line):
+        fields = {}
+        for kv in line.split()[1:]:
+            key, sep, value = kv.partition("=")
+            if sep:
+                fields[key] = int(value) if re.fullmatch(r"-?[0-9]{1,20}", value) else value
+        return fields
+
+    def _update_cache_info(self, proc, fields, *, vram=False):
+        updates = {k: fields[k] for k in self._CACHE_STAT_KEYS if type(fields.get(k)) is int}
+        if vram:
+            updates["vram"] = fields
+        if not updates:
+            return
+        # Only writers take this lock. Readers can retain a complete snapshot across updates.
+        with self._info_lock:
+            if self.proc is not proc:
+                return
+            old_all = self.info.get("all_cached")
+            merged = {**self.info, **updates}
+            experts, slots = merged.get("experts"), merged.get("expert_slots")
+            if type(experts) is int and experts > 0 and type(slots) is int:
+                merged["all_cached"] = int(slots >= experts)
+            self.info = merged
+        if vram or merged.get("all_cached") != old_all:
+            cv = getattr(self, "slot_cv", None)
+            if cv is not None:
+                with cv:
+                    cv.notify_all()
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
@@ -2148,6 +2194,9 @@ class StrataEngine:
                             self.trace_events.append(ev)
                 except (ValueError, TypeError):
                     pass
+                continue
+            if line.startswith("CSTAT "):
+                self._update_cache_info(proc, self._cache_fields(line))
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -2353,7 +2402,8 @@ class StrataEngine:
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
-        info = dict(self.info)
+        with self._info_lock:
+            info = dict(self.info)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -2375,13 +2425,14 @@ class StrataEngine:
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
+            with self._info_lock:
+                self.info = {**info, **self.info}
         finally:
             self.starting = False
             # a lazy first start never reached the post-READY __init__ where slot_cv is made (#1527)
             if "slot_cv" in self.__dict__:
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
-        self.info = {**info, **self.info}
 
     def _parse_done(self, line):
         f = line.split()
@@ -2436,12 +2487,13 @@ class StrataEngine:
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
+        proc, lines = self.proc, self.lines
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
         deadline = time.time() + timeout
         while True:
             try:
-                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                line = lines.get(timeout=max(0.1, deadline - time.time()))
             except queue.Empty:
                 raise EngineDied("the engine did not answer the VRAM command") from None
             if line is None:
@@ -2451,14 +2503,7 @@ class StrataEngine:
                 self._raise_if_fatal_gpu(line)
                 raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
             if line.startswith("VRAM "):
-                out = {}
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "expert_slots_full", "experts", "all_cached", "vram_free_mib")
-                                  if k in out})
-                if isinstance(out.get("experts"), int) and out["experts"] > 0 and isinstance(out.get("expert_slots"), int):
-                    self.info["all_cached"] = 1 if out["expert_slots"] >= out["experts"] else 0
+                out = self._cache_fields(line)
                 cards = out.get("cards")                     # #533 per-GPU free, keyed by CUDA device id (a card the command did not act on is reported too).
                 if isinstance(cards, str):
                     per = {}
@@ -2469,11 +2514,7 @@ class StrataEngine:
                             per[str(dev)] = {"mapped_mib": mapped_mib, "free_mib": free_mib}
                     if per:
                         out["per_device"] = per
-                self.info["vram"] = out
-                cv = getattr(self, "slot_cv", None)
-                if cv is not None:
-                    with cv:
-                        cv.notify_all()
+                self._update_cache_info(proc, out, vram=True)
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
@@ -6341,16 +6382,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
-    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+    """Opt-in lightweight engine trace control lines (TTRACE) via --trace-events, cfg["trace_events"], or STRATA_TRACE_EVENTS."""
     if "--trace-events" in args:
         return args
-    cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
-    if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
-        val = cfg_env.get("STRATA_TRACE_EVENTS")
-        raw = "" if val is None else str(val).strip().lower()
-    else:
-        raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
-    if raw not in ("1", "true", "yes", "on"):
+    want = cfg.get("trace_events") if isinstance(cfg, dict) else None
+    if not isinstance(want, bool):
+        cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
+        if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
+            val = cfg_env.get("STRATA_TRACE_EVENTS")
+            raw = "" if val is None else str(val).strip().lower()
+        else:
+            raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+        want = raw in ("1", "true", "yes", "on")
+    if not want:
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
         return args
@@ -6868,6 +6912,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if cfg.get("trace_events") is False:             # strata-poly also checks the environment directly
+        env.pop("STRATA_TRACE_EVENTS", None)
     configure_conv_disk_env(env, cfg)                # opt-in async conversation disk-tier env vars (W1-E)
     if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
         qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
@@ -14314,7 +14360,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     effort2 = effort_end_args(cfg2, exe2, tok)
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + (effort2 or []), cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2))
-    engine.info["split_fallback"] = True
+    with getattr(engine, "_info_lock", contextlib.nullcontext()):
+        engine.info = {**engine.info, "split_fallback": True}
     return engine
 
 
@@ -14950,6 +14997,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="maximum seconds waiting for the first engine turn (0.1..600; off by default)")
     ap.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
                     help="opt in to low-rate engine decode-window samples for /v1/telemetry")
+    ap.add_argument("--trace-events", action="store_true", default=False,
+                    help="opt-in lightweight engine timing trace events (TTRACE) for /v1/trace and Monitor #ttrace "
+                         "(also \"trace_events\": true in the config or $STRATA_TRACE_EVENTS=1; default off)")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
@@ -15096,6 +15146,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                                           config_bytes, launch_args)
     if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
         ap.error("batch_telemetry must be true or false")
+    if "trace_events" in cfg and cfg["trace_events"] is not None and type(cfg["trace_events"]) is not bool:
+        ap.error("trace_events must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -15194,6 +15246,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg_overrides["_cli_prefill_cache_bias_max"] = True
     if a.prefill_prefetch:
         cfg_overrides["prefill_prefetch"] = True
+    if a.trace_events:
+        cfg_overrides["trace_events"] = True
     if a.reasoning_budget_tokens is not None:
         if a.reasoning_budget_tokens < 0:
             ap.error("--reasoning-budget-tokens must be 0 or more")

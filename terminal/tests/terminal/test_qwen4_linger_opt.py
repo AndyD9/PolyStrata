@@ -910,8 +910,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
 
-            def dry_run_full(ram_gb: int, *extra: str) -> tuple[str, dict]:
+            def dry_run_full(ram_gb: int, *extra: str, extra_env: dict | None = None) -> tuple[str, dict]:
                 env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
+                env.pop("STRATA_TRACE_EVENTS", None)
+                if extra_env:
+                    env.update(extra_env)
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                      "--dry-run", *extra],
@@ -1115,6 +1118,23 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(on.count("--draft-vocab-file"), 1)
                     self.assertNotIn("--draft-vocab-file",
                                      dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
+
+            # --api-monitor is opt-in (default off, sets cfg["api_monitor"] = True when passed, documented in --help)
+            out_base, cfg_base_mon = dry_run_full(16, "--mode", "linger")
+            self.assertNotIn("api_monitor", cfg_base_mon)
+            self.assertNotIn("STRATA_TRACE_EVENTS=", out_base)
+            cfg_mon = dry_run(16, "--mode", "linger", "--api-monitor")
+            self.assertIs(cfg_mon.get("api_monitor"), True)
+            help_out = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--help"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("--api-monitor", help_out)
+
+            # STRATA_TRACE_EVENTS is passed through cleanly in --dry-run ENV summary when set
+            out_te, _ = dry_run_full(16, "--mode", "linger", extra_env={"STRATA_TRACE_EVENTS": "1"})
+            self.assertIn("STRATA_TRACE_EVENTS=1", out_te)
+            out_te0, _ = dry_run_full(16, "--mode", "linger", extra_env={"STRATA_TRACE_EVENTS": "0"})
+            self.assertIn("STRATA_TRACE_EVENTS=0", out_te0)
 
             # --dflash2 and --mmproj support
             dflash_dir = Path(td) / "qwen4-dflash2"

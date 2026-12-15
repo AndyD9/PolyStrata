@@ -55,6 +55,7 @@ USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
 USE_TRACE_EVENTS="0"
+USE_API_MONITOR="0"
 FORCE_BASINKV="0"
 DISABLE_BASINKV="0"
 BASINKV_ACTIVE="0"
@@ -111,6 +112,7 @@ usage() {
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
+  --api-monitor              开启 API 请求监控面板 /api-monitor（在内存中保留最近 100 条请求的提示词与回答；默认关闭）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -186,6 +188,7 @@ while [ $# -gt 0 ]; do
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --trace|--trace-events) USE_TRACE_EVENTS="1"; shift;;
+    --api-monitor) USE_API_MONITOR="1"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
@@ -756,12 +759,12 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$LOG_FILE" "$EFFORT_POSITION" \
+    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$USE_API_MONITOR" "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, pin_dir, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, pin_dir, api_monitor, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -786,6 +789,8 @@ if int(parallel) > 0:
 if int(sp_mib) > 0:
     cfg["shared_prefix_mib"] = int(sp_mib)
     cfg["shared_prefix_dir"] = sp_dir
+if int(api_monitor) > 0:
+    cfg["api_monitor"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
 if pin_dir:
@@ -813,7 +818,7 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}${STRATA_TRACE_EVENTS:+ STRATA_TRACE_EVENTS=$STRATA_TRACE_EVENTS}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
