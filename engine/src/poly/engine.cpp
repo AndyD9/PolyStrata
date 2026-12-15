@@ -4590,9 +4590,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (o.basinkv_pool_mib < -1)
             throw std::runtime_error("--basinkv-pool-mib must be 0, off, auto or a positive number of MiB");
         if (o.basinkv_pool_mib != 0) {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
             throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged (the paged shared BasinKV cold pool) is "
-                                     "currently supported only on Metal");
+                                     "currently supported only on Metal and CUDA");
 #endif
             if (inkling)
                 throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged is not supported on Inkling 2");
@@ -19575,18 +19575,29 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     std::vector<Row> rows;
     std::vector<int32_t> toks;
     std::vector<int> of;
+    std::vector<int> draft_seqs;
     for (int i = 0; i < n; ++i) {
         if ((int) rows.size() >= max_spec) continue;
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context || draft_pos_ < pos_) continue;
-        cover(pos_ + 1);
-        ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-           "draft");
         rows.push_back({seqs[i], pos_});
         toks.push_back(tokens[i]);
         of.push_back(i);
+        draft_seqs.push_back(seqs[i]);
     }
     if (!rows.empty()) {
+        if (opt_.basinkv_pool_mib != 0) {
+            // Paged BasinKV: reserve all selected draft sequences together before launching any draft
+            // writes so a synchronizing reserve for a later sequence cannot clear earlier promises.
+            std::vector<int> ones(draft_seqs.size(), 1);
+            reserve_cold_all(draft_seqs.data(), ones.data(), (int) draft_seqs.size());
+        }
+        for (size_t r = 0; r < rows.size(); ++r) {
+            hold(rows[r].seq);
+            cover_pages(rows[r].pos + 1);
+            ck(cudaMemcpyAsync(step_h_ + r * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "draft");
+        }
         draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_);
         sync_st("draft");
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -20490,15 +20501,45 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     } rebind{*this, lead, co, n_co};
-    for (int j = 0; j < n_co; ++j) {   // each co-read's rows, from 0
+    for (int j = 0; j < n_co; ++j) {   // validate co-reads before reserving or mapping any sequence
         hold(co[j].seq);
         if (images_.size()) throw std::logic_error("read: a co-read's sequence holds a picture");
         if (pos_ != 0) throw std::logic_error("read: a co-read's sequence is not at its start (reset it)");
-        cover(co[j].n);
     }
-    hold(lead);
-    if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
-    else cover(pos_ + n);
+    if (n_co > 0) hold(lead);
+    if (pos_ + n > opt_.max_context)
+        throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    if (n_co > 0 && opt_.basinkv_pool_mib != 0) {
+        // Paged BasinKV: reserve all co-reads and the lead sequence together before mapping pages so a
+        // synchronizing reserve for a later sequence cannot overwrite an earlier sequence's promise.
+        std::vector<int> r_seqs;
+        std::vector<int> r_toks;
+        r_seqs.reserve((size_t) n_co + 1);
+        r_toks.reserve((size_t) n_co + 1);
+        for (int j = 0; j < n_co; ++j) {
+            r_seqs.push_back(co[j].seq);
+            r_toks.push_back(co[j].n);
+        }
+        if (n > 0) {
+            r_seqs.push_back(lead);
+            r_toks.push_back(n);
+        }
+        if (!r_seqs.empty()) reserve_cold_all(r_seqs.data(), r_toks.data(), (int) r_seqs.size());
+        for (int j = 0; j < n_co; ++j) {
+            hold(co[j].seq);
+            cover_pages(co[j].n);
+        }
+        hold(lead);
+        cover_pages(pos_ + n);
+    } else {
+        for (int j = 0; j < n_co; ++j) {   // each co-read's rows, from 0
+            hold(co[j].seq);
+            cover(co[j].n);
+        }
+        hold(lead);
+        if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
+        else cover(pos_ + n);
+    }
     if (n_co == 0) read_begins(tokens, n);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).

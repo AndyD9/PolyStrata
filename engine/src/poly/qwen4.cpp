@@ -9124,6 +9124,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
         if (!pool) return;
+        if (basin_store_) {
+            // H4: Atomically preflight all layers (including shared overwrites & MTP padding) before
+            // mutating any layer so pool exhaustion throws KvFull without partial restoration.
+            int32_t mtp_layer = -1;
+            for (const CacheSlot& B : slots_)
+                if (B.il == n_layer_ && B.basin_layer >= 0) { mtp_layer = B.basin_layer; break; }
+            basinkv_prepare_import(basin_store_.get(), pool, first, n, mtp_layer, st_);
+        }
         const size_t row = pool->packed_row_bytes();
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
         for (const CacheSlot& B : slots_) {
@@ -9222,7 +9230,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
 }
 
-// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (CUDA and Metal)
 void Qwen4::reserve_cold(const int* seqs, const int* tokens, int n) {
     basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); },
                          [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
@@ -9274,7 +9282,8 @@ uint64_t Qwen4::capture_cow_prefix(int64_t len) {
         QsaCowSnapshot snap;
         snap.prefix_len = len;
         const size_t key_b = (size_t) idx_dim_ * sizeof(float);
-        ck(cudaStreamSynchronize(cs(st_)), "capture CoW QSA keys");
+        sync_st("capture CoW QSA keys");
+        bool any_qsa = false;
         for (size_t i = 0; i < slots_.size(); ++i) {
             const CacheSlot& S = slots_[i];
             const Block& B = blocks_[(size_t) S.il];
@@ -9285,11 +9294,14 @@ uint64_t Qwen4::capture_cow_prefix(int64_t len) {
             const size_t bytes = (size_t) (len / B.idx_block) * key_b;
             if (bytes > 0) {
                 layer.keys.resize(bytes);
-                ck(cudaMemcpy(layer.keys.data(), S.idx_pool, bytes, cudaMemcpyDeviceToHost), "capture CoW QSA keys");
+                ck(cudaMemcpyAsync(layer.keys.data(), S.idx_pool, bytes, cudaMemcpyDeviceToHost, cs(st_)),
+                   "capture CoW QSA keys");
+                any_qsa = true;
             }
             snap.bytes += bytes;
             snap.layers.push_back(std::move(layer));
         }
+        if (any_qsa) sync_st("capture CoW QSA keys");
         qsa_cow_snaps_[id] = std::move(snap);
     } catch (...) {
         basin_store_->release_prefix(id, st_);
@@ -9308,17 +9320,23 @@ bool Qwen4::mount_cow_prefix(uint64_t id, int64_t len) {
     if (basinkv_qsa_on() && qsa == qsa_cow_snaps_.end()) return false;
     if (len > 0) cover_pages(len);   // the attention caches' pages, as load_rows() maps them
     if (!pool->mount_prefix_cow(id, (int32_t) len, st_)) return false;
+    qsa_mc_clear();
     if (qsa == qsa_cow_snaps_.end()) return true;
     const QsaCowSnapshot& snap = qsa->second;
     const int64_t at = len >= 0 ? std::min(len, snap.prefix_len) : snap.prefix_len;
     const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    bool any_qsa = false;
     for (const QsaCowLayer& layer : snap.layers) {
         if (layer.slot >= slots_.size() || layer.idx_block <= 0) continue;
         const CacheSlot& S = slots_[layer.slot];
         if (!S.idx_pool) continue;
         const size_t bytes = std::min((size_t) (at / layer.idx_block) * key_b, layer.keys.size());
-        if (bytes > 0) ck(cudaMemcpy(S.idx_pool, layer.keys.data(), bytes, cudaMemcpyHostToDevice), "mount CoW QSA keys");
+        if (bytes > 0) {
+            h2d(S.idx_pool, layer.keys.data(), bytes);
+            any_qsa = true;
+        }
     }
+    if (any_qsa) sync_st("mount CoW QSA keys");
     return true;
 }
 
@@ -9336,7 +9354,7 @@ size_t Qwen4::cow_prefix_bytes(uint64_t id) const {
 
 void Qwen4::release_cow_prefix(uint64_t id) {
     qsa_cow_snaps_.erase(id);
-    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id, st_);
     prune_qsa_cow_orphans();
 }
 

@@ -1010,7 +1010,7 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         kept.turn_at(turn_at);
-        if (flags.o.auto_prefix_mib > 0 && prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -4749,7 +4749,7 @@ void usage() {
                  "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
                  "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
                  "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
-                 "  --basinkv-pool-mib X   opt-in, Metal only: one shared pool of BasinKV cold blocks for all sequences,\n"
+                 "  --basinkv-pool-mib X   opt-in, CUDA/Metal: one shared pool of BasinKV cold blocks for all sequences,\n"
                  "                         X MiB, auto, or 0/off (default off: each sequence keeps its own full cold area)\n"
                  "  --basinkv-paged        the same as --basinkv-pool-mib auto\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"

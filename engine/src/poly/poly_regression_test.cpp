@@ -10,6 +10,7 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "basinkv_paged.hpp"
 #include "runtime.hpp"
 #include "inkling2_bell_test.hpp"
 #include "fattn.hpp"
@@ -4320,12 +4321,561 @@ int main() {
         write_synthetic_qwen35_draft(q35_bkv_path);
         verify_arch_batch("Qwen35", q35_bkv_path, "int8", true, true);
 
+        const fs::path q4_s128_path = tmp.path / "qwen4_s128.gguf";
+        write_synthetic_qwen4_s128(q4_s128_path);
+
         verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        // 14b. WHI-1644: Paged shared BasinKV cold-block pool (--basinkv-paged) + CoW prefix capture/mount
+        //      + concurrent diverging step() on KV-sensitive Qwen4-s128 (Quest/FP16 & Sphere/Q8Hot), Qwen4-QSA,
+        //      and Qwen35, plus tight-capacity --batch-mtp pressure, basinkv_prepare_import() atomicity, and
+        //      Inkling2 fail-fast.
+        {
+            auto verify_paged_cow = [&](const std::string& label, const fs::path& model_file,
+                                        const std::string& kv_quant, bool basinkv_qsa,
+                                        const std::string& index_mode = "quest",
+                                        const std::string& hot_quant = "fp16") {
+                auto make_opts = [&](int batch, bool graphs, int64_t pool_mib) {
+                    Options o;
+                    o.model = model_file.string();
+                    o.max_context = 512;
+                    o.prompt_batch = 64;
+                    o.threads = 2;
+                    o.kv_grow = false;
+                    o.freeze_experts = true;
+                    o.cpu_share = 0.0f;
+                    o.basinkv = true;
+                    o.basinkv_resident = 256;
+                    o.basinkv_cap = 4;
+                    o.basinkv_index = index_mode;
+                    o.basinkv_kv_quant = kv_quant;
+                    o.basinkv_hot_quant = hot_quant;
+                    o.basinkv_qsa = basinkv_qsa;
+                    o.basinkv_pool_mib = pool_mib;
+                    o.batch = batch;
+                    o.graphs = graphs;
+                    o.draft = false;
+                    o.window = 1;
+                    return o;
+                };
+                bool cow_ok = false;
+                try {
+                    auto argmax_finite = [](const float* p, int n) -> int {
+                        int best = 0;
+                        if (n <= 0 || !std::isfinite(p[0])) return -1;
+                        for (int i = 1; i < n; ++i) {
+                            if (!std::isfinite(p[i])) return -1;
+                            if (p[i] > p[best]) best = i;
+                        }
+                        return best;
+                    };
+
+                    // Static single-seq references for diverging continuations A and B from shared prefix p_long.
+                    std::vector<float> ref_a, ref_b;
+                    std::vector<int> ref_tok_a, ref_tok_b;
+                    double ref_sep = 0.0;
+                    {
+                        auto ref = Engine::open(make_opts(0, false, 0));
+                        const int V = ref->n_vocab();
+                        ref->reset();
+                        eval_chunks(*ref, p_long, 64);
+                        for (int32_t t : dec_a) {
+                            ref->eval(&t, 1, true);
+                            ref_tok_a.push_back(argmax_finite(ref->logits(), V));
+                        }
+                        ref_a.assign(ref->logits(), ref->logits() + V);
+
+                        ref->reset();
+                        eval_chunks(*ref, p_long, 64);
+                        for (int32_t t : dec_b) {
+                            ref->eval(&t, 1, true);
+                            ref_tok_b.push_back(argmax_finite(ref->logits(), V));
+                        }
+                        ref_b.assign(ref->logits(), ref->logits() + V);
+                        for (int v = 0; v < V; ++v)
+                            ref_sep = std::max(ref_sep, std::fabs((double) ref_a[(size_t) v] - (double) ref_b[(size_t) v]));
+                    }
+
+                    // Paged pool with --batch 2: prefill p_long on seq 1, capture CoW prefix, mount on seq 2,
+                    // diverge both concurrently with step() (with graphs ON when not QSA), verify token & logit parity.
+                    const bool use_graphs = !basinkv_qsa;
+                    auto eng = Engine::open(make_opts(2, use_graphs, -1));
+                    const bool supports = eng->supports_cow_prefix() && eng->basinkv_paged() && eng->sequences() == 3;
+                    if (supports && ref_sep > 1e-2) {
+                        eng->bind(1);
+                        eng->reset();
+                        eval_chunks(*eng, p_long, 64);
+                        std::vector<uint8_t> state_buf(eng->state_bytes());
+                        if (!state_buf.empty()) eng->save_state(state_buf.data());
+                        const int64_t prefix_len = eng->pos();
+                        const uint64_t cow_id = eng->capture_cow_prefix(prefix_len);
+
+                        bool mounted = false;
+                        if (cow_id != 0 && eng->has_cow_prefix(cow_id) && eng->cow_prefix_bytes(cow_id) > 0) {
+                            eng->bind(2);
+                            eng->reset();
+                            mounted = eng->mount_cow_prefix(cow_id, prefix_len);
+                            if (mounted) eng->load_state(state_buf.data(), prefix_len);
+                        }
+                        if (mounted) {
+                            const int V = eng->n_vocab();
+                            bool all_toks_match = true;
+                            for (int s = 0; s < 18; ++s) {
+                                const int seqs[2] = {1, 2};
+                                const int32_t toks[2] = {dec_a[s], dec_b[s]};
+                                eng->step(seqs, toks, 2);
+                                // logits_of(i) is indexed by the i-th entry in `seqs`, not by seq id.
+                                const int t0 = argmax_finite(eng->logits_of(0), V);
+                                const int t1 = argmax_finite(eng->logits_of(1), V);
+                                if (t0 < 0 || t1 < 0 || t0 != ref_tok_a[(size_t) s] || t1 != ref_tok_b[(size_t) s])
+                                    all_toks_match = false;
+                            }
+                            bool all_finite = true;
+                            double md1 = 0.0, md2 = 0.0;
+                            const float* l0 = eng->logits_of(0);
+                            const float* l1 = eng->logits_of(1);
+                            for (int v = 0; v < V; ++v) {
+                                if (!std::isfinite(l0[v]) || !std::isfinite(ref_a[(size_t) v]) ||
+                                    !std::isfinite(l1[v]) || !std::isfinite(ref_b[(size_t) v])) {
+                                    all_finite = false;
+                                    break;
+                                }
+                                md1 = std::max(md1, std::fabs((double) l0[v] - (double) ref_a[(size_t) v]));
+                                md2 = std::max(md2, std::fabs((double) l1[v] - (double) ref_b[(size_t) v]));
+                            }
+                            eng->release_cow_prefix(cow_id);
+                            cow_ok = !eng->has_cow_prefix(cow_id) && all_toks_match && all_finite &&
+                                     md1 < 1e-3 && md2 < 1e-3 && cudaGetLastError() == cudaSuccess;
+                            if (!cow_ok)
+                                std::fprintf(stderr,
+                                             "  WHI-1644 paged CoW (%s) diff: sep=%g toks=%d finite=%d md1=%g md2=%g\n",
+                                             label.c_str(), ref_sep, (int) all_toks_match, (int) all_finite, md1, md2);
+                        }
+                    } else if (supports) {
+                        std::fprintf(stderr, "  WHI-1644 paged CoW (%s): reference sequences not KV-distinguishable (sep=%g)\n",
+                                     label.c_str(), ref_sep);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  WHI-1644 paged CoW (%s) failed: %s\n", label.c_str(), e.what());
+                }
+                expect(cow_ok, (label + ": WHI-1644 --basinkv-paged CoW prefix capture/mount + concurrent step parity")
+                                   .c_str());
+            };
+
+            // M5: Use KV-sensitive seeded Q8_0 models (q4_s128_path, q4_qsa_path, q35_bkv_path) and require
+            // divergent reference sequences to produce distinguishable logits (ref_sep > 1e-2).
+            verify_paged_cow("Qwen4", q4_s128_path, "wht_int4", false);
+            verify_paged_cow("Qwen4-Sphere-Q8Hot", q4_s128_path, "wht_int4", false, "sphere", "q8_0");
+#if !defined(STRATA_GPU_METAL)
+            verify_paged_cow("Qwen4-QSA", tmp.path / "qwen4_basinkv_qsa.gguf", "wht_int4", true);
+#endif
+            verify_paged_cow("Qwen35", q35_bkv_path, "int8", false);
+
+            // H1/H3: Direct two-layer basinkv_prepare_import() + import_rows_packed() atomicity regression
+            // (runs on both CUDA and Metal): pending unflushed decode tail, shared overwrite rejection, and
+            // full-capacity exclusive overwrite at zero free blocks.
+            {
+                bool prep_import_ok = false;
+                float *d_k = nullptr, *d_v = nullptr;
+                try {
+                    BasinKvConfig cfg;
+                    cfg.n_layers = 2;
+                    cfg.n_head_q = 4;
+                    cfg.n_head_kv = 2;
+                    cfg.head_dim = 64;
+                    cfg.rope_dim = 64;
+                    cfg.block_size = 16;
+                    cfg.sink_blocks = 2;
+                    cfg.sparse_blocks = 10;
+                    cfg.local_blocks = 4;
+                    cfg.max_seq_len = 256;
+                    cfg.transfer_cap = 4;
+                    cfg.index_mode = BasinIndexMode::kQuestInt8;
+                    cfg.host_quant = BasinHostQuant::kInt8;
+                    cfg.hot_quant = BasinHotQuant::kF16;
+
+                    const int32_t kv = cfg.n_head_kv * cfg.head_dim;
+                    std::vector<float> hk(static_cast<size_t>(256) * kv), hv(hk.size());
+                    std::mt19937 rng(1644);
+                    std::normal_distribution<float> nd(0.0f, 0.7f);
+                    for (float& x : hk) x = nd(rng);
+                    for (float& x : hv) x = nd(rng);
+                    if (cudaMalloc(&d_k, hk.size() * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&d_v, hv.size() * sizeof(float)) != cudaSuccess ||
+                        cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        throw std::runtime_error("cudaMalloc/Memcpy failed in basinkv_prepare_import test");
+                    }
+                    auto k_at = [&](int32_t t) { return d_k + static_cast<size_t>(t) * kv; };
+                    auto v_at = [&](int32_t t) { return d_v + static_cast<size_t>(t) * kv; };
+
+                    // (a) H1 pending unflushed decode tail: Layer 0 = 17 rows (blk 0 sealed), Layer 1 = 16 rows
+                    //     via eager decode (blk 0 unflushed). Restore [16, 17) needs 3 blocks -> rejects at 2
+                    //     free blocks without mutating Layer 0; succeeds bit-exact at 3 free blocks.
+                    auto st_h1 = BasinKvBlockStore::create(cfg, 3, 0, 32);
+                    BasinKvPool p_h1, fill_h1, ref_h1;
+                    p_h1.init(cfg, st_h1); p_h1.set_seq_tag(0);
+                    fill_h1.init(cfg, st_h1); fill_h1.set_seq_tag(1);
+                    ref_h1.init(cfg);
+                    ref_h1.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 17, nullptr);
+                    for (int32_t t = 0; t < 17; ++t) ref_h1.append_decode_token_f32(1, k_at(t), v_at(t), t, nullptr);
+                    const size_t pb = ref_h1.packed_row_bytes();
+                    std::vector<uint8_t> r16_l0(pb), r16_l1(pb), ref_l0(17 * pb), ref_l1(17 * pb);
+                    ref_h1.export_rows_packed(0, 16, 1, r16_l0.data(), nullptr);
+                    ref_h1.export_rows_packed(1, 16, 1, r16_l1.data(), nullptr);
+                    ref_h1.export_rows_packed(0, 0, 17, ref_l0.data(), nullptr);
+                    ref_h1.export_rows_packed(1, 0, 17, ref_l1.data(), nullptr);
+
+                    p_h1.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 17, nullptr);
+                    for (int32_t t = 0; t < 16; ++t) p_h1.append_decode_token_f32(1, k_at(t), v_at(t), t, nullptr);
+                    fill_h1.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 240, nullptr);   // 15 blocks
+                    fill_h1.append_prefill_chunk_f32(1, k_at(0), v_at(0), 0, 224, nullptr);   // 14 blocks -> 2 free
+                    bool h1_threw = false;
+                    try {
+                        basinkv_prepare_import(st_h1.get(), &p_h1, 16, 1, -1, nullptr);
+                    } catch (const KvFull&) {
+                        h1_threw = true;
+                    }
+                    const bool h1_intact = h1_threw && p_h1.seq_len(0) == 17 && p_h1.seq_len(1) == 16 &&
+                                           st_h1->free_blocks() == 2;
+                    fill_h1.truncate_layer(1, 208, nullptr);   // 2 -> 3 free blocks
+                    basinkv_prepare_import(st_h1.get(), &p_h1, 16, 1, -1, nullptr);
+                    p_h1.import_rows_packed(0, r16_l0.data(), 16, 1, nullptr);
+                    p_h1.import_rows_packed(1, r16_l1.data(), 16, 1, nullptr);
+                    std::vector<uint8_t> got_l0(17 * pb), got_l1(17 * pb);
+                    p_h1.export_rows_packed(0, 0, 17, got_l0.data(), nullptr);
+                    p_h1.export_rows_packed(1, 0, 17, got_l1.data(), nullptr);
+                    const bool h1_ok = h1_intact && st_h1->free_blocks() == 0 && got_l0 == ref_l0 &&
+                                       got_l1 == ref_l1 && st_h1->verify().consistent;
+
+                    // (b) H3 shared overwrite: 2 layers x 48 shared rows, replace [0, 32) needs 4 fresh blocks;
+                    //     with 2 free blocks basinkv_prepare_import() MUST throw KvFull before mutating Layer 0.
+                    auto st_sh = BasinKvBlockStore::create(cfg, 2, 0, 8);
+                    BasinKvPool pa, pb_p;
+                    pa.init(cfg, st_sh); pa.set_seq_tag(0);
+                    pb_p.init(cfg, st_sh); pb_p.set_seq_tag(1);
+                    pa.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 48, nullptr);
+                    pa.append_prefill_chunk_f32(1, k_at(0), v_at(0), 0, 48, nullptr);
+                    pb_p.copy_from(pa, nullptr);
+                    bool sh_threw = false;
+                    try {
+                        basinkv_prepare_import(st_sh.get(), &pa, 0, 32, -1, nullptr);
+                    } catch (const KvFull&) {
+                        sh_threw = true;
+                    }
+                    const bool h3_sh_ok = sh_threw && pa.seq_len(0) == 48 && pa.seq_len(1) == 48 &&
+                                          st_sh->free_blocks() == 2 && st_sh->verify().consistent;
+
+                    // (c) H3 full-capacity exclusive overwrite: 2 layers x 48 exclusive rows in 6-block pool
+                    //     (0 free blocks) replacing [0, 32) MUST succeed because truncation frees 6 >= 4 blocks.
+                    auto st_ex = BasinKvBlockStore::create(cfg, 1, 0, 6);
+                    BasinKvPool px, ref_new;
+                    px.init(cfg, st_ex); px.set_seq_tag(0);
+                    ref_new.init(cfg);
+                    px.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 48, nullptr);
+                    px.append_prefill_chunk_f32(1, k_at(0), v_at(0), 0, 48, nullptr);
+                    ref_new.append_prefill_chunk_f32(0, k_at(64), v_at(64), 0, 32, nullptr);
+                    ref_new.append_prefill_chunk_f32(1, k_at(96), v_at(96), 0, 32, nullptr);
+                    std::vector<uint8_t> new_l0(32 * pb), new_l1(32 * pb), px_l0(32 * pb), px_l1(32 * pb);
+                    ref_new.export_rows_packed(0, 0, 32, new_l0.data(), nullptr);
+                    ref_new.export_rows_packed(1, 0, 32, new_l1.data(), nullptr);
+                    const bool ex_full = (st_ex->free_blocks() == 0);
+                    basinkv_prepare_import(st_ex.get(), &px, 0, 32, -1, nullptr);
+                    px.import_rows_packed(0, new_l0.data(), 0, 32, nullptr);
+                    px.import_rows_packed(1, new_l1.data(), 0, 32, nullptr);
+                    px.export_rows_packed(0, 0, 32, px_l0.data(), nullptr);
+                    px.export_rows_packed(1, 0, 32, px_l1.data(), nullptr);
+                    const bool h3_ex_ok = ex_full && px.seq_len(0) == 32 && px.seq_len(1) == 32 &&
+                                          px_l0 == new_l0 && px_l1 == new_l1 && st_ex->free_blocks() == 2 &&
+                                          st_ex->verify().consistent;
+
+                    // (d) H3 cumulative pending-tail peak ordering: Layer 0 has 32 rows (blk 1 pending),
+                    //     Layer 1 has 48 rows (blk 2 pending), 4-block pool (1+2=3 used -> 1 free block).
+                    //     Restoring [24, 25) must order releasing truncation before retaining pending truncation
+                    //     so it succeeds at 1 free block on both CUDA and Metal.
+                    auto st_pk = BasinKvBlockStore::create(cfg, 1, 0, 4);
+                    BasinKvPool pk;
+                    pk.init(cfg, st_pk); pk.set_seq_tag(0);
+                    pk.append_prefill_chunk_f32(0, k_at(0), v_at(0), 0, 16, nullptr);
+                    for (int32_t t = 16; t < 32; ++t) pk.append_decode_token_f32(0, k_at(t), v_at(t), t, nullptr);
+                    pk.append_prefill_chunk_f32(1, k_at(0), v_at(0), 0, 32, nullptr);
+                    for (int32_t t = 32; t < 48; ++t) pk.append_decode_token_f32(1, k_at(t), v_at(t), t, nullptr);
+                    const bool pk_setup = (st_pk->free_blocks() == 1);
+                    basinkv_prepare_import(st_pk.get(), &pk, 24, 1, -1, nullptr);
+                    pk.import_rows_packed(0, r16_l0.data(), 24, 1, nullptr);
+                    pk.import_rows_packed(1, r16_l1.data(), 24, 1, nullptr);
+                    const bool h3_pk_ok = pk_setup && pk.seq_len(0) == 25 && pk.seq_len(1) == 25 &&
+                                          st_pk->free_blocks() == 0 && st_pk->verify().consistent;
+
+                    prep_import_ok = h1_ok && h3_sh_ok && h3_ex_ok && h3_pk_ok;
+                    if (!prep_import_ok)
+                        std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import: h1=%d h3_sh=%d h3_ex=%d h3_pk=%d\n",
+                                     (int) h1_ok, (int) h3_sh_ok, (int) h3_ex_ok, (int) h3_pk_ok);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import failed: %s\n", e.what());
+                }
+                if (d_v) cudaFree(d_v);
+                if (d_k) cudaFree(d_k);
+                expect(prep_import_ok,
+                       "WHI-1644: basinkv_prepare_import() pending-tail & shared/exclusive overwrite atomicity");
+            }
+
+            // M4: Multi-sequence --batch-mtp + --basinkv-paged under genuine aggregate capacity pressure.
+            // On q35_bkv_path (L=2 BasinKV layers, H_kv=2, D=64, B=16, int8 => 4,352 B/block),
+            // max_context=4096 with batch=2 has 1,536 static blocks (6.375 MiB), while pool_mib=1 gives
+            // exactly 240 physical blocks.
+            //   - Insufficient capacity (free=2 < aggregate 4): draft_many() throws KvFull before mutating
+            //     either sequence (individually each sequence only needs 2 <= 2!).
+            //   - Exact capacity (free=4 == aggregate 4): draft_many() returns valid guesses >= 0,
+            //     step(..., guesses) + keep_step({2, 2}) consumes all 240/240 blocks with zero OOM, and
+            //     every speculative output row (logits_of(0..3)) matches single-seq window() reference.
+            {
+                bool bmtp_paged_ok = false;
+                try {
+                    auto make_bmtp_opts = [&](int batch, bool batch_mtp, bool graphs, int64_t pool_mib) {
+                        Options o;
+                        o.model = q35_bkv_path.string();
+                        o.max_context = 4096;
+                        o.prompt_batch = 64;
+                        o.threads = 2;
+                        o.kv_grow = false;
+                        o.freeze_experts = true;
+                        o.cpu_share = 0.0f;
+                        o.basinkv = true;
+                        o.basinkv_resident = 256;
+                        o.basinkv_cap = 4;
+                        o.basinkv_kv_quant = "int8";
+                        o.basinkv_pool_mib = pool_mib;
+                        o.batch = batch;
+                        o.batch_mtp = batch_mtp;
+                        o.graphs = graphs;
+                        o.draft = true;
+                        o.window = 2;
+                        return o;
+                    };
+
+                    std::vector<int32_t> p31_a(31), p31_b(31), fill_1872(1872), fill_1856(1856);
+                    for (size_t i = 0; i < 31; ++i) {
+                        p31_a[i] = (int32_t) ((i * 5 + 1) % 60);
+                        p31_b[i] = (int32_t) ((i * 9 + 7) % 60);
+                    }
+                    for (size_t i = 0; i < fill_1872.size(); ++i) fill_1872[i] = (int32_t) ((i * 13 + 3) % 60);
+                    for (size_t i = 0; i < fill_1856.size(); ++i) fill_1856[i] = fill_1872[i];
+
+                    auto eng = Engine::open(make_bmtp_opts(2, true, true, 1));
+                    const int V = eng->n_vocab();
+                    if (eng->basinkv_paged() && eng->steps_guesses() && eng->sequences() == 3) {
+                        // Fill 2 + 2 + 234 = 238 / 240 physical blocks -> exactly 2 free blocks.
+                        eng->bind(1); eng->reset(); eval_chunks(*eng, p31_a, 64);
+                        eng->bind(2); eng->reset(); eval_chunks(*eng, p31_b, 64);
+                        eng->bind(0); eng->reset(); eval_chunks(*eng, fill_1872, 64);
+
+                        const int seqs[2] = {1, 2};
+                        const int32_t feed0[2] = {dec_a[0], dec_b[0]};
+                        int32_t guesses[2] = {-1, -1};
+                        bool rejected_kv_full = false;
+                        try {
+                            eng->draft_many(seqs, feed0, 2, guesses);
+                        } catch (const KvFull&) {
+                            rejected_kv_full = true;
+                        }
+                        eng->bind(1); const int64_t pos1_after_fail = eng->pos();
+                        eng->bind(2); const int64_t pos2_after_fail = eng->pos();
+                        const bool reject_clean = rejected_kv_full && guesses[0] == -1 && guesses[1] == -1 &&
+                                                  pos1_after_fail == 31 && pos2_after_fail == 31 &&
+                                                  eng->take_lost_all().empty();
+
+                        // Free 2 blocks on seq 0 (234 -> 232 blocks) => exactly 4 free blocks (exact aggregate need).
+                        eng->bind(0); eng->reset(); eval_chunks(*eng, fill_1856, 64);
+                        eng->draft_many(seqs, feed0, 2, guesses);
+                        const bool drafted_both =
+                            guesses[0] >= 0 && guesses[0] < V && guesses[1] >= 0 && guesses[1] < V;
+
+                        bool exact_ok = false;
+                        if (reject_clean && drafted_both) {
+                            eng->step(seqs, feed0, 2, guesses);
+                            const int n_rows = 2 + (guesses[0] >= 0 ? 1 : 0) + (guesses[1] >= 0 ? 1 : 0);
+                            const int s2_row = 1 + (guesses[0] >= 0 ? 1 : 0);
+                            bool all_finite = (n_rows == 4);
+                            for (int r = 0; r < n_rows && all_finite; ++r)
+                                for (int v = 0; v < V; ++v)
+                                    if (!std::isfinite(eng->logits_of(r)[v])) { all_finite = false; break; }
+
+                            // Capture all 4 speculative output rows before keep_step().
+                            std::vector<float> got_r0(eng->logits_of(0), eng->logits_of(0) + V);
+                            std::vector<float> got_r1(eng->logits_of(1), eng->logits_of(1) + V);
+                            std::vector<float> got_r2(eng->logits_of(s2_row), eng->logits_of(s2_row) + V);
+                            std::vector<float> got_r3(eng->logits_of(s2_row + 1), eng->logits_of(s2_row + 1) + V);
+
+                            const int kept_exact[2] = {2, 2};
+                            eng->keep_step(kept_exact);
+                            eng->bind(1); const int64_t p1_now = eng->pos();
+                            eng->bind(2); const int64_t p2_now = eng->pos();
+
+                            // Compare all 4 speculative rows against single-seq non-paged window() reference.
+                            auto ref = Engine::open(make_bmtp_opts(0, false, false, 0));
+                            auto run_win = [&](const std::vector<int32_t>& prompt, int32_t t0, int32_t t1,
+                                               std::vector<float>& o0, std::vector<float>& o1) {
+                                ref->reset();
+                                eval_chunks(*ref, prompt, 64);
+                                const int32_t w[2] = {t0, t1};
+                                ref->window(w, 2);
+                                o0.assign(ref->logits_of(0), ref->logits_of(0) + V);
+                                o1.assign(ref->logits_of(1), ref->logits_of(1) + V);
+                                ref->keep(2);
+                            };
+                            std::vector<float> ref_r0, ref_r1, ref_r2, ref_r3;
+                            run_win(p31_a, feed0[0], guesses[0], ref_r0, ref_r1);
+                            run_win(p31_b, feed0[1], guesses[1], ref_r2, ref_r3);
+                            double md = 0.0, sep12 = 0.0;
+                            for (int v = 0; v < V; ++v) {
+                                md = std::max(md, std::fabs((double) got_r0[(size_t) v] - (double) ref_r0[(size_t) v]));
+                                md = std::max(md, std::fabs((double) got_r1[(size_t) v] - (double) ref_r1[(size_t) v]));
+                                md = std::max(md, std::fabs((double) got_r2[(size_t) v] - (double) ref_r2[(size_t) v]));
+                                md = std::max(md, std::fabs((double) got_r3[(size_t) v] - (double) ref_r3[(size_t) v]));
+                                sep12 = std::max(sep12, std::fabs((double) got_r0[(size_t) v] - (double) got_r2[(size_t) v]));
+                            }
+                            exact_ok = all_finite && p1_now == 33 && p2_now == 33 && md < 1e-3 && sep12 > 1e-2 &&
+                                       eng->take_lost_all().empty();
+                            if (!exact_ok)
+                                std::fprintf(stderr,
+                                             "  WHI-1644 paged --batch-mtp exact step: fin=%d p1=%lld p2=%lld md=%g sep=%g\n",
+                                             (int) all_finite, (long long) p1_now, (long long) p2_now, md, sep12);
+                        }
+
+                        // Reclaim filler seq 0 and exercise mixed accept/reject cycles checking all speculative rows.
+                        bool mix_ok = exact_ok;
+                        if (mix_ok) {
+                            eng->bind(0); eng->reset();
+                            for (int step_i = 0; step_i < 4 && mix_ok; ++step_i) {
+                                const int32_t feed[2] = {dec_a[(step_i + 2) % 18], dec_b[(step_i + 2) % 18]};
+                                int32_t g[2] = {-1, -1};
+                                eng->draft_many(seqs, feed, 2, g);
+                                if (g[0] < 0 || g[0] >= V || g[1] < 0 || g[1] >= V) { mix_ok = false; break; }
+                                eng->step(seqs, feed, 2, g);
+                                const int n_rows = 2 + (g[0] >= 0 ? 1 : 0) + (g[1] >= 0 ? 1 : 0);
+                                for (int r = 0; r < n_rows && mix_ok; ++r)
+                                    for (int v = 0; v < V; ++v)
+                                        if (!std::isfinite(eng->logits_of(r)[v])) { mix_ok = false; break; }
+                                const int kept[2] = {(step_i % 2 == 0) ? 2 : 1, (step_i % 2 == 0) ? 1 : 2};
+                                eng->keep_step(kept);
+                            }
+                        }
+                        // H4: Co-read aggregate reservation in Engine::read(): with 16 free blocks, each 96-token
+                        // prompt individually needs 12 <= 16 blocks (6 full blocks x 2 layers), while together they
+                        // need 24 > 16 and MUST throw KvFull before modifying either sequence; at 24 free blocks
+                        // the exact-capacity co-read succeeds on both sequences.
+                        bool coread_ok = false;
+                        if (mix_ok && eng->co_reads()) {
+                            std::vector<int32_t> p96_a(96), p96_b(96), fill_1792(1792), fill_1728(1728);
+                            for (size_t i = 0; i < 96; ++i) {
+                                p96_a[i] = (int32_t) ((i * 3 + 2) % 60);
+                                p96_b[i] = (int32_t) ((i * 7 + 4) % 60);
+                            }
+                            for (size_t i = 0; i < fill_1792.size(); ++i) fill_1792[i] = (int32_t) ((i * 11 + 1) % 60);
+                            for (size_t i = 0; i < fill_1728.size(); ++i) fill_1728[i] = fill_1792[i];
+
+                            eng->bind(1); eng->reset();
+                            eng->bind(2); eng->reset();
+                            eng->bind(0); eng->reset(); eval_chunks(*eng, fill_1792, 64); // 224/240 -> 16 free
+
+                            Engine::CoRead co{2, p96_b.data(), (int) p96_b.size()};
+                            eng->bind(1);
+                            bool co_threw = false;
+                            try {
+                                eng->read(p96_a.data(), (int) p96_a.size(), nullptr, 0, nullptr, &co, 1);
+                            } catch (const KvFull&) {
+                                co_threw = true;
+                            }
+                            eng->bind(1); const int64_t cr1_fail = eng->pos();
+                            eng->bind(2); const int64_t cr2_fail = eng->pos();
+
+                            eng->bind(0); eng->reset(); eval_chunks(*eng, fill_1728, 64); // 216/240 -> 24 free
+                            eng->bind(1);
+                            const bool co_ran =
+                                eng->read(p96_a.data(), (int) p96_a.size(), nullptr, 0, nullptr, &co, 1);
+                            eng->bind(1); const int64_t cr1_ok = eng->pos();
+                            eng->bind(2); const int64_t cr2_ok = eng->pos();
+                            coread_ok = co_threw && cr1_fail == 0 && cr2_fail == 0 && co_ran &&
+                                        cr1_ok == 96 && cr2_ok == 96 && eng->take_lost_all().empty();
+                            if (!coread_ok)
+                                std::fprintf(stderr,
+                                             "  WHI-1644 paged co-read: threw=%d fail=(%lld,%lld) ran=%d ok=(%lld,%lld)\n",
+                                             (int) co_threw, (long long) cr1_fail, (long long) cr2_fail,
+                                             (int) co_ran, (long long) cr1_ok, (long long) cr2_ok);
+                        }
+
+                        // H2: Engine::read() must reject pos + n > max_context BEFORE reserving or touching block tables.
+                        bool over_ctx_ok = false;
+                        if (mix_ok && coread_ok) {
+                            // Use 512-ctx Qwen4-s128 for a fast over-context read() probe (480 + 64 > 512).
+                            Options oh2;
+                            oh2.model = q4_s128_path.string();
+                            oh2.max_context = 512;
+                            oh2.prompt_batch = 64;
+                            oh2.threads = 2;
+                            oh2.kv_grow = false;
+                            oh2.freeze_experts = true;
+                            oh2.cpu_share = 0.0f;
+                            oh2.basinkv = true;
+                            oh2.basinkv_resident = 256;
+                            oh2.basinkv_cap = 4;
+                            oh2.basinkv_kv_quant = "wht_int4";
+                            oh2.basinkv_pool_mib = -1;
+                            oh2.batch = 0;
+                            oh2.graphs = false;
+                            oh2.draft = false;
+                            oh2.window = 1;
+                            auto eh2 = Engine::open(oh2);
+                            std::vector<int32_t> p480(480, 5), p64(64, 7);
+                            eh2->reset();
+                            eval_chunks(*eh2, p480, 64);
+                            bool threw_full = false;
+                            try {
+                                eh2->read(p64.data(), (int) p64.size());
+                            } catch (const std::runtime_error& e) {
+                                threw_full = std::string(e.what()).find("context is full") != std::string::npos;
+                            }
+                            over_ctx_ok = threw_full && eh2->pos() == 480 && eh2->take_lost_all().empty();
+                        }
+
+                        bmtp_paged_ok = mix_ok && coread_ok && over_ctx_ok && eng->take_lost_all().empty() &&
+                                        cudaGetLastError() == cudaSuccess;
+                        if (!bmtp_paged_ok)
+                            std::fprintf(stderr,
+                                         "  WHI-1644 paged --batch-mtp: reject=%d draft=%d exact=%d mix=%d coread=%d h2=%d\n",
+                                         (int) reject_clean, (int) drafted_both, (int) exact_ok, (int) mix_ok,
+                                         (int) coread_ok, (int) over_ctx_ok);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  WHI-1644 paged --batch-mtp failed: %s\n", e.what());
+                }
+                expect(bmtp_paged_ok,
+                       "Qwen35: WHI-1644 --basinkv-paged --batch-mtp tight-pool aggregate rejection + exact-cap parity");
+            }
+
+            // Fail-fast: Inkling 2 must still reject --basinkv-paged cleanly.
+            bool ink_rejected = false;
+            try {
+                Options o;
+                o.model = inkling_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_pool_mib = -1;
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                ink_rejected = std::string(e.what()).find("Inkling 2") != std::string::npos;
+            }
+            expect(ink_rejected, "WHI-1644: Inkling 2 rejects --basinkv-paged cleanly");
+        }
+#endif
 
         // 13b. Qwen4 s_dim=128 fused GDN multi-seq (q4_gdn_decode_fused_seqs), multi-token BasinKV window(2..4)
         //      CUDA Graph capture across resident_tokens & block boundaries, and multi-chunk differential UVA reseed.
-        const fs::path q4_s128_path = tmp.path / "qwen4_s128.gguf";
-        write_synthetic_qwen4_s128(q4_s128_path);
         verify_arch_batch("Qwen4-s128", q4_s128_path, "wht_int4", false, false);
 
         // 11a. BasinKV multi-token window(2..4) + keep(1..4) CUDA Graphs ON vs --no-graphs parity across
