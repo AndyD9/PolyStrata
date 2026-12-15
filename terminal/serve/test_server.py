@@ -5957,7 +5957,7 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertEqual(len(self.engine.prompts), 1)
                 offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                self.assertEqual(offered, extra.get("tool_choice") != "none")   # "none": no tools in the prompt
+                self.assertTrue(offered)   # "none" keeps the tools prefix to preserve the KV cache
 
     def test_a_call_cut_by_max_tokens_is_not_a_tool_call(self):
         code, b = self.openai(tool_choice="required", max_tokens=5, **self.NO_THINKING)
@@ -6004,7 +6004,7 @@ class ForcedToolChoice(unittest.TestCase):
                         stop = json.loads(raw)["stop_reason"]
                     self.assertEqual(stop, want)
                     offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                    self.assertEqual(offered, choice["type"] != "none")
+                    self.assertTrue(offered)   # {"type": "none"} keeps the tools prefix to preserve the KV cache
 
 
 class StatusHandover(unittest.TestCase):
