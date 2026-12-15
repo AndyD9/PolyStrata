@@ -10207,8 +10207,8 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside) {
         const std::string why = kib.empty() ? std::string("mlock refused the rest")
                                             : "mlock refused the rest: `ulimit -l` is " + kib +
                                                   " (KiB); raise it before strata-poly starts, with `ulimit -l "
-                                                  "unlimited` where `ulimit -Hl` allows it, else a memlock line in "
-                                                  "/etc/security/limits.conf";
+                                                  "unlimited` where `ulimit -Hl` allows it, a memlock line in "
+                                                  "/etc/security/limits.conf, or LimitMEMLOCK=infinity in systemd";
 #endif
         std::fprintf(stderr, "strata-poly: --lock-experts locked %.1f of the %.1f GiB of experts outside VRAM; %s, "
                              "so the rest stays in the file cache\n", got * gib, want * gib, why.c_str());
@@ -10424,6 +10424,9 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     drop_next_gather();
     if (!in_read_) {
         OnCard here(device_, split_);
+        if (!h_marks_.empty() || h_res_buf_.ptr) {
+            sync_st("host RAM shrink");
+        }
         for (uint8_t* p : h_marks_) {
             freed += h_mark_bytes_;
             hfree(p);
