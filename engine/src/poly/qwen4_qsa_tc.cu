@@ -2531,7 +2531,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg, void* q8_out) {
+                      const float* qg, void* q8_out, int kv_len_hint) {
     const int mode = qsa_v3_mode();
     if (mode <= 0 || rows <= 0) return false;
     int dev = 0;
@@ -2648,9 +2648,13 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // QSA Prompt Block-Union Attention (STRATA_POLY_QSA_UNION, G == 8, ULIMIT=2048, PR #1964):
     // reuses dead `part_buf` (score_) for UnionTile scratch (0 extra VRAM), falling back per tile to
     // prompt_attn_warp_kernel whenever a tile's block union exceeds ULIMIT.
-    // Auto default (mode 1) engages for FP16 KV; explicit =1 (mode 2) enables all 3 KV formats (FP16/Q8_0/NVFP4).
+    // Auto default (mode 1) engages for FP16 KV on short-to-medium contexts (kv_len <= 16384) and full chunks
+    // (rows >= 128), where adjacent queries share enough selected blocks for unioning to pay off; at 32K-100K+
+    // diverse contexts or short multi-turn resume batches, union overflow + fallback costs +25-30% prefill time.
+    // Explicit STRATA_POLY_QSA_UNION=1 (mode 2) forces all 3 KV formats and all lengths.
     const int u_mode = qsa_union_mode();
-    const bool use_union = (u_mode >= 2) || (u_mode == 1 && kv_mode == KV3_FP16);
+    const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
+    const bool use_union = (u_mode >= 2) || (u_mode == 1 && auto_union_ok);
     if (G == UHEADS && use_union && part_buf != nullptr &&
         part_floats * sizeof(float) >= sizeof(UnionTile) + 256u) {
         const size_t scratch_b = part_floats * sizeof(float);
