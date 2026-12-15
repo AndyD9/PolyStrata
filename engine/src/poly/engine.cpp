@@ -6771,6 +6771,7 @@ void Engine::narrow_stage() {
 void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
+    on_end_read();
     lend_give();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
@@ -7166,17 +7167,6 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             need_pin = true;
             break;
         }
-    if (need_pin && slot_max_ > loan_pin_bytes_) {
-        for (int b = 0; b < 2; ++b) {
-            if (!loan_pin_[b]) loan_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned loan return");
-            if (!loan_pin_ev_[b]) {
-                cudaEvent_t ev = nullptr;
-                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync), "loan pin event");
-                loan_pin_ev_[b] = ev;
-            }
-        }
-        loan_pin_bytes_ = slot_max_;
-    }
     loan_ret_.entries = std::move(entries);
     loan_ret_.landed = 0;
     loan_ret_.published = 0;
@@ -7184,12 +7174,24 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
     loan_ret_.recorded.store(0, std::memory_order_relaxed);
     loan_ret_.done.store(false, std::memory_order_relaxed);
     try {
+        if (need_pin && slot_max_ > loan_pin_bytes_) {
+            for (int b = 0; b < 2; ++b) {
+                if (!loan_pin_[b]) loan_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned loan return");
+                if (!loan_pin_ev_[b]) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync), "loan pin event");
+                    loan_pin_ev_[b] = ev;
+                }
+            }
+            loan_pin_bytes_ = slot_max_;
+        }
         loan_ret_.worker = std::thread([this] {
             copy_loan_batches();
             loan_ret_.done.store(true, std::memory_order_release);
         });
     } catch (...) {
-        // Fallback: upload synchronously on st_ if thread spawn fails
+        // Fallback: upload synchronously on st_ if pinned host alloc (WDDM pressure) or thread spawn fails
+        (void) cudaGetLastError();
         const bool was_all_cached = all_cached();
         std::vector<LoanEntry> fallback = std::move(loan_ret_.entries);
         for (const LoanEntry& le : fallback) {
@@ -7210,6 +7212,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
         sync_st("the expert cache");
         for (const LoanEntry& le : fallback)
             if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+        loan_ret_.done.store(true, std::memory_order_release);
         if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
     }
 #endif
@@ -8555,10 +8558,13 @@ void Engine::load(const Options& o) {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (DenseTc::enabled()) {
-        // STRATA_POLY_DENSE_TC_KEEP=1 (opt-in, Qwen4): DenseTc keeps its prompt scratch from load (DenseTc::reserve())
+        // Qwen4 keeps its ~13.6 MiB DenseTc prompt scratch resident by default so 32K/64K KV growth on 8 GB GPUs
+        // never starves DenseTc prefill (+49% pp32768) and multi-turn resume avoids cudaFree/cudaMalloc thrash;
+        // STRATA_POLY_DENSE_TC_KEEP=0 restores lazy per-read allocation.
         const MetaValue* ga = gg_->get("general.architecture");
         const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
-        dense_tc_ = std::make_unique<DenseTc>(ga && ga->s == "qwen4exp" && keep && keep[0] == '1');
+        const bool keep_q4 = (ga && ga->s == "qwen4exp") && !(keep && keep[0] == '0');
+        dense_tc_ = std::make_unique<DenseTc>(keep_q4);
     }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;

@@ -466,16 +466,13 @@ bool DenseTc::thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int ns
 
 bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcept {
     if (!sm80_ || !enabled()) return false;
-    if (ggml_type == kTypeQ8Planes_Id && prefill_q8::q8_tc_enabled()) {
+    if ((ggml_type == kTypeQ8Planes_Id || ggml_type == kTypeQ8_0_Id) && prefill_q8::q8_tc_enabled()) {
         return n >= 32 && n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
     }
-    if (n < min_rows()) return false;
-    if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
-        return n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
-    }
     if (ggml_type == kTypeBF16_Id) {
-        return n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
+        return n >= 32 && n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
     }
+    if (n < min_rows()) return false;
     // Keep Strata's INT8 Tensor Core kernel (i8m_kernel) for quantized types it already handles;
     // only accelerate quantized dense projections that would otherwise fall back to slower paths.
     if (strata::kernels::gemm_iq_i8_takes(ggml_type, n_in)) return false;

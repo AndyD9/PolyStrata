@@ -615,7 +615,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg = nullptr, void* q8_out = nullptr);
+                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0);
 
 /// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
 /// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).

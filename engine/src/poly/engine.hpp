@@ -591,6 +591,9 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read();
+    /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
+    /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
+    virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -918,6 +921,7 @@ protected:
     virtual void on_trunk_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_end_read() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}

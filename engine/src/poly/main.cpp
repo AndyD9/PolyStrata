@@ -654,6 +654,8 @@ struct Session {
     int most;                             // the tokens of a window at most; 1: no guesses
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
+    std::vector<int32_t> repeats_synced;
+    strata::poly::ContextSuffixAutomaton sam;
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
@@ -1028,6 +1030,7 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+        if (!pictures_any) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
@@ -1142,12 +1145,23 @@ struct Session {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
             return !(v != nullptr && v[0] == '0');
         }();
-        strata::poly::ContextSuffixAutomaton sam;
         if (look) {
-            repeats.reset();
-            repeats.append(history.data(), history.size());
+            const size_t prev_n = repeats_synced.size();
+            const bool prefix_ok =
+                history.size() >= prev_n &&
+                (prev_n == 0 || std::memcmp(repeats_synced.data(), history.data(), prev_n * sizeof(int32_t)) == 0);
+            if (prefix_ok) {
+                if (history.size() > prev_n) {
+                    repeats.append(history.data() + prev_n, history.size() - prev_n);
+                    repeats_synced.insert(repeats_synced.end(), history.begin() + (ptrdiff_t) prev_n, history.end());
+                }
+            } else {
+                repeats.reset();
+                repeats.append(history.data(), history.size());
+                repeats_synced = history;
+            }
         }
-        if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
+        if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -1164,7 +1178,10 @@ struct Session {
             ++r.produced;
             flush_decode_window(false);
             history.push_back(t);
-            if (look) repeats.append(t);
+            if (look) {
+                repeats.append(t);
+                repeats_synced.push_back(t);
+            }
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
@@ -1180,7 +1197,10 @@ struct Session {
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
             const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
-            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(63, burst_max) : most;
+            // Cap SAM burst verify at 15 (the captured RO-verify CUDA Graph horizon): M=15 verifies in ~6 ms inside
+            // a captured CUDA Graph with zero GDN snapshots, whereas M=31/63 falls off RO-verify into uncaptured
+            // mmvq_slots_kernel + cuLibraryLoadData (~100-188 ms).
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(15, burst_max) : most;
             int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
@@ -1338,8 +1358,10 @@ struct Session {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
                         const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
-                        if (burst_want > most) {
-                            const int bt = burst_want;
+                        // Quantize RO-verify burst size to {12, 15} (matching Tier 3) so CUDA Graph capture never thrashes
+                        // across 9/10/11/13/14; shorter matches run inside the already-captured most=8 graph.
+                        const int bt = burst_want >= 15 ? 15 : (burst_want >= 12 ? 12 : 0);
+                        if (bt > most) {
                             w[0] = t;
                             std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);
                             prefetched_draft = false;

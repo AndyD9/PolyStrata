@@ -92,6 +92,8 @@ protected:
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
+    void on_end_read() override;
+    void set_prompt_end_hint(int64_t end_pos) override { prompt_end_hint_ = end_pos; }
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
@@ -786,6 +788,11 @@ private:
     bool df2_l36_ev_ready_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    int64_t prompt_end_hint_ = -1;
+    int64_t df2_ring_start_ = -1;
+    int64_t df2_ring_end_ = 0;
+    int64_t dmtp_ring_start_ = -1;
+    int64_t dmtp_ring_end_ = 0;
     int df2_owner_seq_ = -1;        ///< Hybrid DFlash2: seq owning df2_'s KV ring (-1 = unowned)
     int64_t df2_synced_pos_ = -1;   ///< Hybrid DFlash2: pos through which owner seq's taps are synced (-1 = stale)
     int64_t df2_warm_tokens_ = 0;   ///< Hybrid DFlash2: contiguous warm context tokens in df2_'s ring

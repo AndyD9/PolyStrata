@@ -5825,15 +5825,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
                 void* q8_sub = q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) off * (hq >> 5) * 36) : nullptr;
                 float* out_sub = q_wo ? nullptr : (att_ + (size_t) off * hq);
+                const int kv_hint = (int) std::min<int64_t>(pos + off + m, INT_MAX);
                 const bool ok = nvfp4_kv()
                     ? q4_qsa_attend_v3(q_ + (size_t) off * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
                                        S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                                        out_sub, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                                       attn_scale_, 0, st_, qg_sub, q8_sub)
+                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint)
                     : q4_qsa_attend_v3(q_ + (size_t) off * hq, kc, vc, kq8, vq8,
                                        nullptr, nullptr, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                                        out_sub, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                                       attn_scale_, 0, st_, qg_sub, q8_sub);
+                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint);
                 if (ok) continue;
                 all_v3_fused = false;
                 try_v3_fused = false;
@@ -6515,20 +6516,29 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 }
 #endif
             } else if (!recording_ && !df2_in_replay_) {
-                const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
-                const size_t spitch = (size_t) n_embd_ * sizeof(float);
-                const int64_t p0 = pos_;
-                int off = 0;
-                while (off < n) {
-                    const int rslot = (int) ((p0 + off) % kDf2Ring);
-                    const int m = std::min(n - off, kDf2Ring - rslot);
-                    float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
-                    const float* src = xn_ + (size_t) off * (size_t) n_embd_;
-                    ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
-                       "df2 tap d2h");
-                    off += m;
+                const int64_t keep = df2_->config().use_sliding_window
+                                         ? std::min<int64_t>(df2_->config().sliding_window, kDf2Ring)
+                                         : kDf2Ring;
+                const bool skip_early_df2 =
+                    df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos_ + n) <= (prompt_end_hint_ - keep);
+                if (!skip_early_df2) {
+                    const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
+                    const size_t spitch = (size_t) n_embd_ * sizeof(float);
+                    const int64_t p0 = pos_;
+                    int off = 0;
+                    while (off < n) {
+                        const int rslot = (int) ((p0 + off) % kDf2Ring);
+                        const int m = std::min(n - off, kDf2Ring - rslot);
+                        float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                        const float* src = xn_ + (size_t) off * (size_t) n_embd_;
+                        ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
+                           "df2 tap d2h");
+                        off += m;
+                    }
+                    df2_ring_dirty_ = true;
+                    if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
+                    if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
                 }
-                df2_ring_dirty_ = true;
             }
         }
     }
@@ -6720,40 +6730,51 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 float* dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 DFlash2Drafter::tap_hc_mean(r_, dst, (int64_t) nt * n_embd_, n_embd_, hc_, n, st_);
             } else if (!recording_) {
+                const int64_t keep = df2_->config().use_sliding_window
+                                         ? std::min<int64_t>(df2_->config().sliding_window, kDf2Ring)
+                                         : kDf2Ring;
+                const bool skip_early_df2 =
+                    df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos_ + n) <= (prompt_end_hint_ - keep);
+                if (!skip_early_df2) {
 #if defined(STRATA_GPU_METAL)
-                if (d_df2_ring_) {
-                    // Metal UMA zero-blit path: write HC mean directly into unified h_df2_ring_ (<=2 dispatches, 0 blits).
-                    const int64_t p0 = pos_;
-                    int off = 0;
-                    while (off < n) {
-                        const int rslot = (int) ((p0 + off) % kDf2Ring);
-                        const int m = std::min(n - off, kDf2Ring - rslot);
-                        float* dst = d_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
-                        DFlash2Drafter::tap_hc_mean(r_ + (size_t) off * (size_t) hc_dim_, dst,
-                                                    (int64_t) nt * n_embd_, n_embd_, hc_, m, st_);
-                        off += m;
-                    }
-                    df2_ring_dirty_ = true;
-                } else
+                    if (d_df2_ring_) {
+                        // Metal UMA zero-blit path: write HC mean directly into unified h_df2_ring_ (<=2 dispatches, 0 blits).
+                        const int64_t p0 = pos_;
+                        int off = 0;
+                        while (off < n) {
+                            const int rslot = (int) ((p0 + off) % kDf2Ring);
+                            const int m = std::min(n - off, kDf2Ring - rslot);
+                            float* dst = d_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                            DFlash2Drafter::tap_hc_mean(r_ + (size_t) off * (size_t) hc_dim_, dst,
+                                                        (int64_t) nt * n_embd_, n_embd_, hc_, m, st_);
+                            off += m;
+                        }
+                        df2_ring_dirty_ = true;
+                        if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
+                        if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
+                    } else
 #endif
-                {
-                    // Prompt prefill (read() or large eval()): write HC mean into dead gr_gate_, then D2H into pinned ring.
-                    DFlash2Drafter::tap_hc_mean(r_, gr_gate_, n_embd_, n_embd_, hc_, n, st_);
-                    const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
-                    const size_t spitch = (size_t) n_embd_ * sizeof(float);
-                    const int64_t p0 = pos_;
-                    int off = 0;
-                    while (off < n) {
-                        const int rslot = (int) ((p0 + off) % kDf2Ring);
-                        const int m = std::min(n - off, kDf2Ring - rslot);
-                        float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
-                        const float* src = gr_gate_ + (size_t) off * (size_t) n_embd_;
-                        ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost,
-                                             cs(st_)),
-                           "df2 tap d2h");
-                        off += m;
+                    {
+                        // Prompt prefill (read() or large eval()): write HC mean into dead gr_gate_, then D2H into pinned ring.
+                        DFlash2Drafter::tap_hc_mean(r_, gr_gate_, n_embd_, n_embd_, hc_, n, st_);
+                        const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
+                        const size_t spitch = (size_t) n_embd_ * sizeof(float);
+                        const int64_t p0 = pos_;
+                        int off = 0;
+                        while (off < n) {
+                            const int rslot = (int) ((p0 + off) % kDf2Ring);
+                            const int m = std::min(n - off, kDf2Ring - rslot);
+                            float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                            const float* src = gr_gate_ + (size_t) off * (size_t) n_embd_;
+                            ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost,
+                                                 cs(st_)),
+                               "df2 tap d2h");
+                            off += m;
+                        }
+                        df2_ring_dirty_ = true;
+                        if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
+                        if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
                     }
-                    df2_ring_dirty_ = true;
                 }
             }
         }
@@ -6923,6 +6944,8 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
             cur += m;
         }
         df2_ring_dirty_ = false;
+        df2_ring_start_ = -1;
+        df2_ring_end_ = 0;
         return;
     }
 #endif
@@ -6937,10 +6960,14 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
         cur += m;
     }
     df2_ring_dirty_ = false;
+    df2_ring_start_ = -1;
+    df2_ring_end_ = 0;
 }
 
 void Qwen4::dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p0, int n) {
     if (!dmtp_ || n <= 0 || slot < 0 || dmtp_ring_cap_ <= 0) return;
+    const int64_t keep = std::min<int64_t>(dmtp_ring_cap_, dmtp_->full_ring_cap());
+    if (prompt_end_hint_ > 0 && (p0 + n) <= (prompt_end_hint_ - keep)) return;
     const int nt = dmtp_->n_taps();
     const size_t need = (size_t) dmtp_ring_cap_ * (size_t) nt * (size_t) n_embd_;
     if (h_dmtp_ring_.size() != need) h_dmtp_ring_.resize(need, 0u);
@@ -6959,6 +6986,8 @@ void Qwen4::dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p
         off += m;
     }
     dmtp_ring_dirty_ = true;
+    if (dmtp_ring_start_ < 0 || p0 < dmtp_ring_start_) dmtp_ring_start_ = p0;
+    if (p0 + n > dmtp_ring_end_) dmtp_ring_end_ = p0 + n;
 }
 
 void Qwen4::flush_dmtp_pending() {
@@ -6996,6 +7025,8 @@ void Qwen4::upload_dmtp_ring(int64_t pos0, int64_t n) {
         cur += m;
     }
     dmtp_ring_dirty_ = false;
+    dmtp_ring_start_ = -1;
+    dmtp_ring_end_ = 0;
 }
 
 void Qwen4::on_trunk_done(int64_t pos0, int n) {
@@ -7030,19 +7061,34 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
     if (dmtp_ && n > 0) {
         dmtp_early_n_ = 0;
         dmtp_in_window_out_ = false;
-        if (dmtp_ring_dirty_) {
+        const bool defer_dmtp = in_read_ && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
+        if (defer_dmtp) {
             if (dmtp_pending_n_ > 0) flush_dmtp_pending();
-            upload_dmtp_ring(pos0, n);
         } else {
-            if (dmtp_l39_slot_ >= 0 && n <= DmtpDrafter::kMaxWindowRows) {
-                const int nt = dmtp_->n_taps();
-                gr_read(out_hc_, hn_ + (size_t) hc_dim_, ao_, nullptr, nullptr, n);
-                float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
-                DmtpDrafter::tap_copy_rows(ao_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+            const bool ring_covers_eval = dmtp_ring_dirty_ && dmtp_ring_end_ >= pos0 + n;
+            if (dmtp_ring_dirty_ && !ring_covers_eval) {
+                if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+                if (dmtp_ring_start_ >= 0 && dmtp_ring_end_ > dmtp_ring_start_)
+                    upload_dmtp_ring(dmtp_ring_start_, dmtp_ring_end_ - dmtp_ring_start_);
+                else
+                    dmtp_ring_dirty_ = false;
             }
-            ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
-            dmtp_pending_pos0_ = pos0;
-            dmtp_pending_n_ = n;
+            if (dmtp_ring_dirty_) {
+                if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+                const int64_t p0 = dmtp_ring_start_ >= 0 ? dmtp_ring_start_ : pos0;
+                const int64_t pe = dmtp_ring_end_ > p0 ? dmtp_ring_end_ : (pos0 + n);
+                upload_dmtp_ring(p0, pe - p0);
+            } else if (!in_read_ && n <= DmtpDrafter::kMaxWindowRows) {
+                if (dmtp_l39_slot_ >= 0) {
+                    const int nt = dmtp_->n_taps();
+                    gr_read(out_hc_, hn_ + (size_t) hc_dim_, ao_, nullptr, nullptr, n);
+                    float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
+                    DmtpDrafter::tap_copy_rows(ao_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+                }
+                ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
+                dmtp_pending_pos0_ = pos0;
+                dmtp_pending_n_ = n;
+            }
         }
     }
     if (BasinKvPool* bkv = basinkv_cur(); bkv && draft_ && (int) slots_.size() > n_layer_ && n > 0) {
@@ -7054,13 +7100,29 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
     df2_early_n_ = 0;
     df2_fused_n_ = 0;
     ensure_df2_owner_for_pos(pos0);
-    if (df2_ring_dirty_) {
+    const bool defer_df2 =
+        in_read_ && df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
+    if (defer_df2) {
         if (df2_pending_n_ > 0) flush_df2_pending();
-        upload_df2_ring(pos0, n);
     } else {
-        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
-        df2_pending_pos0_ = pos0;
-        df2_pending_n_ = n;
+        const bool df2_ring_covers_eval = df2_ring_dirty_ && df2_ring_end_ >= pos0 + n;
+        if (df2_ring_dirty_ && !df2_ring_covers_eval) {
+            if (df2_pending_n_ > 0) flush_df2_pending();
+            if (df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_)
+                upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+            else
+                df2_ring_dirty_ = false;
+        }
+        if (df2_ring_dirty_) {
+            if (df2_pending_n_ > 0) flush_df2_pending();
+            const int64_t p0 = df2_ring_start_ >= 0 ? df2_ring_start_ : pos0;
+            const int64_t pe = df2_ring_end_ > p0 ? df2_ring_end_ : (pos0 + n);
+            upload_df2_ring(p0, pe - p0);
+        } else if (!in_read_ && n <= DFlash2Drafter::kLandingRows) {
+            ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
+            df2_pending_pos0_ = pos0;
+            df2_pending_n_ = n;
+        }
     }
     df2_synced_pos_ = pos0 + n;
     df2_warm_tokens_ += n;
@@ -7071,16 +7133,50 @@ void Qwen4::on_read_done(int64_t pos0, int n) {
         dmtp_early_n_ = 0;
         dmtp_in_window_out_ = false;
         if (dmtp_pending_n_ > 0) flush_dmtp_pending();
-        if (dmtp_ring_dirty_) upload_dmtp_ring(pos0, n);
+        const bool defer_dmtp = prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
+        if (!defer_dmtp && dmtp_ring_dirty_) {
+            const int64_t p0 = dmtp_ring_start_ >= 0 ? dmtp_ring_start_ : pos0;
+            const int64_t pe = dmtp_ring_end_ > p0 ? dmtp_ring_end_ : (pos0 + n);
+            upload_dmtp_ring(p0, pe - p0);
+        }
     }
     if (!df2_ || n <= 0) return;
     df2_early_n_ = 0;
     df2_fused_n_ = 0;
     ensure_df2_owner_for_pos(pos0);
     if (df2_pending_n_ > 0) flush_df2_pending();
-    if (df2_ring_dirty_) upload_df2_ring(pos0, n);
+    const bool defer_df2 = df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos0 + n) < prompt_end_hint_;
+    if (!defer_df2 && df2_ring_dirty_) {
+        const int64_t p0 = df2_ring_start_ >= 0 ? df2_ring_start_ : pos0;
+        const int64_t pe = df2_ring_end_ > p0 ? df2_ring_end_ : (pos0 + n);
+        upload_df2_ring(p0, pe - p0);
+    }
     df2_synced_pos_ = pos0 + n;
     df2_warm_tokens_ += n;
+}
+
+void Qwen4::on_end_read() {
+    prompt_end_hint_ = -1;
+    if (dmtp_ && dmtp_ring_dirty_) {
+        if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+        if (dmtp_ring_start_ >= 0 && dmtp_ring_end_ > dmtp_ring_start_)
+            upload_dmtp_ring(dmtp_ring_start_, dmtp_ring_end_ - dmtp_ring_start_);
+        else {
+            dmtp_ring_dirty_ = false;
+            dmtp_ring_start_ = -1;
+            dmtp_ring_end_ = 0;
+        }
+    }
+    if (df2_ && df2_ring_dirty_) {
+        if (df2_pending_n_ > 0) flush_df2_pending();
+        if (df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_)
+            upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+        else {
+            df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
+        }
+    }
 }
 
 void Qwen4::on_keep_replay(bool active) {
@@ -7346,6 +7442,8 @@ void Qwen4::on_reset() {
         dmtp_early_pos0_ = 0;
         dmtp_early_n_ = 0;
         dmtp_ring_dirty_ = false;
+        dmtp_ring_start_ = -1;
+        dmtp_ring_end_ = 0;
         dmtp_in_window_out_ = false;
         dmtp_last_anchor_ = -1;
         dmtp_last_offered_ = 0;
@@ -7362,6 +7460,8 @@ void Qwen4::on_reset() {
             df2_fused_pos0_ = 0;
             df2_fused_n_ = 0;
             df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
             df2_owner_seq_ = bound_;
             df2_synced_pos_ = 0;
             df2_warm_tokens_ = 0;
@@ -7372,8 +7472,12 @@ void Qwen4::on_reset() {
 
 void Qwen4::on_burst_rollback() {
     df2_ring_dirty_ = false;
+    df2_ring_start_ = -1;
+    df2_ring_end_ = 0;
     df2_early_n_ = 0;
     dmtp_ring_dirty_ = false;
+    dmtp_ring_start_ = -1;
+    dmtp_ring_end_ = 0;
     dmtp_early_n_ = 0;
     dmtp_in_window_out_ = false;
 }
@@ -9046,6 +9150,8 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
             df2_fused_pos0_ = 0;
             df2_fused_n_ = 0;
             df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
             df2_synced_pos_ = -1;
             df2_warm_tokens_ = 0;
         }
@@ -9066,6 +9172,8 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         df2_early_pos0_ = 0;
         df2_early_n_ = 0;
         df2_ring_dirty_ = false;
+        df2_ring_start_ = -1;
+        df2_ring_end_ = 0;
     }
     if (dmtp_) {
         dmtp_->reset();
@@ -9074,6 +9182,8 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         dmtp_early_pos0_ = 0;
         dmtp_early_n_ = 0;
         dmtp_ring_dirty_ = false;
+        dmtp_ring_start_ = -1;
+        dmtp_ring_end_ = 0;
         dmtp_in_window_out_ = false;
         dmtp_last_anchor_ = -1;
         dmtp_last_offered_ = 0;
