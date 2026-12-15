@@ -406,7 +406,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 31;
+constexpr uint32_t kPolyEngineAbiRev = 32;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1523,21 +1523,32 @@ protected:
     struct SameX {
         Engine& e;
         explicit SameX(Engine& en) : e(en) {
-            if (e.same_x_++ == 0) e.held_x_ = nullptr;
+            if (e.same_x_++ == 0) e.drop_held_x();
         }
         ~SameX() {
-            if (--e.same_x_ == 0) e.held_x_ = nullptr;
+            if (--e.same_x_ == 0) e.drop_held_x();
         }
         SameX(const SameX&) = delete;
         SameX& operator=(const SameX&) = delete;
     };
     static bool quantize_once();
+#if defined(STRATA_GPU_METAL)
+    uint64_t held_x_epoch() noexcept;
+    void invalidate_held_x_epoch() noexcept;
+#endif
+    void drop_held_x() noexcept {
+        held_x_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+        if (held_x_epoch_) invalidate_held_x_epoch();
+#endif
+    }
     /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type) {
         if (same_x_ == 0) return;
+        drop_held_x();
         held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
     }
-    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -2363,6 +2374,9 @@ protected:
     const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
+#if defined(STRATA_GPU_METAL)
+    uint64_t held_x_epoch_ = 0;  ///< Unique while mqx_ holds the same activation across dense INT8 projections.
+#endif
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...

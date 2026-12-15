@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (466)
+## Switches you can turn on (469)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -189,6 +189,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_BELL_DIRECT` | on / off | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | - |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_DENSE_I8` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_DF2_MMA` | on / off | Mac | - |
 | `STRATA_METAL_DF2_ZERO_BLIT` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
@@ -204,6 +205,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_M5_DECODE` | on / off | Mac | - |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
 | `STRATA_METAL_MOE_DQ_MIN_ROWS` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_I8` | text | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_I8_MIN_ROWS` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MPP_VERIFY` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
@@ -483,7 +486,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (237)
+## Switches that go back to earlier behaviour (238)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -541,6 +544,7 @@ version made it the default.
 | `STRATA_METAL_AUTOTUNE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL` | on / off | Mac | - | - |
 | `STRATA_METAL_DEDUP_256` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_DENSE_I8_XCACHE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DF2_FUSE_NEXT` | on / off | Mac | - | - |
 | `STRATA_METAL_DQ_CACHE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - | [MAC.md](MAC.md) |
