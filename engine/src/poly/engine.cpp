@@ -1573,6 +1573,7 @@ Engine::~Engine() {
     for (void* e : gather_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* p : dev_allocs_) cudaFree(p);
+    clear_tracked_dev_allocs();
     for (Kv& k : kv_) vmm_free(k);
     for (Kv& k : kv_lazy_) vmm_free(k);
     for (Seq& q : seqs_) {
@@ -1641,7 +1642,48 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
                                  " MiB): " + cudaGetErrorString(e));
     }
     dev_allocs_.push_back(p);
+    track_dev_alloc(p, std::max<size_t>(bytes, 256));
     return p;
+}
+
+void Engine::track_dev_alloc(void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return;
+    auto [it, inserted] = dev_alloc_sizes_.emplace(ptr, bytes);
+    if (inserted) {
+        dev_alloc_bytes_ = vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(bytes));
+    } else {
+        dev_alloc_bytes_ = vram_saturating_sub(dev_alloc_bytes_, static_cast<uint64_t>(it->second));
+        it->second = bytes;
+        dev_alloc_bytes_ = vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(bytes));
+    }
+}
+
+void Engine::untrack_dev_alloc(void* ptr) {
+    if (!ptr) return;
+    auto it = dev_alloc_sizes_.find(ptr);
+    if (it == dev_alloc_sizes_.end()) return;
+    dev_alloc_bytes_ = vram_saturating_sub(dev_alloc_bytes_, static_cast<uint64_t>(it->second));
+    dev_alloc_sizes_.erase(it);
+}
+
+void Engine::clear_tracked_dev_allocs() {
+    dev_alloc_sizes_.clear();
+    dev_alloc_bytes_ = 0;
+    max_vram_exceeded_warned_ = false;
+}
+
+uint64_t Engine::engine_ledger_vram_bytes() const {
+    return vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(pool_bytes_total()));
+}
+
+uint64_t Engine::engine_vram_used_bytes(const VramBudgetSnapshot* snap) const {
+    const uint64_t ledger = engine_ledger_vram_bytes();
+    if (snap != nullptr && snap->dxgi_valid) {
+        const uint64_t effective_dxgi =
+            vram_saturating_sub(snap->dxgi_usage_bytes, snap->pending_dxgi_reclaim_bytes);
+        return std::max(ledger, effective_dxgi);
+    }
+    return ledger;
 }
 
 void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live) {
@@ -2020,6 +2062,7 @@ VramBudgetConfig Engine::vram_budget_config() const {
     }
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
+    cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
     cfg.ignore_dxgi_budget = vram_physical_;
@@ -2051,6 +2094,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         cached.kv_step_bytes = cur_kv_step;
         cached.extra_need_bytes = extra_need_bytes;
         cached.pending_dxgi_reclaim_bytes = dxgi_reclaim_.pending_bytes();
+        cached.engine_used_bytes = engine_vram_used_bytes(&cached);
         return cached;
     }
     VramBudgetSnapshot snap{};
@@ -2069,6 +2113,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     }
 #endif
     snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
+    snap.engine_used_bytes = engine_vram_used_bytes(&snap);
     vram_limiter_.record_poll(now_ms, cur_kv_step, snap);
     return snap;
 }
@@ -3149,6 +3194,7 @@ void Engine::metal_cover(int64_t end) {
         if (!p) return;
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
         if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+        untrack_dev_alloc(p);
         ck(cudaFree(p), "retiring a Metal attention cache");
     };
     const std::vector<Buf> old = bufs_;
@@ -5274,6 +5320,28 @@ void Engine::fill_expert_cache() {
     if (expert_cap_ == 0) std::fprintf(stderr, "strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
     if (!claim_later && free_b <= reserve) return short_of(0, 0);
 
+    // Opt-in per-model VRAM ceiling (--max-vram-mib / STRATA_MAX_VRAM_MIB, #758)
+    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (max_vram_bytes > 0) {
+        const VramBudgetSnapshot cap_snap = query_vram_snapshot(0, /*force=*/true);
+        const uint64_t requested_room = vram_saturating_sub(static_cast<uint64_t>(free_b), static_cast<uint64_t>(reserve));
+        const MaxVramCacheCapResult cap = clamp_cache_budget_to_max_vram(
+            requested_room, max_vram_bytes, cap_snap.engine_used_bytes,
+            static_cast<uint64_t>(post_cache), cap_snap.vpool_bytes);
+        if (cap.mandatory_exceeds_cap && !max_vram_exceeded_warned_) {
+            max_vram_exceeded_warned_ = true;
+            const uint64_t mandatory_mib = (cap.mandatory_bytes + (uint64_t(1) << 20) - 1) >> 20;
+            std::fprintf(stderr,
+                         "strata-poly: warning: mandatory non-expert VRAM footprint (%llu MiB) exceeds "
+                         "--max-vram-mib (%d MiB); keeping 0 routed experts in VRAM\n",
+                         static_cast<unsigned long long>(mandatory_mib), opt_.max_vram_mib);
+        }
+        if (cap.capped_cache_bytes == 0) return short_of(0, 0);
+        if (cap.clamped) {
+            free_b = static_cast<size_t>(vram_saturating_add(static_cast<uint64_t>(reserve), cap.capped_cache_bytes));
+        }
+    }
+
     struct Cand {
         int il, e;
         size_t bytes;
@@ -6133,6 +6201,7 @@ void Engine::resize_card_cache(int mib) {
         exp_ = nullptr;
     } else if (exp_) {
         dev_allocs_.erase(std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) exp_));
+        untrack_dev_alloc(exp_);
         ck(cudaFree(exp_), "resize");
         exp_ = nullptr;
     }
@@ -6165,7 +6234,12 @@ void Engine::resize_card_cache(int mib) {
             dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
             if (rel > 0) vram_limiter_.reset();
         } else if (plan.claim_cap_bytes >= pg_) {
-            const size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+            size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+            const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+            if (max_vram_bytes > 0) {
+                const uint64_t cap_headroom = vram_saturating_sub(max_vram_bytes, engine_vram_used_bytes(&pre_unmap_snap));
+                add_cap = std::min<size_t>(add_cap, static_cast<size_t>(std::min<uint64_t>(cap_headroom, (uint64_t) SIZE_MAX)));
+            }
             size_t claimed = 0;
             const size_t limit_pool = vpool_bytes() + add_cap;
             if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
@@ -11380,6 +11454,7 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
             if (new_dev) {
                 auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) new_dev);
                 if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+                untrack_dev_alloc(new_dev);
                 cudaFree(new_dev);
             }
             throw;

@@ -5115,6 +5115,8 @@ void usage() {
                  "                         thirty-second of the card, 256 to 768, or a sixteenth, 512 to 1024,\n"
                  "                         when the PC's free RAM is within 4 GiB of the model's files, and then\n"
                  "                         kept whole; else half of it after the first request)\n"
+                 "  --max-vram-mib N       opt-in per-model VRAM ceiling in MiB (0 disables; also\n"
+                 "                         STRATA_MAX_VRAM_MIB; CLI overrides env)\n"
                  "  --vram-pool            claim the card's VRAM once at load (what is free but for the reserve above,\n"
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
@@ -5616,6 +5618,14 @@ int main(int argc, char** argv) {
         o.batch_mtp_mode = m;
         o.batch_mtp = m != BatchMtpMode::kOff;
     }
+    if (const char* v = std::getenv("STRATA_MAX_VRAM_MIB"); v && *v) {   // --max-vram-mib overrides it
+        int parsed_mib = 0;
+        if (!strata::poly::parse_max_vram_mib(v, parsed_mib)) {
+            std::fprintf(stderr, "strata-poly: STRATA_MAX_VRAM_MIB=%s: expected a non-negative integer MiB\n", v);
+            return 2;
+        }
+        o.max_vram_mib = parsed_mib;
+    }
     if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {   // --ple-direct / --ple-mmap override it
         std::string m(v);
         for (char& c : m) c = (char) std::tolower((unsigned char) c);
@@ -5721,6 +5731,15 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+        else if (a == "--max-vram-mib") {
+            const char* raw = val();
+            int parsed_mib = 0;
+            if (!strata::poly::parse_max_vram_mib(raw, parsed_mib)) {
+                std::fprintf(stderr, "strata-poly: --max-vram-mib %s: expected a non-negative integer MiB\n", raw);
+                return 2;
+            }
+            o.max_vram_mib = parsed_mib;
+        }
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--vram-physical" || a == "--vram-pool-physical") o.vram_physical = true;
         else if (a == "--expert-profile") o.profile = val();
