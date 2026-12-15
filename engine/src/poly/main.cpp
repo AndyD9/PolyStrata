@@ -1213,13 +1213,23 @@ struct Session {
                                              : 1.0f;
             // Online EMA latency tracker for 8-row window() vs 9..15-row RO burst_window() and Block 2 draft.
             double ema_win8_ms = all_cached_now ? 8.5 : 32.0;
+#if defined(STRATA_GPU_METAL)
+            // On Metal, M=8 runs single-sync fused DFlash2 + fused GR/MoE waves whereas M=9..15 RO burst uses
+            // unfused multi-chunk paths (~1.75x slower), so initialize the cost ratio and confidence gate higher.
+            double ema_burst15_ms = all_cached_now ? 15.0 : 42.0;
+#else
             double ema_burst15_ms = all_cached_now ? 12.0 : 40.0;
+#endif
             double ema_chain_draft_ms = 1.5;
             double ema_blk2_cal = 0.85;
             double ema_win8_tps = 0.0;
             double ema_chain_tps = 0.0;
             int chain_rounds = 0;
+#if defined(STRATA_GPU_METAL)
+            const float def_chain_thresh = all_cached_now ? 0.25f : (cache_frac_now >= 0.35f ? 0.15f : 0.25f);
+#else
             const float def_chain_thresh = all_cached_now ? 0.05f : (cache_frac_now >= 0.35f ? 0.10f : 0.20f);
+#endif
             float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
             const int mtp_cum_env = Guesses::mtp_cum_env();
             const bool use_mtp_cum =
@@ -1616,8 +1626,9 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && most > 1 && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
-                        active_tree == nullptr && sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
+                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
+                        s.temperature <= 0.0f && !use.lookup && active_tree == nullptr &&
+                        sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
@@ -1711,7 +1722,7 @@ struct Session {
                         int ext_total = n_blk1;
                         bool did_chain = false;
                         // Tier 2: zero-cost SAM tail continuation right after Block 1's neural drafts [d[0..6]]
-                        if (omni_tree_on) {
+                        if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f)) {
                             int32_t tail_buf[8] = {};
                             int tail_match = 0;
                             const int tail_k = sam.propose_after(d, n_blk1, ext_cap - 1 - n_blk1, tail_buf, &tail_match);
@@ -1735,9 +1746,15 @@ struct Session {
                                 sum_p += dp[i];
                             }
                             const float avg_p = sum_p / (float) n_blk1;
+#if defined(STRATA_GPU_METAL)
+                            const bool conf_ok = (prod_p >= chain_prod_thresh) ||
+                                                 (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.78f && dp[n_blk1 - 1] >= 0.55f) ||
+                                                 (all_cached_now && avg_p >= 0.88f && dp[n_blk1 - 1] >= 0.75f);
+#else
                             const bool conf_ok = (prod_p >= chain_prod_thresh) ||
                                                  (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.72f && dp[n_blk1 - 1] >= 0.45f) ||
                                                  (all_cached_now && avg_p >= 0.80f && dp[n_blk1 - 1] >= 0.65f);
+#endif
                             if (conf_ok) {
                                 int32_t d2[8] = {};
                                 float dp2[8] = {};
