@@ -1,5 +1,7 @@
 // metal/poly_tests/qwen4_parity.cpp - CPU reference parity tests for all Metal Qwen4 kernels + gdn_step_sigmoid.
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -16,6 +18,7 @@
 #include <deque>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <vector>
 
 namespace p = strata::poly;
@@ -2512,6 +2515,386 @@ int test_qsa_union_mpp_parity(g::Stream s) {
     return bad;
 }
 
+// 9) Regression tests for Apple10 decode optimizations:
+//    - q4_qsa_topk_small_{4,16} (register-cached parallel radix top-K for score_stride <= 4096)
+//    - q4_qsa_attend_gated_try / q4_qsa_merge_gate_q8_kernel (fused merge + sigmoid gate + Q8_1 quant)
+int test_qsa_topk_small_and_attend_gated(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+    std::mt19937 rng(202604);
+
+    // 9a) Verify hw_topo + STRATA_METAL_AUTOTUNE + STRATA_METAL_M5_DECODE default gating when env vars are unset.
+    auto check_auto_gate = [&](const char* env_name, auto set_ov, auto fn) {
+        if (p::metal_detail::parse_optional_bool_env(env_name) >= 0) return;
+        if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_M5_DECODE") >= 0) return;
+        set_ov(-1);
+        p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
+        t.is_apple10 = true;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        p::metal_detail::set_m5_decode_for_test(-1);
+        if (!fn()) {
+            std::printf("FAIL %s gate: expected true on simulated apple10 with autotune=1\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_metal_autotune_override_for_test(0);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false when autotune=0\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        p::metal_detail::set_m5_decode_for_test(0);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false when m5_decode=0\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_m5_decode_for_test(-1);
+        t.is_apple10 = false;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false on simulated non-apple10\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_m5_decode_for_test(-1);
+        p::metal_detail::set_metal_autotune_override_for_test(-1);
+        p::metal_detail::set_hw_topo_override_for_test(nullptr);
+    };
+    check_auto_gate("STRATA_METAL_QSA_TOPK_SMALL", p::set_qsa_topk_small_for_test, p::q4_metal_qsa_topk_small_enabled);
+    check_auto_gate("STRATA_METAL_QSA_MERGE_GATE_Q8", p::set_qsa_merge_gate_q8_for_test, p::q4_metal_qsa_merge_gate_q8_enabled);
+
+    // 9b) q4_qsa_topk_small_{4,16} bit-exact parity vs q4_qsa_topk_kernel across shapes, ties, NaN/Inf/-0/+0, at!=null, graph replay.
+    {
+        struct TopkCase {
+            const char* name;
+            int rows;
+            int score_stride;
+            int top_blocks;
+            int idx_block;
+            int64_t pos;
+            bool use_at;
+            int pattern;  // 0=random, 1=heavy_ties, 2=all_equal, 3=nan_inf_signed_zero
+        };
+        const TopkCase cases[] = {
+            {"trivial_small4",     4,  512, 512, 4,  1000, false, 0},
+            {"nv600_small4_r1",    1,  600, 512, 4,  2399, false, 0},
+            {"nv1024_small4_r4",   4, 1024, 512, 4,  4092, false, 0},
+            {"nv1024_ties_r8",     8, 1024, 512, 4,  4088, false, 1},
+            {"nv1024_equal_r2",    2, 1024, 256, 4,  4094, true,  2},
+            {"nv1024_nan_inf_r4",  4, 1024, 512, 4,  4092, true,  3},
+            {"nv1500_small16_r4",  4, 1536, 512, 4,  5996, false, 0},
+            {"nv4096_small16_r4",  4, 4096, 512, 4, 16380, false, 1},
+            {"nv4096_nan_at_r2",   2, 4096, 512, 4, 16382, true,  3},
+        };
+        std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+        for (const auto& tc : cases) {
+            const int sel_cap = tc.top_blocks * tc.idx_block + tc.idx_block;
+            std::vector<float> h_sc(size_t(tc.rows) * size_t(tc.score_stride), -INFINITY);
+            for (int r = 0; r < tc.rows; ++r) {
+                const int nv = int((tc.pos + r + 1) / tc.idx_block);
+                for (int b = 0; b < nv && b < tc.score_stride; ++b) {
+                    float v = dist(rng);
+                    if (tc.pattern == 1) {
+                        // Heavy exact ties near threshold + distinct tails
+                        v = (b % 7 == 0) ? 3.25f : ((b % 13 == 0) ? -1.5f : float((b * 17 + r * 3) % 29) * 0.25f);
+                    } else if (tc.pattern == 2) {
+                        v = 1.75f;
+                    } else if (tc.pattern == 3) {
+                        const int m = (b + r * 5) % 19;
+                        if (m == 0) v = std::numeric_limits<float>::quiet_NaN();
+                        else if (m == 1) v = -INFINITY;
+                        else if (m == 2) v = INFINITY;
+                        else if (m == 3) v = -0.0f;
+                        else if (m == 4) v = +0.0f;
+                    }
+                    h_sc[size_t(r) * size_t(tc.score_stride) + size_t(b)] = v;
+                }
+            }
+            Buffer dsc(h_sc);
+            Buffer dids0(size_t(tc.rows) * size_t(sel_cap) * 4), dcnt0(size_t(tc.rows) * 4);
+            Buffer dids1(size_t(tc.rows) * size_t(sel_cap) * 4), dcnt1(size_t(tc.rows) * 4);
+            Buffer dat(8);
+            const long long h_at = static_cast<long long>(tc.pos);
+            dat.put(&h_at, 8);
+            const long long* at_ptr = tc.use_at ? dat.as<long long>() : nullptr;
+            const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+            p::set_qsa_topk_small_for_test(0);
+            p::q4_qsa_topk(dsc.as(), tc.score_stride, dids0.as<int32_t>(), sel_cap, dcnt0.as<int32_t>(),
+                           tc.top_blocks, tc.idx_block, call_pos, tc.rows, s, at_ptr);
+            p::set_qsa_topk_small_for_test(1);
+            p::q4_qsa_topk(dsc.as(), tc.score_stride, dids1.as<int32_t>(), sel_cap, dcnt1.as<int32_t>(),
+                           tc.top_blocks, tc.idx_block, call_pos, tc.rows, s, at_ptr);
+            ck(g::stream_synchronize(s));
+
+            auto c0 = dcnt0.read<int32_t>(size_t(tc.rows));
+            auto c1 = dcnt1.read<int32_t>(size_t(tc.rows));
+            auto i0 = dids0.read<int32_t>(size_t(tc.rows) * size_t(sel_cap));
+            auto i1 = dids1.read<int32_t>(size_t(tc.rows) * size_t(sel_cap));
+            int mm = 0;
+            for (int r = 0; r < tc.rows; ++r) {
+                if (c0[size_t(r)] != c1[size_t(r)]) {
+                    if (mm < 4) std::printf("FAIL q4_qsa_topk_small %s r=%d cnt=%d ref=%d\n", tc.name, r, c1[size_t(r)], c0[size_t(r)]);
+                    ++mm;
+                    continue;
+                }
+                for (int j = 0; j < c0[size_t(r)]; ++j) {
+                    const size_t idx = size_t(r) * size_t(sel_cap) + size_t(j);
+                    if (i0[idx] != i1[idx]) {
+                        if (mm < 4) std::printf("FAIL q4_qsa_topk_small %s r=%d j=%d id=%d ref=%d\n", tc.name, r, j, i1[idx], i0[idx]);
+                        ++mm;
+                    }
+                }
+            }
+            std::printf("q4_qsa_topk_small %s: %d mismatches\n", tc.name, mm);
+            bad += mm;
+        }
+
+        // Graph capture + 2 replays for q4_qsa_topk_small_4 & q4_qsa_topk_small_16
+        for (int stride : {1024, 4096}) {
+            const int rows = 4, top_blocks = 512, idx_block = 4, sel_cap = top_blocks * idx_block + idx_block;
+            const int64_t pos = int64_t(stride) * idx_block - rows;
+            Buffer dsc(size_t(rows) * size_t(stride) * 4);
+            Buffer dids_g(size_t(rows) * size_t(sel_cap) * 4), dcnt_g(size_t(rows) * 4);
+            Buffer dids_r(size_t(rows) * size_t(sel_cap) * 4), dcnt_r(size_t(rows) * 4);
+
+            p::set_qsa_topk_small_for_test(1);
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_qsa_topk(dsc.as(), stride, dids_g.as<int32_t>(), sel_cap, dcnt_g.as<int32_t>(),
+                           top_blocks, idx_block, pos, rows, s, nullptr);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+
+            int gmm = 0;
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<float> h_sc(size_t(rows) * size_t(stride));
+                for (float& v : h_sc) v = dist(rng);
+                dsc.put(h_sc.data(), h_sc.size() * 4);
+                ck(g::graph_launch(gx, s));
+                p::set_qsa_topk_small_for_test(0);
+                p::q4_qsa_topk(dsc.as(), stride, dids_r.as<int32_t>(), sel_cap, dcnt_r.as<int32_t>(),
+                               top_blocks, idx_block, pos, rows, s, nullptr);
+                ck(g::stream_synchronize(s));
+                auto cg = dcnt_g.read<int32_t>(size_t(rows)), cr = dcnt_r.read<int32_t>(size_t(rows));
+                auto ig = dids_g.read<int32_t>(size_t(rows) * size_t(sel_cap)), ir = dids_r.read<int32_t>(size_t(rows) * size_t(sel_cap));
+                for (int r = 0; r < rows; ++r) {
+                    if (cg[size_t(r)] != cr[size_t(r)]) ++gmm;
+                    else for (int j = 0; j < cr[size_t(r)]; ++j)
+                        if (ig[size_t(r) * size_t(sel_cap) + size_t(j)] != ir[size_t(r) * size_t(sel_cap) + size_t(j)]) ++gmm;
+                }
+            }
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+            std::printf("q4_qsa_topk_small graph stride=%d: %d mismatches\n", stride, gmm);
+            bad += gmm;
+        }
+        p::set_qsa_topk_small_for_test(-1);
+    }
+
+    // 9c) q4_qsa_attend_gated_try / q4_qsa_merge_gate_q8_kernel parity + guards (null_q8_scales, rows>16, small scratch) + graph replay.
+    {
+        struct GateCase {
+            const char* name;
+            int rows;
+            int dim;
+            int n_head;
+            int n_kv;
+            int use_q8;
+            bool write_out;
+            int mpp_mode;  // 0=standard split, 1=union-MPP split if ready
+        };
+        const GateCase cases[] = {
+            {"f16_d128_r1_noout",  1, 128,  8, 2, 0, false, 0},
+            {"q8_d128_r2_out",     2, 128,  8, 2, 1, true,  0},
+            {"f16_d256_r1_noout",  1, 256, 16, 2, 0, false, 0},
+            {"q8_d256_r1_out",     1, 256, 16, 2, 1, true,  0},
+            {"q8_d256_r4_std",     4, 256, 16, 2, 1, false, 0},
+            {"q8_d256_r4_mpp",     4, 256, 16, 2, 1, false, 1},
+            {"f16_d256_r4_mpp",    4, 256, 16, 2, 0, true,  1},
+        };
+        const int n_cache = 256, sel_cap = 160;
+        for (const auto& tc : cases) {
+            setenv("STRATA_METAL_QSA_MPP", tc.mpp_mode ? "1" : "0", 1);
+            const float scale = 1.0f / std::sqrt(float(tc.dim));
+            auto q = values(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim), 0.4f);
+            auto qg = values(size_t(tc.rows) * size_t(tc.n_head) * size_t(2 * tc.dim), 0.7f);
+            auto kf = values(size_t(n_cache) * size_t(tc.n_kv) * size_t(tc.dim), 0.5f);
+            auto vf = values(size_t(n_cache) * size_t(tc.n_kv) * size_t(tc.dim), 0.5f);
+            std::vector<int32_t> h_ids(size_t(tc.rows) * size_t(sel_cap), 0), h_cnt(size_t(tc.rows), 0);
+            for (int r = 0; r < tc.rows; ++r) {
+                h_cnt[size_t(r)] = 96 + (r * 13) % 60;
+                for (int j = 0; j < h_cnt[size_t(r)]; ++j)
+                    h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = (j * 5 + r * 3) % n_cache;
+            }
+            Buffer dq(q), dqg(qg), dkf(kf), dvf(vf), dids(h_ids.size() * 4), dcnt(size_t(tc.rows) * 4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), h_cnt.size() * 4);
+
+            const size_t kv_cols = size_t(tc.n_kv) * size_t(tc.dim);
+            Buffer dk16(tc.use_q8 ? 4 : size_t(n_cache) * kv_cols * 2);
+            Buffer dv16(tc.use_q8 ? 4 : size_t(n_cache) * kv_cols * 2);
+            Buffer dkc(tc.use_q8 ? size_t(n_cache) * kv_cols : 4);
+            Buffer dks(tc.use_q8 ? size_t(n_cache) * (kv_cols / 32) * 2 : 4);
+            Buffer dvc(tc.use_q8 ? size_t(n_cache) * kv_cols : 4);
+            Buffer dvs(tc.use_q8 ? size_t(n_cache) * (kv_cols / 32) * 2 : 4);
+            if (tc.use_q8) {
+                p::store_q8(dkf.as(), dkc.as<int8_t>(), dks.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+                p::store_q8(dvf.as(), dvc.as<int8_t>(), dvs.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            } else {
+                p::store_f16(dkf.as(), dk16.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+                p::store_f16(dvf.as(), dv16.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            }
+
+            const size_t n_chunks = size_t((sel_cap + 63) / 64);
+            const size_t part_floats = size_t(tc.rows) * size_t(tc.n_head) * n_chunks * size_t(tc.dim + 2);
+            const size_t q8_b = k::native_q8_1_bytes(tc.n_head * tc.dim, tc.rows);
+            Buffer dpart(part_floats * 4);
+            Buffer dout_ref(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim) * 4);
+            Buffer dout_got(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim) * 4);
+            Buffer dq8_ref(q8_b), dq8_got(q8_b);
+            std::vector<float> sentinel(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim), 777.0f);
+            dout_got.put(sentinel.data(), sentinel.size() * 4);
+
+            p::Kvq8 kq = tc.use_q8 ? p::Kvq8{dkc.as<int8_t>(), dks.as<uint16_t>()} : p::Kvq8{};
+            p::Kvq8 vq = tc.use_q8 ? p::Kvq8{dvc.as<int8_t>(), dvs.as<uint16_t>()} : p::Kvq8{};
+
+            // Baseline unfused: q4_qsa_attend + q4_mul_sigmoid_q8_1
+            const uint64_t u0 = g::metal::stats().dispatches;
+            p::q4_qsa_attend(dq.as(), tc.use_q8 ? nullptr : dk16.as<uint16_t>(), tc.use_q8 ? nullptr : dv16.as<uint16_t>(),
+                             kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout_ref.as(),
+                             dpart.as(), part_floats, tc.dim, tc.n_head, tc.n_kv, tc.rows, scale, 0, s);
+            p::q4_mul_sigmoid_q8_1(dout_ref.as(), dqg.as(), dq8_ref.ptr, tc.dim, tc.n_head, tc.rows, s);
+            const uint64_t u1 = g::metal::stats().dispatches;
+
+            // Fused: q4_qsa_attend_gated_try
+            p::set_qsa_merge_gate_q8_for_test(1);
+            const uint64_t f0 = g::metal::stats().dispatches;
+            const bool ok = p::q4_qsa_attend_gated_try(
+                dq.as(), tc.use_q8 ? nullptr : dk16.as<uint16_t>(), tc.use_q8 ? nullptr : dv16.as<uint16_t>(),
+                kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                tc.write_out ? dout_got.as() : nullptr, dqg.as(), dq8_got.ptr,
+                dpart.as(), part_floats, tc.dim, tc.n_head, tc.n_kv, tc.rows, scale, 0, s);
+            const uint64_t f1 = g::metal::stats().dispatches;
+            ck(g::stream_synchronize(s));
+
+            if (!ok || (f1 - f0) + 1 != (u1 - u0)) {
+                std::printf("FAIL q4_qsa_attend_gated %s: ok=%d fused_disp=%llu unfused_disp=%llu\n",
+                            tc.name, int(ok),
+                            static_cast<unsigned long long>(f1 - f0),
+                            static_cast<unsigned long long>(u1 - u0));
+                ++bad;
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated %s q8", tc.name);
+            bad += compare_q8_bytes(dq8_got, dq8_ref, q8_b, lbl);
+            if (tc.write_out) {
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated %s out", tc.name);
+                bad += compare(dout_got.read(sentinel.size()), dout_ref.read(sentinel.size()), lbl, 1e-5f);
+            } else {
+                auto got_o = dout_got.read(sentinel.size());
+                int touched = 0;
+                for (float v : got_o) if (v != 777.0f) ++touched;
+                if (touched != 0) {
+                    std::printf("FAIL q4_qsa_attend_gated %s: nullptr out unexpectedly modified (%d elems)\n", tc.name, touched);
+                    ++bad;
+                }
+            }
+        }
+
+        // Guard checks (disabled, rows=20, part_floats too small, null_q8_scales) must all return false with 0 dispatches.
+        {
+            setenv("STRATA_METAL_QSA_MPP", "0", 1);
+            const int dim = 256, n_head = 16, n_kv = 2, rows = 2;
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            const size_t part_floats = size_t(rows) * size_t(n_head) * 3u * size_t(dim + 2);
+            Buffer dq(size_t(rows) * n_head * dim * 4), dqg(size_t(rows) * n_head * 2 * dim * 4);
+            Buffer dkc(64 * n_kv * dim), dks(64 * n_kv * (dim / 32) * 2);
+            Buffer dvc(64 * n_kv * dim), dvs(64 * n_kv * (dim / 32) * 2);
+            Buffer dids(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4), dpart(part_floats * 4), dq8(q8_b);
+            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+
+            auto expect_false = [&](const char* lbl, int r_in, size_t pf_in, p::Kvq8 k_in, p::Kvq8 v_in, int en) {
+                p::set_qsa_merge_gate_q8_for_test(en);
+                const uint64_t d0 = g::metal::stats().dispatches;
+                const bool ok = p::q4_qsa_attend_gated_try(
+                    dq.as(), nullptr, nullptr, k_in, v_in, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                    nullptr, dqg.as(), dq8.ptr, dpart.as(), pf_in, dim, n_head, n_kv, r_in, 0.0625f, 0, s);
+                const uint64_t d1 = g::metal::stats().dispatches;
+                if (ok || d1 != d0) {
+                    std::printf("FAIL q4_qsa_attend_gated guard %s: ok=%d dispatches=%llu (want false, 0)\n",
+                                lbl, int(ok), static_cast<unsigned long long>(d1 - d0));
+                    ++bad;
+                }
+            };
+            expect_false("disabled",       rows, part_floats, kq, vq, 0);
+            expect_false("rows_gt_16",     20,   part_floats * 10, kq, vq, 1);
+            expect_false("small_scratch",  rows, 16, kq, vq, 1);
+            expect_false("null_kq8_scale", rows, part_floats, p::Kvq8{dkc.as<int8_t>(), nullptr}, vq, 1);
+            expect_false("null_vq8_scale", rows, part_floats, kq, p::Kvq8{dvc.as<int8_t>(), nullptr}, 1);
+        }
+
+        // Graph capture + 2 replays for q4_qsa_attend_gated_try (Q8_0 KV, rows=1, dim=256)
+        {
+            setenv("STRATA_METAL_QSA_MPP", "0", 1);
+            const int rows = 1, dim = 256, n_head = 16, n_kv = 2;
+            const float scale = 1.0f / std::sqrt(float(dim));
+            const size_t kv_cols = size_t(n_kv) * size_t(dim);
+            auto kf = values(size_t(n_cache) * kv_cols, 0.5f);
+            auto vf = values(size_t(n_cache) * kv_cols, 0.5f);
+            std::vector<int32_t> h_ids(size_t(sel_cap), 0), h_cnt(1, 128);
+            for (int j = 0; j < 128; ++j) h_ids[size_t(j)] = (j * 2) % n_cache;
+            Buffer dkf(kf), dvf(vf), dkc(size_t(n_cache) * kv_cols), dks(size_t(n_cache) * (kv_cols / 32) * 2);
+            Buffer dvc(size_t(n_cache) * kv_cols), dvs(size_t(n_cache) * (kv_cols / 32) * 2);
+            p::store_q8(dkf.as(), dkc.as<int8_t>(), dks.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            p::store_q8(dvf.as(), dvc.as<int8_t>(), dvs.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            Buffer dids(size_t(sel_cap) * 4), dcnt(4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), 4);
+            const size_t part_floats = size_t(n_head) * size_t((sel_cap + 63) / 64) * size_t(dim + 2);
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            Buffer dq(size_t(n_head) * size_t(dim) * 4), dqg(size_t(n_head) * size_t(2 * dim) * 4);
+            Buffer dpart(part_floats * 4), dout_ref(size_t(n_head) * size_t(dim) * 4), dq8_g(q8_b), dq8_r(q8_b);
+            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+
+            p::set_qsa_merge_gate_q8_for_test(1);
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            const bool cap_ok = p::q4_qsa_attend_gated_try(
+                dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                nullptr, dqg.as(), dq8_g.ptr, dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+            if (!cap_ok) { std::printf("FAIL q4_qsa_attend_gated graph capture returned false\n"); ++bad; }
+
+            for (int rep = 0; rep < 2; ++rep) {
+                auto q = values(size_t(n_head) * size_t(dim), 0.35f + 0.1f * rep);
+                auto qg = values(size_t(n_head) * size_t(2 * dim), 0.6f + 0.15f * rep);
+                dq.put(q.data(), q.size() * 4);
+                dqg.put(qg.data(), qg.size() * 4);
+                ck(g::graph_launch(gx, s));
+                p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                                 dout_ref.as(), dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                p::q4_mul_sigmoid_q8_1(dout_ref.as(), dqg.as(), dq8_r.ptr, dim, n_head, rows, s);
+                ck(g::stream_synchronize(s));
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated graph rep=%d", rep);
+                bad += compare_q8_bytes(dq8_g, dq8_r, q8_b, lbl);
+            }
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+        }
+
+        unsetenv("STRATA_METAL_QSA_MPP");
+        p::set_qsa_merge_gate_q8_for_test(-1);
+    }
+
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2526,6 +2909,7 @@ int main() {
     bad += test_snap16_parity(s);
     bad += test_gdn_wy_mpp_parity(s);
     bad += test_qsa_union_mpp_parity(s);
+    bad += test_qsa_topk_small_and_attend_gated(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");
