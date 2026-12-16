@@ -1623,12 +1623,14 @@ void Qwen4::load_block_drafter() {
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
         bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+        // Metal DFlash2 shares output_.p zero-copy in-place (+3.1 MiB logits vs 131K) and runs the full
+        // vocabulary at matching or lower round latency while avoiding 131K truncation acceptance loss.
+        bind_rows = active_rows = n_vocab_;
+#else
         const bool df2_want_screen =
             !draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_);
         bind_rows = active_rows = df2_want_screen ? (int64_t) n_vocab_ : (int64_t) Engine::draft_rows();
-#else
-        bind_rows = active_rows = Engine::draft_rows();
 #endif
     }
 #if !defined(STRATA_GPU_METAL)
@@ -1709,7 +1711,7 @@ void Qwen4::load_block_drafter() {
     static const bool df2_zero_blit = [] {
         const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
         if (zb && *zb) return zb[0] == '1';
-        return metal_is_apple10_q4();
+        return true;
     }();
     if (df2_zero_blit) {
         void* dev_ring = nullptr;
@@ -6683,22 +6685,45 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 const bool skip_early_df2 =
                     df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos_ + n) <= (prompt_end_hint_ - keep);
                 if (!skip_early_df2) {
-                    const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
-                    const size_t spitch = (size_t) n_embd_ * sizeof(float);
                     const int64_t p0 = pos_;
                     int off = 0;
-                    while (off < n) {
-                        const int rslot = (int) ((p0 + off) % kDf2Ring);
-                        const int m = std::min(n - off, kDf2Ring - rslot);
-                        float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
-                        const float* src = xn_ + (size_t) off * (size_t) n_embd_;
-                        ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
-                           "df2 tap d2h");
-                        off += m;
+                    if (df2_->config().use_sliding_window && prompt_end_hint_ > 0) {
+                        const int64_t need_from = prompt_end_hint_ - keep;
+                        if (need_from > p0) off = (int) std::min<int64_t>(n, need_from - p0);
                     }
-                    df2_ring_dirty_ = true;
-                    if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
-                    if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
+                    const int64_t p_start = p0 + off;
+#if defined(STRATA_GPU_METAL)
+                    if (d_df2_ring_) {
+                        // Metal UMA zero-blit path: copy block-input taps directly into unified h_df2_ring_
+                        // (<=2 compute dispatches, 0 BlitCommandEncoder round-trips).
+                        while (off < n) {
+                            const int rslot = (int) ((p0 + off) % kDf2Ring);
+                            const int m = std::min(n - off, kDf2Ring - rslot);
+                            float* dst = d_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                            const float* src = xn_ + (size_t) off * (size_t) n_embd_;
+                            DFlash2Drafter::tap_copy_rows(src, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, m, st_);
+                            off += m;
+                        }
+                    } else
+#endif
+                    {
+                        const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
+                        const size_t spitch = (size_t) n_embd_ * sizeof(float);
+                        while (off < n) {
+                            const int rslot = (int) ((p0 + off) % kDf2Ring);
+                            const int m = std::min(n - off, kDf2Ring - rslot);
+                            float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                            const float* src = xn_ + (size_t) off * (size_t) n_embd_;
+                            ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
+                               "df2 tap d2h");
+                            off += m;
+                        }
+                    }
+                    if (p_start < p0 + n) {
+                        df2_ring_dirty_ = true;
+                        if (df2_ring_start_ < 0 || p_start < df2_ring_start_) df2_ring_start_ = p_start;
+                        if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
+                    }
                 }
             }
         }
@@ -6900,11 +6925,16 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 const bool skip_early_df2 =
                     df2_->config().use_sliding_window && prompt_end_hint_ > 0 && (pos_ + n) <= (prompt_end_hint_ - keep);
                 if (!skip_early_df2) {
+                    const int64_t p0 = pos_;
+                    int off = 0;
+                    if (df2_->config().use_sliding_window && prompt_end_hint_ > 0) {
+                        const int64_t need_from = prompt_end_hint_ - keep;
+                        if (need_from > p0) off = (int) std::min<int64_t>(n, need_from - p0);
+                    }
+                    const int64_t p_start = p0 + off;
 #if defined(STRATA_GPU_METAL)
                     if (d_df2_ring_) {
                         // Metal UMA zero-blit path: write HC mean directly into unified h_df2_ring_ (<=2 dispatches, 0 blits).
-                        const int64_t p0 = pos_;
-                        int off = 0;
                         while (off < n) {
                             const int rslot = (int) ((p0 + off) % kDf2Ring);
                             const int m = std::min(n - off, kDf2Ring - rslot);
@@ -6913,9 +6943,6 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                                                         (int64_t) nt * n_embd_, n_embd_, hc_, m, st_);
                             off += m;
                         }
-                        df2_ring_dirty_ = true;
-                        if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
-                        if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
                     } else
 #endif
                     {
@@ -6923,8 +6950,6 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                         DFlash2Drafter::tap_hc_mean(r_, gr_gate_, n_embd_, n_embd_, hc_, n, st_);
                         const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
                         const size_t spitch = (size_t) n_embd_ * sizeof(float);
-                        const int64_t p0 = pos_;
-                        int off = 0;
                         while (off < n) {
                             const int rslot = (int) ((p0 + off) % kDf2Ring);
                             const int m = std::min(n - off, kDf2Ring - rslot);
@@ -6935,8 +6960,10 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                                "df2 tap d2h");
                             off += m;
                         }
+                    }
+                    if (p_start < p0 + n) {
                         df2_ring_dirty_ = true;
-                        if (df2_ring_start_ < 0 || p0 < df2_ring_start_) df2_ring_start_ = p0;
+                        if (df2_ring_start_ < 0 || p_start < df2_ring_start_) df2_ring_start_ = p_start;
                         if (p0 + n > df2_ring_end_) df2_ring_end_ = p0 + n;
                     }
                 }
@@ -7096,7 +7123,6 @@ void Qwen4::flush_df2_pending() {
 
 void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
     if (!df2_ || n <= 0) return;
-    ck(cudaStreamSynchronize(cs(st_)), "df2 ring sync");
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window : kDf2Ring;
     const int64_t end = pos0 + n;
@@ -7104,6 +7130,8 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
     std::string err;
 #if defined(STRATA_GPU_METAL)
     if (d_df2_ring_) {
+        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "df2 ring tap event");
+        ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 ring wait tap");
         while (cur < end) {
             const int rslot = (int) (cur % kDf2Ring);
             const int m = (int) std::min<int64_t>(end - cur, (int64_t) (kDf2Ring - rslot));
@@ -7117,6 +7145,7 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
         return;
     }
 #endif
+    ck(cudaStreamSynchronize(cs(st_)), "df2 ring sync");
     while (cur < end) {
         const int rslot = (int) (cur % kDf2Ring);
         const int m = (int) std::min<int64_t>({(int64_t) kDf2StageRows, end - cur, (int64_t) (kDf2Ring - rslot)});
