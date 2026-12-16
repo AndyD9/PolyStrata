@@ -997,6 +997,7 @@ struct Session {
                     out.key = key;
                     out.path_utf8 = final_utf8;
                     out.pruned_fnames = std::move(sr.pruned_fnames);
+                    if (sr.dedup_saved || sr.dedup_inflight) out.enqueued_pins = false;
                     if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
                     else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
                     return out;
@@ -1009,12 +1010,14 @@ struct Session {
                     out.status = strata::poly::DiskConvSpillStatus::ready;
                     out.key = key;
                     out.path_utf8 = final_utf8;
+                    out.enqueued_pins = false;
                     return out;
                 }
                 if (pre == ConvWriter::EnqueueResult::dedup_inflight) {
                     out.status = strata::poly::DiskConvSpillStatus::queued;
                     out.key = key;
                     out.path_utf8 = final_utf8;
+                    out.enqueued_pins = false;
                     return out;
                 }
                 if (pre != ConvWriter::EnqueueResult::queued) return out;
@@ -1031,10 +1034,15 @@ struct Session {
                 const auto er = cd_writer->enqueue(std::move(job));
                 out.key = key;
                 out.path_utf8 = final_utf8;
-                if (er == ConvWriter::EnqueueResult::queued || er == ConvWriter::EnqueueResult::dedup_inflight)
+                if (er == ConvWriter::EnqueueResult::queued) {
                     out.status = strata::poly::DiskConvSpillStatus::queued;
-                else if (er == ConvWriter::EnqueueResult::dedup_saved)
+                } else if (er == ConvWriter::EnqueueResult::dedup_inflight) {
+                    out.status = strata::poly::DiskConvSpillStatus::queued;
+                    out.enqueued_pins = false;
+                } else if (er == ConvWriter::EnqueueResult::dedup_saved) {
                     out.status = strata::poly::DiskConvSpillStatus::ready;
+                    out.enqueued_pins = false;
+                }
                 return out;
             };
             o.spill_disk_conv_direct = [cd_writer, dir, cd_binds](
@@ -1058,6 +1066,7 @@ struct Session {
                 out.key = key;
                 out.path_utf8 = final_utf8;
                 out.pruned_fnames = std::move(sr.pruned_fnames);
+                if (sr.dedup_saved || sr.dedup_inflight) out.enqueued_pins = false;
                 if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
                 else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
                 return out;
