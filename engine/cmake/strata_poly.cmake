@@ -794,7 +794,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     if(STRATA_ENABLE_CUDA)
-      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite (WHI-1644).
+      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite.
       add_executable(poly_basinkv_paged_test src/poly/basinkv_paged_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
       target_include_directories(poly_basinkv_paged_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                  ${_strata_gpu_include_directories})

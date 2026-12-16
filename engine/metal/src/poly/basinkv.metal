@@ -2550,7 +2550,7 @@ INST_RESEED_WHT4(320)
 INST_RESEED_WHT4(512)
 
 // ============================================================================
-// ---- 9. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (WHI-1372, P2-C) ----
+// ---- 9. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (P2-C) ----
 // ============================================================================
 // Layout matches strata::poly::Kvq8 (store_q8 / attend / attend_batch):
 //   hot_{k,v}_q8    : char [W * B, H_kv, D]          (32-elem Q8_0 blocks along D)

@@ -8501,7 +8501,7 @@ class _MultiPinMockEngine(MockEngine):
 
 
 class StrataPinHttpAndPreemption(unittest.TestCase):
-    """WHI-1016: OpenAI /v1/chat/completions `strata_pin`, multi-slot pins, restart reload, and preemption."""
+    """OpenAI /v1/chat/completions `strata_pin`, multi-slot pins, restart reload, and preemption."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

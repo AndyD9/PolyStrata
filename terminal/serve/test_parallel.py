@@ -1747,7 +1747,7 @@ class StrataPinWithBatch(FakeEngineCase):
 
 
 class MaxActiveDecodeParsing(unittest.TestCase):
-    """P0-a (WHI-1366): CLI / config / env parsing for --max-active-decode and --decode-quantum."""
+    """P0-a: CLI / config / env parsing for --max-active-decode and --decode-quantum."""
 
     def test_parse_max_active_decode(self):
         p = server.parse_max_active_decode
@@ -1790,7 +1790,7 @@ class MaxActiveDecodeParsing(unittest.TestCase):
 
 
 class MaxActiveDecode(FakeEngineCase):
-    """P0-a (WHI-1366): decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
+    """P0-a: decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
 
     def start_capped(self, slots=4, max_active=2, quantum=0, more=()):
         self.start(slots, reuse=True, more=("--log-steps", *more))

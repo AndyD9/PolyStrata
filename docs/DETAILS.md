@@ -685,6 +685,9 @@ API request monitor (when enabled) show the recovery count and both scores for t
   `GCOMP <id> <json_object|json_schema> <0|1> <byte_len>` followed by a newline and exactly that many payload
   bytes (up to 512 KiB). Use length zero for `json_object`. The flag selects strict schema handling.
   After `GCOMP_OK`, pass `grammar=<id>` to `GEN` or `BGEN`. Each request gets its own state.
+  In the Python server, `STRATA_CONSTRAINED_DECODING` (default `1`) enables engine-side XGrammar decoding when the
+  engine advertises `grammar=1` (`=0` falls back to prompt-and-validate), and `STRATA_TOOL_CALL_GRAMMAR` (default `1`)
+  enables token-triggered structural-tag grammar for Qwen XML tool calls when `grammar_tool=1` (`=0` disables it).
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained

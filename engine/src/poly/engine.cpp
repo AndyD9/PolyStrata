@@ -9290,7 +9290,7 @@ void Engine::load(const Options& o) {
     // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
     // mapped and 61, 88 and 120 with a budget of 6 GiB.
     //
-    // Under a cgroup's limit (a container) as well: on lab-241 under MemoryMax=8G, Qwen3.6 UD-Q3_K_M at 8 GB of VRAM
+    // Under a cgroup's limit (a container) as well: under a cgroup MemoryMax=8G limit, Qwen3.6 UD-Q3_K_M at 8 GB of VRAM
     // with 1.5 GiB left budgeted 6,389 MiB and peaked at 8,034 MiB; with the 4 GiB, 3,834 MiB, it peaked at 5,507
     // and still read 1.27 and wrote 2.13 times as fast as poly.10 with the same budget.
     {
@@ -9366,7 +9366,7 @@ void Engine::load(const Options& o) {
     }
     // Under a budget the experts swapped into VRAM come from the pool or the disk, as the CPU's own do, and the one
     // that goes out is read back for the CPU.  The cache that follows the answer is worth those reads all the same.
-    // On lab-241 (RTX 4090 D, RAM held by a scope, the file's pages dropped first), the answers after four long
+    // On an RTX 4090 D ( RAM held by a scope, the file's pages dropped first), the answers after four long
     // prompts found 30-76% of their experts in VRAM with none and 63-98% with 64, and wrote, tokens/s, with none
     // and with 64: Qwen3.6 UD-Q3_K_M at 8 GB of VRAM and 6,000 MiB for the pool under 8 GiB 120 and 174, at 4.8 GB
     // and 5,120 MiB 87 and 98, UD-Q4_K_M there 31 and 38, Gemma 4 UD-Q6_K_XL with 5,120 MiB under 11 GiB at 6.9 GB
@@ -15990,7 +15990,7 @@ void Engine::build_mirror() {
     // each MoE layer a round trip: the router's scores to the host, the card waiting for the host's launches.  Both
     // are measured here, the copy as far_pull() makes it, the round trip as moe_router() and moe() make it, and the
     // way that takes less a token is the one taken.  The bytes are the profile's: each layer's picks times the share
-    // of its picks the cache lacks.  With no profile, nothing to say what an answer misses: on the host.  On lab-241's
+    // of its picks the cache lacks.  With no profile, nothing to say what an answer misses: on the host.  On a 24 GB RTX 4090 D's
     // RTX 4090 D (PCIe 4.0 x8: 12.6 GB/s, round trips of 11-12 us) Qwen3.6 UD-Q3_K_M goes to the host with 95% and
     // 97% of the profile's picks cached, where the card wrote 10-25% slower, and to the card with 99%, where it wrote
     // as fast or faster.  STRATA_POLY_CARD_FAR=1 takes the card, any other value the host.
@@ -16142,7 +16142,7 @@ void Engine::lock_queue(int il, int e) {
 // The experts lock_queue() asks for, read from the files into slots of pieces of 32 MiB, pinned as the mirror's own
 // are, between requests only: from trim() to the next read() or run().  cudaHostRegister() holds the CUDA calls of
 // every other thread while it pins: a launch and a sync on another thread waited out all of it, 80-100 ms for 256
-// MiB on lab-pro6000 and 128-130 ms on lab-241, 11-14 ms for 32 MiB.  A piece begun as a request comes holds the
+// MiB on a 96 GB workstation GPU and 128-130 ms on a 24 GB RTX 4090 D, 11-14 ms for 32 MiB.  A piece begun as a request comes holds the
 // request up no longer than that.  Only this thread touches lock_blocks_ until the engine joins it; it reads none
 // of what the main thread changes (the slots, mirror_of_).
 void Engine::lock_loop() {

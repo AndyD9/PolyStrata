@@ -4586,7 +4586,7 @@ int main() {
         verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        // 14b. WHI-1644: Paged shared BasinKV cold-block pool (--basinkv-paged) + CoW prefix capture/mount
+        // 14b. Paged shared BasinKV cold-block pool (--basinkv-paged) + CoW prefix capture/mount
         //      + concurrent diverging step() on KV-sensitive Qwen4-s128 (Quest/FP16 & Sphere/Q8Hot), Qwen4-QSA,
         //      and Qwen35, plus tight-capacity --batch-mtp pressure, basinkv_prepare_import() atomicity, and
         //      Inkling2 fail-fast.
@@ -4708,17 +4708,17 @@ int main() {
                                      md1 < 1e-3 && md2 < 1e-3 && cudaGetLastError() == cudaSuccess;
                             if (!cow_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged CoW (%s) diff: sep=%g toks=%d finite=%d md1=%g md2=%g\n",
+                                             "  paged CoW (%s) diff: sep=%g toks=%d finite=%d md1=%g md2=%g\n",
                                              label.c_str(), ref_sep, (int) all_toks_match, (int) all_finite, md1, md2);
                         }
                     } else if (supports) {
-                        std::fprintf(stderr, "  WHI-1644 paged CoW (%s): reference sequences not KV-distinguishable (sep=%g)\n",
+                        std::fprintf(stderr, "  paged CoW (%s): reference sequences not KV-distinguishable (sep=%g)\n",
                                      label.c_str(), ref_sep);
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 paged CoW (%s) failed: %s\n", label.c_str(), e.what());
+                    std::fprintf(stderr, "  paged CoW (%s) failed: %s\n", label.c_str(), e.what());
                 }
-                expect(cow_ok, (label + ": WHI-1644 --basinkv-paged CoW prefix capture/mount + concurrent step parity")
+                expect(cow_ok, (label + ": --basinkv-paged CoW prefix capture/mount + concurrent step parity")
                                    .c_str());
             };
 
@@ -4869,15 +4869,15 @@ int main() {
 
                     prep_import_ok = h1_ok && h3_sh_ok && h3_ex_ok && h3_pk_ok;
                     if (!prep_import_ok)
-                        std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import: h1=%d h3_sh=%d h3_ex=%d h3_pk=%d\n",
+                        std::fprintf(stderr, "  basinkv_prepare_import: h1=%d h3_sh=%d h3_ex=%d h3_pk=%d\n",
                                      (int) h1_ok, (int) h3_sh_ok, (int) h3_ex_ok, (int) h3_pk_ok);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import failed: %s\n", e.what());
+                    std::fprintf(stderr, "  basinkv_prepare_import failed: %s\n", e.what());
                 }
                 if (d_v) cudaFree(d_v);
                 if (d_k) cudaFree(d_k);
                 expect(prep_import_ok,
-                       "WHI-1644: basinkv_prepare_import() pending-tail & shared/exclusive overwrite atomicity");
+                       "basinkv_prepare_import() pending-tail & shared/exclusive overwrite atomicity");
             }
 
             // M4: Multi-sequence --batch-mtp + --basinkv-paged under genuine aggregate capacity pressure.
@@ -4999,7 +4999,7 @@ int main() {
                                        eng->take_lost_all().empty();
                             if (!exact_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged --batch-mtp exact step: fin=%d p1=%lld p2=%lld md=%g sep=%g\n",
+                                             "  paged --batch-mtp exact step: fin=%d p1=%lld p2=%lld md=%g sep=%g\n",
                                              (int) all_finite, (long long) p1_now, (long long) p2_now, md, sep12);
                         }
 
@@ -5060,7 +5060,7 @@ int main() {
                                         cr1_ok == 96 && cr2_ok == 96 && eng->take_lost_all().empty();
                             if (!coread_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged co-read: threw=%d fail=(%lld,%lld) ran=%d ok=(%lld,%lld)\n",
+                                             "  paged co-read: threw=%d fail=(%lld,%lld) ran=%d ok=(%lld,%lld)\n",
                                              (int) co_threw, (long long) cr1_fail, (long long) cr2_fail,
                                              (int) co_ran, (long long) cr1_ok, (long long) cr2_ok);
                         }
@@ -5103,15 +5103,15 @@ int main() {
                                         cudaGetLastError() == cudaSuccess;
                         if (!bmtp_paged_ok)
                             std::fprintf(stderr,
-                                         "  WHI-1644 paged --batch-mtp: reject=%d draft=%d exact=%d mix=%d coread=%d h2=%d\n",
+                                         "  paged --batch-mtp: reject=%d draft=%d exact=%d mix=%d coread=%d h2=%d\n",
                                          (int) reject_clean, (int) drafted_both, (int) exact_ok, (int) mix_ok,
                                          (int) coread_ok, (int) over_ctx_ok);
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 paged --batch-mtp failed: %s\n", e.what());
+                    std::fprintf(stderr, "  paged --batch-mtp failed: %s\n", e.what());
                 }
                 expect(bmtp_paged_ok,
-                       "Qwen35: WHI-1644 --basinkv-paged --batch-mtp tight-pool aggregate rejection + exact-cap parity");
+                       "Qwen35: --basinkv-paged --batch-mtp tight-pool aggregate rejection + exact-cap parity");
             }
 
             // Fail-fast: Inkling 2 must still reject --basinkv-paged cleanly.
@@ -5129,7 +5129,7 @@ int main() {
             } catch (const std::exception& e) {
                 ink_rejected = std::string(e.what()).find("Inkling 2") != std::string::npos;
             }
-            expect(ink_rejected, "WHI-1644: Inkling 2 rejects --basinkv-paged cleanly");
+            expect(ink_rejected, "Inkling 2 rejects --basinkv-paged cleanly");
         }
 #endif
 

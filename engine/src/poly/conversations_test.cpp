@@ -4365,7 +4365,7 @@ static void flush_to_disk_store_review_regressions() {
             ask_pos(e, kept, conv_vram, 8);   // parks conv_ram while allow_admit=true
             check(kept.parked() == 1, "P2 low-RAM: conv_ram parked before tight-RAM flush");
 
-            allow_admit = false;   // simulate WIN-234 tight host RAM at flush time
+            allow_admit = false;   // simulate tight host RAM at flush time
             const auto fr = kept.flush_to_disk(5000);
             check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
                   "P2 low-RAM: streamed direct write persists both VRAM cur_ and RAM parked slot");
@@ -4459,7 +4459,7 @@ void same_session_eviction_and_supersede_cases() {
         }
     };
 
-    // 1. WIN-234 regression (batch adopt() + leave() without intermediate mark):
+    // 1. tight-RAM regression (batch adopt() + leave() without intermediate mark):
     //    Agent B parks FIRST (oldest stamp); Agent A Turn 1 parks SECOND (newer stamp);
     //    Agent A Turn 2 (deeper exact continuation via adopt(), no checkpoint at Turn 1 tip) parks THIRD.
     //    Budget fits (Agent B + 1x Agent A), NOT (Agent B + 2x Agent A).
@@ -4484,21 +4484,21 @@ void same_session_eviction_and_supersede_cases() {
         // Simulate batch handoff (from_slot -> leave -> adopt): parks Agent A1 (newer stamp than B!),
         // then adopts Agent A1's full sequence as a fresh Slot with empty rows/marks and extends to Turn 2.
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-1: both Agent B and Agent A1 parked before Turn 2");
+        check(chat.kept.parked() == 2, "conv-cache-1: both Agent B and Agent A1 parked before Turn 2");
         chat.e.reset();
         chat.e.eval(agent_a1_base.data(), (int64_t) agent_a1_base.size());
         chat.kept.adopt(agent_a1_base);
         std::vector<int32_t> a2 = agent_a1_base + text(703, 200);
-        check(chat.ask(a2, 0) == 4000, "WHI-1644-1: Turn 2 continues from adopted 4000");
+        check(chat.ask(a2, 0) == 4000, "conv-cache-1: Turn 2 continues from adopted 4000");
         // Now park Turn 2 via leave(): must evict Agent A1 (same session, newer stamp) rather than Agent B (oldest stamp)!
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-1: Agent B + Agent A2 remain parked");
+        check(chat.kept.parked() == 2, "conv-cache-1: Agent B + Agent A2 remain parked");
         check(chat.kept.max_reach(agent_b_base + text(704, 10)) == 1499,
-              "WHI-1644-1: Agent B survived in RAM despite older stamp than Agent A1");
+              "conv-cache-1: Agent B survived in RAM despite older stamp than Agent A1");
         check(chat.kept.max_reach(a2 + text(705, 10)) == 4199,
-              "WHI-1644-1: Agent A Turn 2 is parked in RAM");
+              "conv-cache-1: Agent A Turn 2 is parked in RAM");
         std::vector<int32_t> b_next = agent_b_base + text(704, 10);
-        check(chat.ask(b_next, 0) == 1499, "WHI-1644-1: Agent B actually restores bit-for-bit from RAM");
+        check(chat.ask(b_next, 0) == 1499, "conv-cache-1: Agent B actually restores bit-for-bit from RAM");
     }
 
     // 2. Thinking-stripped last_turn continuation under budget pressure:
@@ -4533,9 +4533,9 @@ void same_session_eviction_and_supersede_cases() {
         chat.ask(req_a2, 0, /*turn=*/4248);
         chat.kept.leave();   // Parks A2 -> over 1 MiB budget -> MUST evict A1 (same session via last_turn), NOT B!
         check(chat.kept.max_reach(agent_b + text(716, 10)) == 1499,
-              "WHI-1644-2: Agent B survived thinking-stripped Turn 2 parking");
+              "conv-cache-2: Agent B survived thinking-stripped Turn 2 parking");
         check(chat.kept.max_reach(a_t2 + text(717, 10)) == 4252,
-              "WHI-1644-2: Agent A Turn 2 parked in RAM");
+              "conv-cache-2: Agent A Turn 2 parked in RAM");
     }
 
     // 3. Strict superseding proactive replacement (aligned with DiskConversationStore::superseded_locked()):
@@ -4554,7 +4554,7 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> r1 = t1;
         c.ask(r1, 0);       // cur_ = t1 (mark at 1999)
         c.kept.leave();     // parks t1 (1999)
-        check(c.kept.parked() == 1, "WHI-1644-3: t1 parked");
+        check(c.kept.parked() == 1, "conv-cache-3: t1 parked");
         const size_t bytes_t1 = c.kept.parked_bytes();
 
         // Exact duplicate of t1 in a separate slot -> must supersede old slot in place (parked == 1, no double RAM)
@@ -4568,7 +4568,7 @@ void same_session_eviction_and_supersede_cases() {
         c.kept.prompt_was(2000);
         c.kept.leave();
         check(c.kept.parked() == 1 && c.kept.parked_bytes() == bytes_t1,
-              "WHI-1644-3: exact duplicate superseded old slot immediately");
+              "conv-cache-3: exact duplicate superseded old slot immediately");
 
         // Deeper continuation t2 that carries mark at 1999 and tip at 2499 ->
         // must proactively supersede t1 even though 64 MiB budget has tons of free room!
@@ -4585,9 +4585,9 @@ void same_session_eviction_and_supersede_cases() {
         c.kept.read(t2.data() + 2499, 1);
         c.kept.prompt_was(2500);
         c.kept.leave();
-        check(c.kept.parked() == 1, "WHI-1644-3: strictly deeper snapshot superseded old snapshot proactively");
-        check(c.kept.max_reach(t1 + text(723, 5)) == 1999, "WHI-1644-3: earlier tip 1999 still reachable via t2");
-        check(c.kept.max_reach(t2 + text(724, 5)) == 2499, "WHI-1644-3: deeper tip 2499 reachable via t2");
+        check(c.kept.parked() == 1, "conv-cache-3: strictly deeper snapshot superseded old snapshot proactively");
+        check(c.kept.max_reach(t1 + text(723, 5)) == 1999, "conv-cache-3: earlier tip 1999 still reachable via t2");
+        check(c.kept.max_reach(t2 + text(724, 5)) == 2499, "conv-cache-3: deeper tip 2499 reachable via t2");
     }
 
     // 4. Tier 2 pairwise superseding + evict_to_ram_budget + global LRU fallback:
@@ -4621,17 +4621,17 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> ra2 = a2_tok;
             chat.ask(ra2, 0);
             chat.kept.leave();   // Parks A2 (stamp 3; C+A1+A2 fit under 1 MiB)
-            check(chat.kept.parked() == 3, "WHI-1644-4: C, A1, A2 all parked before B");
+            check(chat.kept.parked() == 3, "conv-cache-4: C, A1, A2 all parked before B");
 
             // Now unrelated B parks -> exceeds 1 MiB -> Tier 2 must evict A1, keeping C and A2!
             std::vector<int32_t> rb = b_tok;
             chat.ask(rb, 0);
             chat.kept.leave();
-            check(chat.kept.parked() == 3, "WHI-1644-4: 3 distinct conversations remain (C, A2, B)");
+            check(chat.kept.parked() == 3, "conv-cache-4: 3 distinct conversations remain (C, A2, B)");
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
-                  "WHI-1644-4: oldest unrelated C survived because stale A1 was evicted first");
-            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199, "WHI-1644-4: A2 survived");
-            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499, "WHI-1644-4: B parked");
+                  "conv-cache-4: oldest unrelated C survived because stale A1 was evicted first");
+            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199, "conv-cache-4: A2 survived");
+            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499, "conv-cache-4: B parked");
 
             // Now a 4th unrelated conversation D parks -> no superseded slots left -> must fall back to LRU (evicts C)!
             const std::vector<int32_t> d_tok = text(738, 2500);
@@ -4639,10 +4639,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(rd, 0);
             chat.kept.leave();
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 0,
-                  "WHI-1644-4: global LRU fallback evicted oldest unrelated C when no superseded slots remained");
+                  "conv-cache-4: global LRU fallback evicted oldest unrelated C when no superseded slots remained");
             check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499 &&
                       chat.kept.max_reach(d_tok + text(739, 5)) == 2499,
-                  "WHI-1644-4: newer unrelated B and D survived LRU fallback");
+                  "conv-cache-4: newer unrelated B and D survived LRU fallback");
         }
 
         // evict_to_ram_budget also prioritizes stale A1 over older unrelated C!
@@ -4679,14 +4679,14 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0);
             chat.kept.leave();
             prev_parked = chat.kept.parked();
-            check(prev_parked == 3, "WHI-1644-4b: 3 parked before RAM pressure");
+            check(prev_parked == 3, "conv-cache-4b: 3 parked before RAM pressure");
 
             const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
-            check(ev == 1 && chat.kept.parked() == 2, "WHI-1644-4b: evicted exactly 1 slot");
+            check(ev == 1 && chat.kept.parked() == 2, "conv-cache-4b: evicted exactly 1 slot");
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
-                  "WHI-1644-4b: evict_to_ram_budget spared older unrelated C");
+                  "conv-cache-4b: evict_to_ram_budget spared older unrelated C");
             check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199,
-                  "WHI-1644-4b: evict_to_ram_budget kept deeper A2 and dropped stale A1");
+                  "conv-cache-4b: evict_to_ram_budget kept deeper A2 and dropped stale A1");
         }
     }
 
@@ -4718,11 +4718,11 @@ void same_session_eviction_and_supersede_cases() {
         chat.ask(ra2, 0, /*turn=*/2700);
         chat.kept.leave();   // Parks sibling A2 -> must NOT treat A1 as same-session; LRU evicts C!
         check(chat.kept.max_reach(other_c + text(747, 5)) == 0,
-              "WHI-1644-5: older unrelated C evicted via LRU, not shared-system sibling A1");
+              "conv-cache-5: older unrelated C evicted via LRU, not shared-system sibling A1");
         check(chat.kept.max_reach(s_a1 + text(748, 5)) == 2504,
-              "WHI-1644-5: shared-system sibling A1 survived");
+              "conv-cache-5: shared-system sibling A1 survived");
         check(chat.kept.max_reach(s_a2 + text(749, 5)) == 2704,
-              "WHI-1644-5: shared-system sibling A2 parked");
+              "conv-cache-5: shared-system sibling A2 parked");
     }
 
     // 6. M5: Rich `old` slot carrying `last_turn` checkpoint vs checkpoint-poor adopted duplicate:
@@ -4742,7 +4742,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> r1 = t1;
             c.ask(r1, 0, /*turn=*/1995);
             c.kept.leave();   // Parks rich slot with marks [1995, 1999]
-            check(c.kept.parked() == 1, "WHI-1644-6: rich slot parked");
+            check(c.kept.parked() == 1, "conv-cache-6: rich slot parked");
 
             // Adopted duplicate with ONLY tip mark [1999] (no 1995 checkpoint):
             c.e.reset();
@@ -4755,9 +4755,9 @@ void same_session_eviction_and_supersede_cases() {
             c.kept.prompt_was(2000);
             c.kept.leave();
             check(c.kept.parked() == 2,
-                  "WHI-1644-6: checkpoint-poor duplicate did NOT proactively delete richer slot under abundant RAM");
+                  "conv-cache-6: checkpoint-poor duplicate did NOT proactively delete richer slot under abundant RAM");
             check(c.kept.max_reach(t1_div + text(752, 5)) == 1995,
-                  "WHI-1644-6: preserved last_turn checkpoint 1995 remains reachable");
+                  "conv-cache-6: preserved last_turn checkpoint 1995 remains reachable");
         }
         {
             CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
@@ -4785,9 +4785,9 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.prompt_was(2000);
             chat.kept.leave();   // Over 1 MiB -> Tier 1 evicts older same-session rich slot, sparing older unrelated C!
             check(chat.kept.max_reach(other_c + text(754, 5)) == 2499,
-                  "WHI-1644-6b: under pressure, Tier 1 evicted older same-session slot and spared older C");
+                  "conv-cache-6b: under pressure, Tier 1 evicted older same-session slot and spared older C");
             check(chat.kept.max_reach(t1 + text(755, 5)) == 1999,
-                  "WHI-1644-6b: newer duplicate parked");
+                  "conv-cache-6b: newer duplicate parked");
         }
     }
 
@@ -4819,10 +4819,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7a: equal-turn siblings at shared-prefix boundary evicted older C via LRU");
+                  "conv-cache-7a: equal-turn siblings at shared-prefix boundary evicted older C via LRU");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7a: both siblings at shared-prefix boundary survived");
+                  "conv-cache-7a: both siblings at shared-prefix boundary survived");
         }
 
         // 7b: auto_prefix_mib == 0, sibling A1 has turn_at == 1000, sibling A2 has turn_at == 2500 + prefix_at(1000).
@@ -4845,10 +4845,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500, /*prefix=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7b: newer.known_prefix blocked false match against A1.last_turn == 1000");
+                  "conv-cache-7b: newer.known_prefix blocked false match against A1.last_turn == 1000");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7b: both siblings survived when prefix_at(1000) supplied with auto_prefix_mib == 0");
+                  "conv-cache-7b: both siblings survived when prefix_at(1000) supplied with auto_prefix_mib == 0");
         }
 
         // 7c: Explicit pinned_ prefix (1000 tokens) + auto_prefix_mib == 0 + NO prefix_at passed:
@@ -4866,7 +4866,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> psys = sys;
             chat.ask(psys, 0);
             check(chat.kept.pin_current("sys", /*resident=*/false) == Conversations<BigRowFake>::Restored::ok,
-                  "WHI-1644-7c: pinned sys");
+                  "conv-cache-7c: pinned sys");
             chat.kept.drop();
             chat.e.reset();
 
@@ -4882,10 +4882,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500);
             chat.kept.leave();
             check(chat.kept.max_reach(big_c + text(769, 5)) == 0,
-                  "WHI-1644-7c: explicit pinned prefix blocked false sibling match without prefix_at");
+                  "conv-cache-7c: explicit pinned prefix blocked false sibling match without prefix_at");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7c: both pinned-prefix siblings survived");
+                  "conv-cache-7c: both pinned-prefix siblings survived");
         }
 
         // 7d: Shorter thinking-stripped Turn 2 (`new_end < old_end`, `newer.last_turn > old.last_turn`)
@@ -4917,9 +4917,9 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/4000, /*prefix=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(agent_b + text(776, 5)) == 1499,
-                  "WHI-1644-7d: Agent B survived shorter thinking-stripped Turn 2 parking");
+                  "conv-cache-7d: Agent B survived shorter thinking-stripped Turn 2 parking");
             check(chat.kept.max_reach(a_t2 + text(777, 5)) == 4004,
-                  "WHI-1644-7d: shorter thinking-stripped Turn 2 replaced Turn 1");
+                  "conv-cache-7d: shorter thinking-stripped Turn 2 replaced Turn 1");
         }
 
         // 7e: Real `--shared-prefix-mib 0` server protocol (auto_prefix_mib == 0, NO prefix_at sent,
@@ -4945,10 +4945,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500);   // NO prefix_at, strictly larger turn_at than A1
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7e: server-protocol --shared-prefix-mib 0 siblings evicted older C via LRU");
+                  "conv-cache-7e: server-protocol --shared-prefix-mib 0 siblings evicted older C via LRU");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7e: both siblings with different turn_at survived without prefix_at");
+                  "conv-cache-7e: both siblings with different turn_at survived without prefix_at");
         }
     }
 
@@ -4975,7 +4975,7 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> ra1 = a1_tok;
         chat.ask(ra1, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8: C and A1 parked");
+        check(chat.kept.parked() == 2, "conv-cache-8: C and A1 parked");
 
         // 8a: admit() refuses A2 -> A1 and C must BOTH survive untouched!
         allow_admit = false;
@@ -4985,10 +4985,10 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> ra2 = a2_tok;
         chat.ask(ra2, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8a: refused admit() did not evict A1 or C");
+        check(chat.kept.parked() == 2, "conv-cache-8a: refused admit() did not evict A1 or C");
         check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
                   chat.kept.max_reach(other_c + text(786, 5)) == 1499,
-              "WHI-1644-8a: both A1 fallback and unrelated C preserved on admit refusal");
+              "conv-cache-8a: both A1 fallback and unrelated C preserved on admit refusal");
 
         // 8b: A_huge alone exceeds 1 MiB budget -> irreducible preflight preserves A1 and C!
         allow_admit = true;
@@ -4998,10 +4998,10 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> rh = a_huge;
         chat.ask(rh, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8b: impossible single-slot budget did not evict A1 or C");
+        check(chat.kept.parked() == 2, "conv-cache-8b: impossible single-slot budget did not evict A1 or C");
         check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
                   chat.kept.max_reach(other_c + text(786, 5)) == 1499,
-              "WHI-1644-8b: both A1 fallback and unrelated C preserved on impossible budget");
+              "conv-cache-8b: both A1 fallback and unrelated C preserved on impossible budget");
 
         // 8c: Size-dependent admission with `o.available` set (production shape: two ~300 KiB parked slots,
         //     64 KiB current mark, incoming ~500 KiB allocation, only 50 KiB available above floor) AND
@@ -5042,7 +5042,7 @@ void same_session_eviction_and_supersede_cases() {
             schat.ask(rsa1, 0);
             schat.kept.leave();
             prev_bytes = schat.kept.parked_bytes();
-            check(schat.kept.parked() == 2, "WHI-1644-8cd: C and A1 parked before tight headroom");
+            check(schat.kept.parked() == 2, "conv-cache-8cd: C and A1 parked before tight headroom");
 
             // Drop headroom above floor to 50 KiB (< 512 KiB needed for A2 rows):
             avail = floor + (50ull << 10);
@@ -5053,12 +5053,12 @@ void same_session_eviction_and_supersede_cases() {
             schat.ask(rsa2, 0);
             schat.kept.leave();
             check(schat.kept.parked() == 2,
-                  immediate_reclaim ? "WHI-1644-8c: size-dependent admission refusal preserved A1 and C"
-                                    : "WHI-1644-8d: delayed reclamation admission refusal preserved A1 and C");
+                  immediate_reclaim ? "conv-cache-8c: size-dependent admission refusal preserved A1 and C"
+                                    : "conv-cache-8d: delayed reclamation admission refusal preserved A1 and C");
             check(schat.kept.max_reach(sa1_tok + text(790, 5)) == 1899 &&
                       schat.kept.max_reach(sc_tok + text(790, 5)) == 1899,
-                  immediate_reclaim ? "WHI-1644-8c: A1 fallback and C intact after size-dependent refusal"
-                                    : "WHI-1644-8d: A1 fallback and C intact under delayed reclamation");
+                  immediate_reclaim ? "conv-cache-8c: A1 fallback and C intact after size-dependent refusal"
+                                    : "conv-cache-8d: A1 fallback and C intact under delayed reclamation");
         }
     }
 
@@ -5095,18 +5095,18 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.read(a_tok.data() + 1999, 1);
             chat.kept.prompt_was(2000);
             chat.kept.leave();   // stamp 3, mark [1999] only -> coexists with stamp 2 under M5 (960 <= 1024)
-            check(chat.kept.parked() == 3, "WHI-1644-9a: C, A_old, A_new all parked");
+            check(chat.kept.parked() == 3, "conv-cache-9a: C, A_old, A_new all parked");
 
             std::vector<int32_t> rb = b_tok;
             chat.ask(rb, 0);
             chat.kept.leave();   // Tier 3 equal-depth stamp tie-break evicts A_old (stamp 2), spares C & A_new!
-            check(chat.kept.parked() == 3, "WHI-1644-9a: 3 slots remain after evicting older equal-depth duplicate");
-            check(chat.kept.max_reach(c_tok + text(794, 5)) == 1499, "WHI-1644-9a: oldest unrelated C survived");
-            check(chat.kept.max_reach(a_tok + text(795, 5)) == 1999, "WHI-1644-9a: newer equal-depth A_new survived");
+            check(chat.kept.parked() == 3, "conv-cache-9a: 3 slots remain after evicting older equal-depth duplicate");
+            check(chat.kept.max_reach(c_tok + text(794, 5)) == 1499, "conv-cache-9a: oldest unrelated C survived");
+            check(chat.kept.max_reach(a_tok + text(795, 5)) == 1999, "conv-cache-9a: newer equal-depth A_new survived");
             std::vector<int32_t> a_turn_probe(a_tok.begin(), a_tok.begin() + 1800);
             a_turn_probe.push_back(88888);
             check(chat.kept.max_reach(a_turn_probe) == 0,
-                  "WHI-1644-9a: older equal-depth A_old (carrying 1800) was the evicted duplicate");
+                  "conv-cache-9a: older equal-depth A_old (carrying 1800) was the evicted duplicate");
         }
 
         // 9b: `keep` protection during `enter()` when `cur_` (A2) would otherwise supersede `keep` (A1)
@@ -5143,9 +5143,9 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> back(a1_tok.begin(), a1_tok.begin() + 1500);
             back = back + text(804, 100);
             check(chat.ask(back, 0) == 1500,
-                  "WHI-1644-9b: enter() protected keep=A1 from eviction/superseding by cur_=A2");
-            check(chat.kept.max_reach(a2_tok + text(805, 5)) == 3499, "WHI-1644-9b: A2 parked cleanly");
-            check(chat.kept.max_reach(c_tok + text(806, 5)) == 0, "WHI-1644-9b: C evicted instead of keep=A1");
+                  "conv-cache-9b: enter() protected keep=A1 from eviction/superseding by cur_=A2");
+            check(chat.kept.max_reach(a2_tok + text(805, 5)) == 3499, "conv-cache-9b: A2 parked cleanly");
+            check(chat.kept.max_reach(c_tok + text(806, 5)) == 0, "conv-cache-9b: C evicted instead of keep=A1");
         }
 
         // 9c: `evict_to_ram_budget()` when active `cur_` was adopted WITHOUT any checkpoints
@@ -5184,12 +5184,12 @@ void same_session_eviction_and_supersede_cases() {
             chat.e.eval(a2_cur.data(), (int64_t) a2_cur.size());
             chat.kept.adopt(a2_cur);
             prev_parked = chat.kept.parked();
-            check(prev_parked == 2, "WHI-1644-9c: C and A1 parked before RAM pressure");
+            check(prev_parked == 2, "conv-cache-9c: C and A1 parked before RAM pressure");
 
             const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
-            check(ev == 1 && chat.kept.parked() == 1, "WHI-1644-9c: evicted 1 slot under RAM pressure");
+            check(ev == 1 && chat.kept.parked() == 1, "conv-cache-9c: evicted 1 slot under RAM pressure");
             check(chat.kept.max_reach(c_tok + text(814, 5)) == 1499,
-                  "WHI-1644-9c: checkpoint-less adopted cur_ still evicted same-session A1 and spared older C");
+                  "conv-cache-9c: checkpoint-less adopted cur_ still evicted same-session A1 and spared older C");
         }
 
 #if STRATA_POLY_HAVE_DISK_STORE
@@ -5211,7 +5211,7 @@ void same_session_eviction_and_supersede_cases() {
 
             ChatT<BigRowFake> chat(o);
             chat.e.state = 64 << 10;
-            check(chat.kept.disk_enabled(), "WHI-1644-9d: disk tier enabled");
+            check(chat.kept.disk_enabled(), "conv-cache-9d: disk tier enabled");
 
             const std::vector<int32_t> t1 = text(821, 2000);
             const std::vector<int32_t> t2 = t1 + text(822, 500);
@@ -5220,7 +5220,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> r1 = t1;
             chat.ask(r1, 0);
             chat.kept.leave();
-            check(chat.kept.parked() == 1, "WHI-1644-9d: t1 parked via park_with_disk");
+            check(chat.kept.parked() == 1, "conv-cache-9d: t1 parked via park_with_disk");
 
             // Deeper t2 carrying mark at 1999 supersedes t1 proactively in park_with_disk()!
             chat.e.reset();
@@ -5236,10 +5236,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.read(t2.data() + 2499, 1);
             chat.kept.prompt_was(2500);
             chat.kept.leave();
-            check(chat.kept.parked() == 1, "WHI-1644-9d: park_with_disk strictly superseded t1 in place");
+            check(chat.kept.parked() == 1, "conv-cache-9d: park_with_disk strictly superseded t1 in place");
             check(chat.kept.max_reach(t1 + text(824, 5)) == 1999 &&
                       chat.kept.max_reach(t2 + text(825, 5)) == 2499,
-                  "WHI-1644-9d: both 1999 and 2499 reachable via t2");
+                  "conv-cache-9d: both 1999 and 2499 reachable via t2");
 
             // Now admit() refuses AND disk spill fails (disk_space_floor_bytes == UINT64_MAX):
             // t2 MUST survive intact in RAM!
@@ -5254,7 +5254,7 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.prompt_was(8000);
             chat.kept.leave();
             check(chat.kept.parked() == 1 && chat.kept.max_reach(t2 + text(825, 5)) == 2499,
-                  "WHI-1644-9d: failed RAM admission + failed disk spill preserved t2 fallback in RAM");
+                  "conv-cache-9d: failed RAM admission + failed disk spill preserved t2 fallback in RAM");
 
             std::error_code ec;
             std::filesystem::remove_all(std::filesystem::path(dir), ec);

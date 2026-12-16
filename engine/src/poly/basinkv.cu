@@ -2175,7 +2175,7 @@ __global__ void f16_to_f32_kernel(const half* src, float* dst, int64_t n) {
 }
 
 // ============================================================================
-// ---- 8. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (WHI-1372, P2-C) ----
+// ---- 8. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (P2-C) ----
 // ============================================================================
 
 __device__ __forceinline__ float2 load_q8_pair_f32(const int8_t* codes, const half* scales, int32_t d0) {

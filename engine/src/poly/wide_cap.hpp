@@ -70,7 +70,7 @@ public:
     static constexpr double kAccKeep = 0.875;  ///< that mean's weight of the rounds before
     static constexpr double kSpike = 2.0;      ///< CPU experts per row against the two-token rounds' mean ...
 #if defined(STRATA_GPU_METAL)
-    static constexpr double kSpikeAdd = 4.0;   ///< ... times kSpike plus this: a cold spike (Metal; non-Mac tracked in WHI-1665)
+    static constexpr double kSpikeAdd = 4.0;   ///< ... times kSpike plus this: a cold spike (Metal)
 #else
     static constexpr double kSpikeAdd = 1.0;   ///< ... times kSpike plus this: a cold spike
 #endif
