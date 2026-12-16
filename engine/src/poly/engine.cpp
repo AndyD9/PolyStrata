@@ -9998,7 +9998,7 @@ void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const
 }
 
 void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
-    if (!checkpoint_bf16()) {
+    if (!checkpoint_packed()) {
         copy_parallel(raw, dst, card_raw_state_bytes());
         return;
     }
@@ -10007,7 +10007,10 @@ void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
         else
             for (int i = 0; i < pieces; ++i) fn(i);
     };
-    pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
+    if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+        pack_state_f32_to_q8_0(raw, dst, state_n_, extra_bytes(), run_chunks);
+    else
+        pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
 }
 
 // Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
@@ -10102,7 +10105,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     sync_st("load state");
-    if (checkpoint_bf16()) {
+    if (checkpoint_packed()) {
         if (state_n_ > 0) {
             const size_t raw_bytes = card_raw_state_bytes();
             if (h_state_bytes_ < raw_bytes) {
@@ -10117,7 +10120,10 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
                 else
                     for (int i = 0; i < pieces; ++i) fn(i);
             };
-            unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
+            if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+                unpack_state_q8_0_to_f32(src, h_state_, state_n_, run_chunks);
+            else
+                unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
             h2d(state_, h_state_, state_n_ * sizeof(float));
             sync_st("load state");
         }

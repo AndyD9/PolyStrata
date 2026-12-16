@@ -150,6 +150,7 @@ struct CacheOptions {
     std::function<std::vector<DiskConvCompleted>()> take_completed_disk_convs;
     std::function<void(uint64_t key)> wait_disk_conv;
     std::function<size_t()> pending_disk_conv_bytes;
+    std::function<size_t()> pending_disk_conv_heap_bytes;
     std::function<DiskConvLoad(const std::string& path, const std::vector<int32_t>& expected_seq, int64_t need,
                                const DiskConvCommitFn& commit)>
         load_disk_conv;
@@ -705,18 +706,19 @@ public:
         return true;
     }
 
-    /// Immutable self-contained snapshot of [0..at) for off-thread disk persistence (zero-copy via Spill::ReadPin
-    /// when cur()'s rows are already captured in s.rows, falling back to an on-thread row copy when absent).
+    /// Immutable self-contained snapshot of [0..at) for off-thread disk persistence (zero-copy via deferred
+    /// Spill::ReadPin on the writer thread when cur()'s rows are already captured in s.rows, falling back to an
+    /// on-thread row copy when absent).
     struct PrefixDiskSnapshot {
         Saved head{};
         uint64_t body_bytes = 0;
         std::vector<int32_t> tokens;
         struct MarkSlice {
             int64_t pos = 0;
-            Spill::ReadPin pin;
+            std::shared_ptr<const Spill> blob;
         };
         struct RowSlice {
-            Spill::ReadPin pin;
+            std::shared_ptr<const Spill> blob;
             size_t byte_offset = 0;
             size_t byte_len = 0;
         };
@@ -724,7 +726,19 @@ public:
         std::vector<RowSlice> row_slices;
         std::vector<uint8_t> copied_rows;
 
-        bool valid() const noexcept { return body_bytes > 0 && head.tokens > 0; }
+        bool valid() const noexcept {
+            if (body_bytes == 0 || head.tokens == 0 || marks.empty() || marks.size() != head.marks) return false;
+            const size_t state_b = static_cast<size_t>(head.state_bytes);
+            for (const auto& m : marks) {
+                if (!m.blob || m.blob->bytes() < state_b) return false;
+            }
+            for (const auto& rs : row_slices) {
+                if (rs.byte_len > 0 &&
+                    (!rs.blob || rs.byte_offset > rs.blob->bytes() || rs.byte_len > rs.blob->bytes() - rs.byte_offset))
+                    return false;
+            }
+            return true;
+        }
         void release_payload() noexcept {
             marks.clear();
             row_slices.clear();
@@ -753,13 +767,12 @@ public:
 
         out.marks.reserve(marks.size());
         for (const Checkpoint* m : marks) {
-            if (!m || !m->state) return false;
-            Spill::ReadPin pin(m->state);
-            if (!pin || pin.bytes() < state) return false;
-            out.marks.push_back({m->pos, std::move(pin)});
+            if (!m || !m->state || m->state->bytes() < state) return false;
+            out.marks.push_back({m->pos, m->state});
         }
 
-        // Fast zero-copy path: pin existing immutable s.rows blobs if they contiguously cover [0..at).
+        // Fast zero-copy path: retain existing immutable s.rows blobs if they contiguously cover [0..at).
+        // Spill::ReadPin is deferred to the background writer thread so cold blobs never fault on the main thread.
         int64_t covered = 0;
         out.row_slices.reserve(s.rows.size());
         for (const Rows& r : s.rows) {
@@ -770,12 +783,11 @@ public:
             }
             const int64_t take = std::min(r.keep, at - covered);
             const size_t bytes = (size_t) take * row;
-            Spill::ReadPin pin(r.blob);
-            if (!pin || pin.bytes() < bytes) {
+            if (r.blob->bytes() < bytes) {
                 covered = -1;
                 break;
             }
-            out.row_slices.push_back({std::move(pin), 0, bytes});
+            out.row_slices.push_back({r.blob, 0, bytes});
             covered += take;
         }
         if (covered == at) return true;
@@ -1475,8 +1487,8 @@ public:
         return disk_conv_paths_locked();
     }
 
-    /// Evicts LRU parked conversations (never cur_ and never pinned_) until o_.available() + pending_spill >= min_free_bytes
-    /// or no parked conversations remain.  No-op when o_.available is unset or returns nullopt.
+    /// Prefer heap-backed parked slots until available RAM plus pending spill bytes meets the floor.
+    /// Stop if no parked slots remain or o_.available cannot report free memory.
     size_t evict_to_ram_budget(uint64_t min_free_bytes) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (!o_.available) return 0;
@@ -1487,13 +1499,28 @@ public:
         size_t sync_spills = 0;   // cap at 1 sync spill per call to bound decode token stall
         for (;;) {
             const std::optional<uint64_t> avail = o_.available();
-            if (!avail) break;
-            const uint64_t pending = o_.pending_disk_conv_bytes ? (uint64_t) o_.pending_disk_conv_bytes() : 0;
+            if (!avail || *avail >= min_free_bytes) break;
+            // A queued file-backed blob cannot free heap RAM. Only credit pending heap bytes
+            // while heap-backed victims remain, then use total bytes to avoid cascading evictions.
+            bool any_heap_parked = false;
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i != cur_ && !slots_[i].seq.empty() && slot_has_heap(slots_[i])) {
+                    any_heap_parked = true;
+                    break;
+                }
+            }
+            const auto& pending_bytes = any_heap_parked && o_.pending_disk_conv_heap_bytes
+                                            ? o_.pending_disk_conv_heap_bytes
+                                            : o_.pending_disk_conv_bytes;
+            const uint64_t pending = pending_bytes ? pending_bytes() : 0;
             const uint64_t eff_avail = (*avail > UINT64_MAX - pending) ? UINT64_MAX : (*avail + pending);
             if (eff_avail >= min_free_bytes) break;
             last_avail = *avail;
-            const size_t out = pick_eviction_victim(slots_.size());
-            if (out == slots_.size()) break;
+            const size_t out = pick_eviction_victim(slots_.size(), any_heap_parked);
+            if (out == slots_.size()) {
+                if (any_heap_parked) continue;   // Spill finished filing the last heap victim. Recheck the budget.
+                break;
+            }
 #if STRATA_POLY_HAVE_DISK_STORE
             if (prefault_) prefault_->drain();
             if (disk_ && disk_->enabled()) {
@@ -1502,7 +1529,7 @@ public:
 #endif
             if (o_.spill_disk_conv) {
                 if (slot_has_heap(slots_[out])) {
-                    // Never async-ReadPin heap-resident blobs under RAM pressure: at most 1 non-blocking sync spill,
+                    // Avoid queuing heap-resident blobs under RAM pressure: at most 1 non-blocking sync spill,
                     // then immediately clear slot so heap RAM frees right away; drop further heap victims.
                     if (sync_spills < 1 && spill_slot_to_disk(out, /*sync_heap=*/true, /*nonblocking_io=*/true))
                         ++sync_spills;
@@ -2638,7 +2665,8 @@ private:
         return false;
     }
 
-    size_t slot_exclusive_bytes(size_t idx) const {
+    size_t slot_exclusive_bytes(size_t idx, size_t& heap_bytes) const {
+        heap_bytes = 0;
         const Slot& s = slots_[idx];
         std::vector<const Blob*> mine;
         for (const Checkpoint& m : s.marks)
@@ -2658,7 +2686,10 @@ private:
                 for (const Rows& r : slots_[j].rows)
                     if (!other && r.blob.get() == b) { other = true; break; }
             }
-            if (!other) bytes += b->bytes();
+            if (!other) {
+                bytes += b->bytes();
+                if (b->has_heap()) heap_bytes += b->bytes();
+            }
         }
         return bytes;
     }
@@ -2806,21 +2837,19 @@ private:
         mark_pos.reserve(marks.size());
         payload.marks.reserve(marks.size());
         for (const Checkpoint* m : marks) {
-            Spill::ReadPin pin(m->state);
-            if (!pin || pin.bytes() < state) return false;
+            if (!m || !m->state || m->state->bytes() < state) return false;
             mark_pos.push_back(m->pos);
-            payload.marks.push_back({m->pos, std::move(pin)});
+            payload.marks.push_back({m->pos, m->state});
         }
         if (row > 0) {
             payload.row_segs.reserve(s.rows.size());
             for (const Rows& r : s.rows) {
                 const size_t seg_bytes = (size_t) r.count * row;
-                Spill::ReadPin pin(r.blob);
-                if (!pin || pin.bytes() < seg_bytes) return false;
-                payload.row_segs.push_back({{r.first, r.count, r.keep}, std::move(pin), seg_bytes});
+                if (!r.blob || r.blob->bytes() < seg_bytes) return false;
+                payload.row_segs.push_back({{r.first, r.count, r.keep}, r.blob, seg_bytes});
             }
         }
-        const size_t pinned_b = slot_exclusive_bytes(idx);
+        const size_t pinned_b = slot_exclusive_bytes(idx, payload.heap_bytes);
         const std::vector<std::string> prot;
         const DiskConvSpillOutcome res =
             o_.spill_disk_conv(std::move(payload), pinned_b, sync_heap, nonblocking_io, prot);
@@ -3246,12 +3275,13 @@ private:
     //   3) older snapshot of the same conversation as another live/parked slot
     //   4) global LRU (oldest `stamp`)
     // Ties within a tier break by oldest `stamp`.
-    size_t pick_eviction_victim(size_t keep) const {
+    size_t pick_eviction_victim(size_t keep, bool heap_only = false) const {
         size_t best = slots_.size();
         int best_tier = 5;
         const bool cur_live = !slots_[cur_].seq.empty();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_ || i == keep || slots_[i].seq.empty()) continue;
+            if (heap_only && !slot_has_heap(slots_[i])) continue;
             int tier = 4;
             if (cur_live && slot_strictly_superseded_by(i, cur_)) {
                 tier = 0;
@@ -3524,6 +3554,16 @@ private:
         if constexpr (requires(const E& x) { x.kv_format(); }) {
             const int64_t kvf = (int64_t) e_.kv_format();
             h = disk_store_hash(&kvf, sizeof kvf, h);
+        }
+        if constexpr (requires(const E& x) { x.row_format_tag(); }) {
+            const std::string tag = e_.row_format_tag();
+            const uint64_t tlen = (uint64_t) tag.size();
+            h = disk_store_hash(&tlen, sizeof tlen, h);
+            if (!tag.empty()) h = disk_store_hash(tag.data(), tag.size(), h);
+        }
+        if constexpr (requires(const E& x) { x.checkpoint_dtype(); }) {
+            const uint8_t dt = static_cast<uint8_t>(e_.checkpoint_dtype());
+            h = disk_store_hash(&dt, sizeof dt, h);
         }
         if constexpr (requires(const E& x) { x.model_views(); }) {
             for (const auto& [data, size] : e_.model_views()) {

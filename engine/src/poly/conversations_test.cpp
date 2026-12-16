@@ -8,12 +8,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
@@ -1705,12 +1709,17 @@ void conv_disk_spill_and_restore_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * 4)) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, 8) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = w->write_sync({kBinds, key}, dir, fname, final_path, final_utf8, payload.body_bytes, prot,
@@ -1745,6 +1754,7 @@ void conv_disk_spill_and_restore_cases() {
             job.final_path = final_path;
             job.final_utf8 = final_utf8;
             job.pinned_bytes = pinned_b;
+            job.heap_bytes = payload.heap_bytes;
             job.protected_paths = std::move(prot);
             job.payload = std::move(payload);
             job.before_write_hook = before_hook;
@@ -1787,6 +1797,7 @@ void conv_disk_spill_and_restore_cases() {
         };
         o.wait_disk_conv = [w, kBinds](uint64_t key) { w->wait_for_key({kBinds, key}); };
         o.pending_disk_conv_bytes = [w]() { return w->pending_bytes(); };
+        o.pending_disk_conv_heap_bytes = [w]() { return w->pending_heap_bytes(); };
         o.load_disk_conv = [&eng, w, kBinds](const std::string& path_str, const std::vector<int32_t>& expected_seq,
                                              int64_t need, const strata::poly::DiskConvCommitFn& commit) {
             const fs::path p(path_str);
@@ -2046,6 +2057,193 @@ void conv_disk_spill_and_restore_cases() {
         }
         w2->flush();
         w2->stop_and_join();
+
+        // Subcase C: Mixed LRU filed slot + MRU heap slot, AND an in-flight filed-only async write
+        // (pending_bytes() > 0, pending_heap_bytes() == 0). evict_to_ram_budget() MUST prioritize the heap slot
+        // and MUST NOT be tricked by the in-flight filed-only write into skipping the remaining heap slot.
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const fs::path d3 = tmp / "case_evict_mixed_heap_filed";
+            fs::create_directories(d3, ec);
+            auto w3 = std::make_shared<Writer>(2, nullptr);
+            w3->configure(16ULL << 20, 1ULL << 20);
+            std::mutex hm3;
+            std::condition_variable hcv3;
+            bool hold_w3 = true;
+            auto pause_hook3 = [&]() {
+                std::unique_lock<std::mutex> lk(hm3);
+                hcv3.wait(lk, [&] { return !hold_w3; });
+            };
+
+            Fake eng3;
+            eng3.state = 64 << 10;
+            CacheOptions o3 = options(64, /*slots=*/2);
+            o3.every = 0;
+            wire_disk(o3, eng3, w3, d3, pause_hook3);
+            std::vector<int32_t> sync_tokens;
+            o3.spill_disk_conv = [&, spill = o3.spill_disk_conv](auto&& payload, size_t bytes, bool sync_heap,
+                                                                  bool nonblocking, const auto& paths) {
+                if (sync_heap) sync_tokens = payload.tokens;
+                return spill(std::move(payload), bytes, sync_heap, nonblocking, paths);
+            };
+            std::unique_ptr<Conversations<Fake>> kept3;
+            size_t heap_evicted_room_b = 0;
+            uint64_t base3 = 0;
+            o3.available = [&]() -> std::optional<uint64_t> {
+                if (!kept3) return std::nullopt;
+                // Only rises once the heap-resident room is actually freed (i.e. parked drops from 2 -> 1).
+                const size_t freed = kept3->parked() < 2 ? heap_evicted_room_b : 0;
+                return base3 + freed;
+            };
+            kept3 = std::make_unique<Conversations<Fake>>(eng3, o3);
+
+            auto push3 = [&](int seed, bool do_release) {
+                std::vector<int32_t> ids = text(seed, 1500);
+                check(kept3->resume(ids) == 0, "mixed-evict: fresh room");
+                eng3.eval(ids.data(), 1499);
+                kept3->read(ids.data(), 1499);
+                kept3->before(1499, true);
+                eng3.eval(ids.data() + 1499, 1);
+                kept3->read(ids.data() + 1499, 1);
+                kept3->prompt_was(1500);
+                if (do_release) kept3->release();
+                return ids;
+            };
+
+            // Park r0 and r1, then release until both are completely filed (!has_heap()).
+            // Use a FIFO sentinel Spill blob on the global Spill writer thread so this never races under CPU load.
+            (void) push3(421, true);
+            const std::vector<int32_t> r1 = push3(422, true);
+            const std::vector<int32_t> r2 = push3(423, true);   // r0, r1 parked
+            kept3->release();
+            auto sentinel = std::make_shared<strata::poly::Spill>(4096);
+            std::memset(sentinel->data(), 0x11, 4096);
+            sentinel->release();
+            const auto sentinel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (sentinel->has_heap() && std::chrono::steady_clock::now() < sentinel_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sentinel->release();
+                kept3->release();
+            }
+            kept3->release();
+            check(!sentinel->has_heap(), "mixed-evict: sentinel Spill finished filing");
+            check(kept3->parked() == 2, "mixed-evict: r0 and r1 parked and filed");
+
+            // Push r3 WITHOUT release(): parks r2 (fresh rows blob stays in heap -> has_heap() == true!)
+            // and evicts LRU filed r0 into paused async writer -> pending_bytes() > 0, pending_heap_bytes() == 0!
+            (void) push3(424, false);
+            check(kept3->parked() == 2, "mixed-evict: r1 (LRU filed) and r2 (MRU heap) parked");
+            check(w3->pending_bytes() > 0 && w3->pending_heap_bytes() == 0,
+                  "mixed-evict: in-flight filed-only async spill has pending_bytes() > 0 and pending_heap_bytes() == 0");
+
+            // Floor shortfall (50 KiB) < w3->pending_bytes() (~88 KiB):
+            // 1) In-flight filed write MUST NOT mask real heap pressure (pending_heap_bytes() == 0).
+            // 2) Must prioritize and evict MRU heap-resident r2 (NOT LRU filed r1).
+            heap_evicted_room_b = 88ULL << 10;
+            base3 = (1024ULL << 10) - (50ULL << 10);
+            const size_t ev3 = kept3->evict_to_ram_budget(1024ULL << 10);
+            check(ev3 == 1 && kept3->parked() == 1,
+                  "mixed-evict: evicted exact 1 heap slot despite in-flight filed pending_bytes()");
+            check(kept3->max_reach(r1 + text(429, 5)) == 1499,
+                  "mixed-evict: LRU filed slot r1 survived intact in RAM while MRU heap slot r2 was evicted");
+            check(sync_tokens == std::vector<int32_t>(r2.begin(), r2.end() - 1),
+                  "mixed-evict: heap-backed r2 selected for synchronous spill");
+
+            {
+                std::lock_guard<std::mutex> lk(hm3);
+                hold_w3 = false;
+                hcv3.notify_all();
+            }
+            w3->flush();
+            w3->stop_and_join();
+        }
+
+        // Subcase D: Exception-safe RAII cleanup of fd/HANDLE and .part temp file in ConvDiskWriterT
+        // and SharedPrefixDiskWriterT.
+        {
+            auto count_parts = [](const fs::path& dir) {
+                std::error_code lec;
+                size_t parts = 0;
+                for (fs::directory_iterator it(dir, lec), end; !lec && it != end; it.increment(lec)) {
+                    const std::string fn = it->path().filename().string();
+                    if (fn.size() >= 5 && fn.compare(fn.size() - 5, 5, ".part") == 0) ++parts;
+                }
+                return parts;
+            };
+
+            // 1) ConvDiskWriterT::write_sync when stream_body writes bytes then throws std::runtime_error.
+            const fs::path d_ex = tmp / "case_part_guard_conv";
+            fs::create_directories(d_ex, ec);
+            auto w_ex = std::make_shared<Writer>(1, nullptr);
+            w_ex->configure(16ULL << 20, 1ULL << 20);
+            const std::string fn = strata::poly::conv_filename(0x123456789abcdef0ULL);
+            const fs::path fp = d_ex / fn;
+            auto sr = w_ex->write_sync(
+                {kBinds, 0x123456789abcdef0ULL}, d_ex, fn, fp, fp.string(), 4096, {}, /*try_lock_io=*/false,
+                [&](const auto& put) -> bool {
+                    const uint8_t chunk[64] = {0x5A};
+                    (void) put(chunk, sizeof(chunk));
+                    throw std::runtime_error("injected Spill::map failure");
+                });
+            check(!sr.ok, "PartFileGuard conv: throwing stream_body returns ok=false");
+            check(w_ex->stats().errors == 1, "PartFileGuard conv: increments error count");
+            check(count_parts(d_ex) == 0 && !fs::exists(fp, ec),
+                  "PartFileGuard conv: zero .part or .bin files remain after stream_body throw");
+            w_ex->stop_and_join();
+
+            // 2) SharedPrefixDiskWriterT: obstructed rename and a mid-write exception leave zero .part files
+            //    and release payload Spill buffers cleanly.
+            const fs::path d_sp = tmp / "case_part_guard_sp";
+            fs::create_directories(d_sp, ec);
+            struct ThrowingHasher : TestHasher {
+                void update(const void* data, size_t n) {
+                    if (n == 128 && *static_cast<const uint8_t*>(data) == 0x44)
+                        throw std::runtime_error("injected prefix row write failure");
+                    TestHasher::update(data, n);
+                }
+            };
+            using SpWriter = strata::poly::SharedPrefixDiskWriterT<ThrowingHasher>;
+            SpWriter spw(2, nullptr);
+
+            // 2a) Obstruct final_path with a non-empty directory so .part is created/written/closed then rename fails.
+            const fs::path obstructed = d_sp / "prefix-00000000000000aa.bin";
+            fs::create_directories(obstructed / "keep", ec);
+            auto make_sp_job = [&](uint64_t h, const fs::path& dest, std::shared_ptr<strata::poly::Spill>& out_blob) {
+                SpWriter::Job j;
+                j.key = {kBinds, h};
+                j.at = 8;
+                j.max_context = 64;
+                j.free_floor_mib = 1;
+                j.dir = d_sp;
+                j.fname = dest.filename().string();
+                j.final_path = dest;
+                j.final_utf8 = dest.string();
+                j.payload.head = {16, 8, 8, 8, 1, 8};
+                j.payload.tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+                out_blob = std::make_shared<strata::poly::Spill>(128);
+                std::memset(out_blob->data(), 0x33, 128);
+                j.payload.marks.push_back({8, out_blob});
+                j.payload.row_slices.push_back({out_blob, 0, 128});
+                j.payload.body_bytes = sizeof(strata::poly::SharedPrefixSavedHeader) + 8 * 4 + (8 + 8) + 128;
+                return j;
+            };
+            std::shared_ptr<strata::poly::Spill> b1;
+            check(spw.enqueue(make_sp_job(0xaa, obstructed, b1)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue obstructed rename job");
+            // 2b) Throw while the .part file is open and the row has an active ReadPin.
+            std::shared_ptr<strata::poly::Spill> b2;
+            auto j2 = make_sp_job(0xbb, d_sp / "prefix-00000000000000bb.bin", b2);
+            std::memset(b2->data(), 0x44, 128);
+            check(spw.enqueue(std::move(j2)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue throwing job");
+            spw.flush();
+            spw.stop_and_join();
+            check(spw.stats().errors == 2, "PartFileGuard sp: both failed jobs counted in errors");
+            check(b1.use_count() == 1 && b2.use_count() == 1,
+                  "PartFileGuard sp: Spill buffers released cleanly on failure/unwind");
+            check(count_parts(d_sp) == 0 && !fs::exists(d_sp / "prefix-00000000000000bb.bin", ec),
+                  "PartFileGuard sp: failed jobs leave no partial or published files");
+        }
     }
 
     // 4. Direct sync fallback (admit=false), bounded LRU disk quota, foreign-binds untouched, disk-full, Pass-1 corrupt, Pass-2 failure!
@@ -2930,7 +3128,7 @@ void async_shared_prefix_disk_writer() {
             Conversations<Fake>::PrefixDiskSnapshot snap;
             check(kept.capture_prefix_snapshot(at, 65536, snap) && snap.valid(), "capture_prefix_snapshot");
             check(!snap.row_slices.empty() && snap.copied_rows.empty(),
-                  "standard KV snapshot uses zero-copy Spill::ReadPin slices");
+                  "standard KV snapshot uses zero-copy Spill references");
             Writer::Job j;
             j.key = {binds, key_hash};
             j.at = at;
@@ -2946,8 +3144,8 @@ void async_shared_prefix_disk_writer() {
                               snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
             j.payload.body_bytes = snap.body_bytes;
             j.payload.tokens = std::move(snap.tokens);
-            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.pin)});
-            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.blob)});
+            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.blob), rs.byte_offset, rs.byte_len});
             j.payload.copied_rows = std::move(snap.copied_rows);
             return j;
         };
@@ -3732,12 +3930,17 @@ void flush_to_disk_and_bound_batch_slot_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, payload.body_bytes, {},
@@ -5284,9 +5487,560 @@ void disk_lazy_named_pins() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void lazy_spill_read_pin_offload_test() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        TestHasher() = default;
+        explicit TestHasher(uint64_t seed) : h(seed) {}
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using ConvWriter = strata::poly::ConvDiskWriterT<TestHasher>;
+    using PrefixWriter = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp =
+        fs::temp_directory_path() /
+        ("strata_lazy_readpin_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    check(!ec && fs::is_directory(tmp), "lazy_readpin: temp dir created");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp};
+
+    constexpr size_t kStateBytes = 4096;
+    constexpr size_t kRowBytes = 64;
+    constexpr int64_t kTokens = 256;
+    constexpr size_t kRowTotalBytes = (size_t) kTokens * kRowBytes;
+    constexpr uint64_t kBinds = 0x51A7A123456789ABULL;
+
+    std::vector<uint8_t> want_mark(kStateBytes), want_rows(kRowTotalBytes);
+    for (size_t i = 0; i < kStateBytes; ++i) want_mark[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+    for (size_t i = 0; i < kRowTotalBytes; ++i) want_rows[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+
+    auto mark_spill = std::make_shared<strata::poly::Spill>(kStateBytes);
+    auto row_spill = std::make_shared<strata::poly::Spill>(kRowTotalBytes);
+    check(mark_spill->data() != nullptr && row_spill->data() != nullptr, "lazy_readpin: spills allocated");
+    std::memcpy(mark_spill->data(), want_mark.data(), kStateBytes);
+    std::memcpy(row_spill->data(), want_rows.data(), kRowTotalBytes);
+
+    // An active ReadPin keeps a filed heap alive. Pause each disk writer and check that
+    // Spill can free both heaps while the queued job still owns the blobs.
+    auto run_paused = [&](auto& writer, auto&& job, auto queued, auto&& check_pending) {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_hook = false, go = false;
+        job.before_write_hook = [&] {
+            std::unique_lock<std::mutex> lk(mu);
+            in_hook = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return go; });
+        };
+
+        check(writer.enqueue(std::move(job)) == queued, "lazy_readpin: job queued");
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            check(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_hook; }),
+                  "lazy_readpin: worker reached before-write hook");
+        }
+        check_pending();
+        mark_spill->release();
+        row_spill->release();
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while ((mark_spill->has_heap() || row_spill->has_heap()) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(!mark_spill->has_heap() && !row_spill->has_heap(),
+                  "lazy_readpin: both heaps released before streaming");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            go = true;
+        }
+        cv.notify_all();
+        writer.flush();
+    };
+
+    std::vector<int32_t> toks((size_t) kTokens);
+    for (int64_t i = 0; i < kTokens; ++i) toks[(size_t) i] = (int32_t) (1000 + i);
+
+    // Part A: ConvDiskPayload + ConvDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        ConvWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+        writer.configure(64ULL << 20, 0);
+
+        strata::poly::ConvDiskPayload payload;
+        payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1};
+        payload.body_bytes = sizeof(strata::poly::ConvSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) +
+                             sizeof(strata::poly::ConvRowSegDesc) + kRowTotalBytes;
+        payload.tokens = toks;
+        payload.marks.push_back({kTokens, mark_spill});
+        payload.row_segs.push_back({{0, kTokens, kTokens}, row_spill, kRowTotalBytes});
+        check(payload.valid(), "lazy_readpin: ConvDiskPayload valid without pinning");
+
+        const uint64_t key = strata::poly::conv_file_key<TestHasher>(kBinds, toks.data(), kTokens);
+        const std::string fname = strata::poly::conv_filename(key);
+        const fs::path fpath = tmp / fname;
+
+        ConvWriter::Job job;
+        job.key = {kBinds, key};
+        job.dir = tmp;
+        job.fname = fname;
+        job.final_path = fpath;
+        job.final_utf8 = fpath.string();
+        job.pinned_bytes = kStateBytes + kRowTotalBytes;
+        job.heap_bytes = job.pinned_bytes;
+        job.payload = std::move(payload);
+        run_paused(writer, std::move(job), ConvWriter::EnqueueResult::queued, [&] {
+            check(writer.pending_heap_bytes() == kStateBytes + kRowTotalBytes &&
+                      writer.pending_bytes() == writer.pending_heap_bytes(),
+                  "lazy_readpin: heap-backed job counted while active");
+        });
+        check(writer.pending_heap_bytes() == 0 && writer.pending_bytes() == 0,
+              "lazy_readpin: completion clears both byte counts");
+        const auto st = writer.stats();
+        check(st.written_async == 1 && st.errors == 0, "lazy_readpin: conv worker wrote cleanly");
+
+        // Verify bit-exact restoration via load_conv_file_mmap.
+        bool committed = false;
+        const auto res = strata::poly::load_conv_file_mmap<TestHasher>(
+            fpath, kBinds, kRowBytes, kStateBytes, 4096, toks, kTokens,
+            [&](const strata::poly::ConvSavedHeader& h, const std::vector<strata::poly::ConvMarkView>& ms,
+                const std::vector<strata::poly::ConvRowSegView>& rs) {
+                check(h.marks == 1 && ms.size() == 1 && ms[0].pos == kTokens && ms[0].bytes == kStateBytes,
+                      "lazy_readpin: restored conv mark metadata exact");
+                check(std::memcmp(ms[0].data, want_mark.data(), kStateBytes) == 0,
+                      "lazy_readpin: restored conv mark payload bit-exact");
+                check(h.row_segs == 1 && rs.size() == 1 && rs[0].bytes == kRowTotalBytes,
+                      "lazy_readpin: restored conv row metadata exact");
+                check(std::memcmp(rs[0].data, want_rows.data(), kRowTotalBytes) == 0,
+                      "lazy_readpin: restored conv row payload bit-exact");
+                committed = true;
+                return strata::poly::DiskConvLoad::ok;
+            });
+        check(res == strata::poly::DiskConvLoad::ok && committed, "lazy_readpin: conv mmap restore succeeded");
+    }
+
+    // Part B: SharedPrefixPayload + SharedPrefixDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        PrefixWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+
+        // Restore the heaps so an eager prefix pin would hold them.
+        check(mark_spill->pin_ram() && row_spill->pin_ram(), "lazy_readpin: restore both heaps");
+        mark_spill->unpin_ram();
+        row_spill->unpin_ram();
+        PrefixWriter::Job job;
+        job.key = {kBinds, 0x0000000000000042ULL};
+        job.at = kTokens;
+        job.max_context = 4096;
+        job.piece_bytes = 65536;
+        job.free_floor_mib = 0;
+        job.max_slots = 4;
+        job.dir = tmp;
+        job.fname = "prefix-0000000000000042.bin";
+        job.final_path = tmp / job.fname;
+        job.final_utf8 = job.final_path.string();
+        job.payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1024};
+        job.payload.body_bytes =
+            sizeof(strata::poly::SharedPrefixSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) + kRowTotalBytes;
+        job.payload.tokens = toks;
+        job.payload.marks.push_back({kTokens, mark_spill});
+        job.payload.row_slices.push_back({row_spill, 0, kRowTotalBytes});
+        check(job.payload.valid(), "lazy_readpin: SharedPrefixPayload valid without pinning");
+
+        const fs::path fpath = job.final_path;
+        run_paused(writer, std::move(job), PrefixWriter::EnqueueResult::queued, [] {});
+        const auto st = writer.stats();
+        check(st.written == 1 && st.errors == 0, "lazy_readpin: prefix worker wrote cleanly");
+
+        // Verify integrity and bit-exact payload on disk.
+        check(PrefixWriter::verify_integrity(fpath, kBinds, kRowBytes, kStateBytes, 4096, 65536, kTokens, toks),
+              "lazy_readpin: prefix file verify_integrity passed");
+        std::ifstream in(fpath, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const size_t mark_off =
+            sizeof(PrefixWriter::kMagic) + 8 + sizeof(strata::poly::SharedPrefixSavedHeader) + (size_t) kTokens * 4;
+        check(raw.size() == mark_off + 8 + kStateBytes + kRowTotalBytes + 8, "lazy_readpin: prefix file size");
+        int64_t disk_pos = 0;
+        std::memcpy(&disk_pos, raw.data() + mark_off, sizeof(disk_pos));
+        check(disk_pos == kTokens, "lazy_readpin: prefix disk mark pos exact");
+        check(std::memcmp(raw.data() + mark_off + 8, want_mark.data(), kStateBytes) == 0,
+              "lazy_readpin: prefix disk mark payload bit-exact");
+        const size_t rows_off = mark_off + 8 + kStateBytes;
+        check(std::memcmp(raw.data() + rows_off, want_rows.data(), kRowTotalBytes) == 0,
+              "lazy_readpin: prefix disk row payload bit-exact");
+    }
+
+    // Capture through Conversations as well. Retaining a snapshot must allow release() to
+    // shed the heap even while the caller holds the complete payload.
+    {
+        CacheOptions o = options(16, 1);
+        o.read_disk_env = false;
+        o.every = 128;
+        o.park_min = 64;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        strata::poly::ConvDiskPayload evicted;
+        o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                const std::vector<std::string>&) {
+            evicted = std::move(payload);
+            return strata::poly::DiskConvSpillOutcome{};
+        };
+
+        Chat c(o);
+        auto p1 = text(880, 256), p2 = text(881, 256), p3 = text(882, 256);
+        check(c.ask(p1, 1, -1, 192, true) == 0, "lazy_readpin: capture shared prefix");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(192, 65536, snap) && snap.valid() && !snap.row_slices.empty(),
+              "lazy_readpin: prefix snapshot retains mark and row blobs");
+        check(c.ask(p2, 1) == 0 && c.ask(p3, 1) == 0 && evicted.valid() && !evicted.row_segs.empty(),
+              "lazy_readpin: evicted slot retains mark and row blobs");
+
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            auto check_released = [&](const auto& slices) {
+                for (const auto& slice : slices) {
+                    slice.blob->release();
+                    while (slice.blob->has_heap() && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    check(!slice.blob->has_heap(), "lazy_readpin: captured blob releases its heap");
+                }
+            };
+            check_released(snap.marks);
+            check_released(snap.row_slices);
+            check_released(evicted.marks);
+            check_released(evicted.row_segs);
+        }
+    }
+}
+
+void checkpoint_dtype_q8_0_test() {
+    using strata::poly::CheckpointDtype;
+    using strata::poly::checkpoint_dtype_name;
+    using strata::poly::checkpoint_state_data_bytes;
+    using strata::poly::pack_q8_0_bf16_floats;
+    using strata::poly::pack_state_f32_to_q8_0;
+    using strata::poly::unpack_q8_0_bf16_floats;
+    using strata::poly::unpack_state_q8_0_to_f32;
+
+    // 1. Dtype names & exact size formulas (including 0, non-multiples of 32, and ~0.53x bf16 / ~0.27x f32 ratio).
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kF32), "f32") == 0, "q8_0 name f32");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kBF16), "bf16") == 0, "q8_0 name bf16");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kQ8_0), "q8_0") == 0, "q8_0 name q8_0");
+    check(checkpoint_state_data_bytes(0, CheckpointDtype::kQ8_0) == 0, "q8_0 bytes(0)==0");
+    check(checkpoint_state_data_bytes(1, CheckpointDtype::kQ8_0) == 3, "q8_0 bytes(1)==3");
+    check(checkpoint_state_data_bytes(31, CheckpointDtype::kQ8_0) == 33, "q8_0 bytes(31)==33");
+    check(checkpoint_state_data_bytes(32, CheckpointDtype::kQ8_0) == 34, "q8_0 bytes(32)==34");
+    check(checkpoint_state_data_bytes(33, CheckpointDtype::kQ8_0) == 37, "q8_0 bytes(33)==37");
+    check(checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0) == 1064, "q8_0 bytes(1000)==1064");
+    const size_t q8_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0);
+    const size_t bf_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kBF16);
+    const size_t f32_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kF32);
+    check(q8_1000 * 100 < bf_1000 * 55 && q8_1000 * 100 < f32_1000 * 28,
+          "q8_0 size is ~0.53x of bf16 and ~0.27x of f32");
+
+    auto serial_run = [](int n, auto&& fn) {
+        for (int i = 0; i < n; ++i) fn(i);
+    };
+    auto par_run = [](int n, auto&& fn) {
+        std::vector<std::thread> ts;
+        for (int i = 0; i < n; ++i) ts.emplace_back([&, i] { fn(i); });
+        for (auto& t : ts) t.join();
+    };
+
+    // 2. Round-trip accuracy across wide scale regimes (1e-20, 1e-35, 1.0, 1e20) + exact zeros.
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (const float scale_mag : {1.0f, 1e20f, 1e-20f, 1e-35f}) {
+        const size_t n = 1024;
+        std::vector<float> src(n), dst_f(n);
+        for (size_t i = 0; i < n; ++i) src[i] = (i % 19 == 0) ? 0.0f : (dist(rng) * scale_mag);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(n, CheckpointDtype::kQ8_0));
+        pack_q8_0_bf16_floats(src.data(), packed.data(), n);
+        unpack_q8_0_bf16_floats(packed.data(), dst_f.data(), n);
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            check(std::isfinite(dst_f[i]), "q8_0 unpacked finite");
+            if (src[i] == 0.0f) check(dst_f[i] == 0.0f, "q8_0 exact zero preserved");
+            const double d = static_cast<double>(dst_f[i]) - static_cast<double>(src[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        const double rel_rmse = std::sqrt(sq_err / sq_ref);
+        check(rel_rmse < 0.01, "q8_0 relative RMSE < 0.01 across extreme scales");
+    }
+
+    // 3. Exact zero block + NaN/Inf safety.
+    {
+        std::vector<float> zeros(64, 0.0f), out_z(64, 1.0f);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(64, CheckpointDtype::kQ8_0), 0xFF);
+        pack_q8_0_bf16_floats(zeros.data(), packed.data(), 64);
+        for (uint8_t b : packed) check(b == 0, "q8_0 all-zero block packs to all zero bytes");
+        unpack_q8_0_bf16_floats(packed.data(), out_z.data(), 64);
+        for (float v : out_z) check(v == 0.0f, "q8_0 all-zero block unpacks to exact 0.0f");
+
+        std::vector<float> tricky(64, 0.0f), out_t(64, 0.0f);
+        for (size_t i = 0; i < 32; ++i) tricky[i] = (float) ((int) i - 16) * 0.25f;
+        tricky[3] = std::numeric_limits<float>::quiet_NaN();
+        tricky[7] = std::numeric_limits<float>::infinity();
+        tricky[11] = -std::numeric_limits<float>::infinity();
+        // Second block: exclusively non-finite values.
+        for (size_t i = 32; i < 64; ++i)
+            tricky[i] = (i % 2 == 0) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        pack_q8_0_bf16_floats(tricky.data(), packed.data(), 64);
+        unpack_q8_0_bf16_floats(packed.data(), out_t.data(), 64);
+        for (size_t i = 0; i < 64; ++i) check(std::isfinite(out_t[i]), "q8_0 NaN/Inf sanitized to finite");
+        check(out_t[3] == 0.0f && out_t[7] == 0.0f && out_t[11] == 0.0f, "q8_0 non-finite lanes become 0");
+        check(std::fabs(out_t[31] - tricky[31]) < 0.05f, "q8_0 finite neighbors preserved alongside NaN/Inf");
+        for (size_t i = 32; i < 64; ++i) check(out_t[i] == 0.0f, "q8_0 all-nonfinite block unpacks to 0");
+    }
+
+    // 4. Non-multiples of 32 (0, 1, 31, 32, 33, 1000, 300003) + unaligned buffers + verbatim extra + parallel parity.
+    for (const size_t state_n : {size_t(0), size_t(1), size_t(31), size_t(32), size_t(33), size_t(1000), size_t(300003)}) {
+        const size_t extra = 137;
+        const size_t data_b = checkpoint_state_data_bytes(state_n, CheckpointDtype::kQ8_0);
+        std::vector<uint8_t> raw_buf(state_n * 4 + extra + 7);
+        uint8_t* raw = raw_buf.data() + 3;   // unaligned
+        for (size_t i = 0; i < state_n; ++i) {
+            const float v = (float) ((int) (i % 251) - 125) * 0.03125f;
+            std::memcpy(raw + i * 4, &v, 4);
+        }
+        for (size_t i = 0; i < extra; ++i) raw[state_n * 4 + i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+
+        std::vector<uint8_t> dst_s_buf(data_b + extra + 7, 0xCC), dst_p_buf(data_b + extra + 7, 0xDD);
+        uint8_t* dst_s = dst_s_buf.data() + 1;
+        uint8_t* dst_p = dst_p_buf.data() + 3;
+        pack_state_f32_to_q8_0(raw, dst_s, state_n, extra, serial_run);
+        pack_state_f32_to_q8_0(raw, dst_p, state_n, extra, par_run);
+        check(std::memcmp(dst_s, dst_p, data_b + extra) == 0, "q8_0 parallel pack matches serial bit-for-bit");
+        check(std::memcmp(dst_p + data_b, raw + state_n * 4, extra) == 0, "q8_0 pack preserves extra_bytes verbatim");
+
+        if (state_n > 0) {
+            std::vector<uint8_t> un_s(state_n * 4), un_p(state_n * 4);
+            unpack_state_q8_0_to_f32(dst_s, un_s.data(), state_n, serial_run);
+            unpack_state_q8_0_to_f32(dst_p, un_p.data(), state_n, par_run);
+            check(un_s == un_p, "q8_0 parallel unpack matches serial bit-for-bit");
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (size_t i = 0; i < state_n; ++i) {
+                float a = 0.0f, b = 0.0f;
+                std::memcpy(&a, raw + i * 4, 4);
+                std::memcpy(&b, un_p.data() + i * 4, 4);
+                const double d = static_cast<double>(b) - static_cast<double>(a);
+                sq_err += d * d;
+                sq_ref += static_cast<double>(a) * static_cast<double>(a);
+            }
+            if (sq_ref > 0.0) check(std::sqrt(sq_err / sq_ref) < 0.01, "q8_0 state_n round-trip RMSE < 0.01");
+        }
+    }
+
+    // 5. Conversations<Q8Fake> integration: HasRawStateApi compaction with non-multiple-of-32 state_n.
+    {
+        constexpr size_t kFloats = 8195;   // non-multiple of 32
+        constexpr size_t kExtra = 64;
+        struct Q8Fake {
+            int64_t at = 0;
+            std::vector<float> st = std::vector<float>(kFloats, 0.f);
+            std::vector<uint8_t> extra = std::vector<uint8_t>(kExtra, 0);
+            std::vector<uint8_t> h_scratch = std::vector<uint8_t>(kFloats * 4 + kExtra, 0);
+            std::vector<uint64_t> rows_a = std::vector<uint64_t>(1 << 15, 0);
+            int pack_stage_calls = 0;
+
+            void reset() {
+                at = 0;
+                std::fill(st.begin(), st.end(), 0.f);
+                std::fill(extra.begin(), extra.end(), 0);
+            }
+            void eval(const int32_t* t, int64_t n) {
+                for (int64_t i = 0; i < n; ++i, ++at) {
+                    const float v = (float) ((t[i] % 251) - 125) * 0.0625f + (float) (at % 17) * 0.125f;
+                    st[(size_t) (at % (int64_t) kFloats)] = v;
+                    extra[(size_t) (at % (int64_t) kExtra)] = (uint8_t) (t[i] & 0xFF);
+                    rows_a[(size_t) at] = (uint64_t) (uint32_t) t[i] ^ ((uint64_t) at << 32);
+                }
+            }
+            size_t raw_state_bytes() const { return kFloats * 4 + kExtra; }
+            size_t state_bytes() const {
+                return checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0) + kExtra;
+            }
+            void save_raw(uint8_t* dst) const {
+                std::memcpy(dst, st.data(), kFloats * 4);
+                std::memcpy(dst + kFloats * 4, extra.data(), kExtra);
+            }
+            void save_state(uint8_t* dst) const {
+                std::vector<uint8_t> raw(raw_state_bytes());
+                save_raw(raw.data());
+                pack_state_f32_to_q8_0(raw.data(), dst, kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_stage(const uint8_t* raw) {
+                ++pack_stage_calls;
+                pack_state_f32_to_q8_0(raw, h_scratch.data(), kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_take(uint8_t* dst) const { std::memcpy(dst, h_scratch.data(), state_bytes()); }
+            void load_state(const uint8_t* src, int64_t pos) {
+                const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+                unpack_state_q8_0_to_f32(src, reinterpret_cast<uint8_t*>(st.data()), kFloats, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+                std::memcpy(extra.data(), src + data_b, kExtra);
+                at = pos;
+            }
+            size_t row_bytes() const { return 8; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                std::memcpy(dst, &rows_a[(size_t) first], (size_t) n * 8);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t /*count*/, int64_t first, int64_t n) {
+                std::memcpy(&rows_a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+            }
+        };
+
+        Q8Fake eng;
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 500;
+        Conversations<Q8Fake> conv(eng, o);
+
+        std::vector<int32_t> ids = text(95, 6500);
+        check(conv.resume(ids) == 0, "q8_0 conv: fresh prompt");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        conv.inside(0, 6499, due);
+        int64_t done = 0;
+        std::vector<uint8_t> save_state_4000;
+        for (const auto& d : due) {
+            eng.eval(ids.data() + done, d.first - done);
+            done = d.first;
+            if (d.second) {
+                eng.save_raw(d.second);
+                if (d.first == 4000) {
+                    save_state_4000.resize(eng.state_bytes());
+                    eng.save_state(save_state_4000.data());
+                }
+            }
+        }
+        eng.eval(ids.data() + done, 6499 - done);
+        conv.read(ids.data(), 6499);
+        conv.before(6499, true);
+        eng.eval(&ids[6499], 1);
+        conv.read(&ids[6499], 1);
+        conv.prompt_was(6500);
+        check(eng.pack_stage_calls == 6, "q8_0 conv: pack_state_stage ran for all 6 due marks");
+
+        std::vector<int32_t> other = text(96, 1200);
+        check(conv.resume(other) == 0, "q8_0 conv: switch parks room 1");
+        const size_t expect_parked = 6 * eng.state_bytes() + 6499 * eng.row_bytes();
+        check(conv.parked_bytes() == expect_parked, "q8_0 conv: exact compact parked_bytes");
+        check(eng.state_bytes() * 100 < (kFloats * 2 + kExtra) * 55, "q8_0 conv: checkpoint ~0.53x of bf16");
+
+        std::vector<int32_t> branch_4000(ids.begin(), ids.begin() + 4000);
+        branch_4000.push_back(77777);
+        check(conv.resume(branch_4000) == 4000, "q8_0 conv: resumes at compacted mark 4000");
+        std::vector<uint8_t> mark_at_4000(eng.state_bytes());
+        eng.save_state(mark_at_4000.data());
+        // Verify extra_bytes restored verbatim and re-packed state matches save_state(4000) closely (exact extra!).
+        const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+        check(save_state_4000.size() == eng.state_bytes(), "q8_0 conv: captured reference mark 4000");
+        check(std::memcmp(mark_at_4000.data() + data_b, save_state_4000.data() + data_b, kExtra) == 0,
+              "q8_0 conv: restored mark 4000 preserves extra_bytes verbatim");
+        // Quantize -> dequantize -> re-quantize on Q8_0 with exact same BF16 scale should be bit-identical!
+        check(mark_at_4000 == save_state_4000,
+              "q8_0 conv: compacted inside()/read() mark restores identical bytes to save_state() at pos 4000");
+    }
+}
+
+#if STRATA_POLY_HAVE_DISK_STORE
+// derive_disk_identity() mixes row_format_tag() and checkpoint_dtype() so format changes never cross-load.
+void disk_identity_row_format_and_ckpt_dtype() {
+    struct TaggedFake : Fake {
+        std::string fmt_tag = "row-format-a";
+        strata::poly::CheckpointDtype ckpt_dt = strata::poly::CheckpointDtype::kBF16;
+        std::string row_format_tag() const { return fmt_tag; }
+        strata::poly::CheckpointDtype checkpoint_dtype() const { return ckpt_dt; }
+    };
+
+    const std::string dir = disk_test_dir("ident_fmt_dt");
+    const std::vector<int32_t> seq = text(1601, 5000);
+    const std::vector<int32_t> probe = seq + text(1602, 20);
+
+    auto make_opts = [&]() {
+        CacheOptions o = options(0, 1);
+        o.disk_dir = dir;
+        o.disk_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0;   // auto-derived via derive_disk_identity()
+        o.read_disk_env = false;
+        return o;
+    };
+
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.disk_enabled(), "disk-identity: store enabled");
+        check(kept.resume(seq) == 0, "disk-identity: initial read from 0");
+        for (int64_t i = 0; i < (int64_t) seq.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) seq.size());
+            e.eval(&seq[(size_t) i], 1);
+            kept.read(&seq[(size_t) i], 1);
+        }
+        kept.prompt_was((int64_t) seq.size());
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 1, "disk-identity: flushed initial conversation");
+    }
+
+    // Different row_format_tag() must derive a different identity -> must NOT cross-load.
+    {
+        TaggedFake e;
+        e.fmt_tag = "row-format-b";
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed row_format_tag() derives distinct identity and refuses cross-load");
+    }
+
+    // Different checkpoint_dtype() (even with identical state_bytes()) must derive a different identity.
+    {
+        TaggedFake e;
+        e.ckpt_dt = strata::poly::CheckpointDtype::kQ8_0;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed checkpoint_dtype() derives distinct identity and refuses cross-load");
+    }
+
+    // Matching row_format_tag() and checkpoint_dtype() restores cleanly.
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == (int64_t) seq.size() && e.holds(seq),
+              "disk-identity: matching row_format_tag() + checkpoint_dtype() restores cleanly");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
+    lazy_spill_read_pin_offload_test();
     persistent_shared_prefix();
     async_shared_prefix_disk_writer();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -5310,6 +6064,7 @@ int main() {
     auto_shared_prefix_cow_disk_seam();
     auto_shared_prefix_cow_budget_and_rows();
     checkpoint_dtype_bf16_and_peak_ram();
+    checkpoint_dtype_q8_0_test();
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
     pin_current_idempotent_and_resident_transitions();
@@ -5322,6 +6077,7 @@ int main() {
     quits = 0;
     long_read();
 #if STRATA_POLY_HAVE_DISK_STORE
+    disk_identity_row_format_and_ckpt_dtype();
     disk_ram_refusal_and_dedup();
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
