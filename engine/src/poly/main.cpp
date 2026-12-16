@@ -2368,12 +2368,12 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
-               GenGrammarReq& gram,
-               const std::vector<int32_t>* bin_ids = nullptr) {
+               bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
+               GenGrammarReq& gram, const std::vector<int32_t>* bin_ids = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
+    ephemeral = false;
     img_keys.clear();
     extra_marks.clear();
     s.logit_bias.clear();
@@ -2416,6 +2416,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!extra_marks.empty() || !parse_extra_marks(v, extra_marks)) return false;
         }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
+        else if (key == "ephemeral") ephemeral = std::atoi(v) != 0;
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
@@ -2440,6 +2441,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         }
         // other keys belong to the other engine and are skipped
     }
+    if (ephemeral && !prefill_only) return false;
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
     pictures.clear();
     if (bin_ids && !bin_ids->empty()) {
@@ -3473,7 +3475,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -5066,18 +5068,24 @@ int serve(Session& ss) {
             continue;
         }
         bool req_prefill_only = false;
+        bool req_ephemeral = false;
         std::vector<uint64_t> img_keys;
         int req_cvec = 1;
         std::vector<int64_t> extra_marks;
         GenGrammarReq gen_gram;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec,
-                       extra_marks, gen_gram, &bin_ids)) {
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+                       img_keys, req_cvec, extra_marks, gen_gram, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
         }
         if (req_prefill_only && writing()) {
             std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (req_ephemeral && !ss.kept.can_park_cur_without_eviction()) {
+            std::printf("ERR ephemeral_would_evict\n");
             std::fflush(stdout);
             continue;
         }
@@ -5246,7 +5254,7 @@ int serve(Session& ss) {
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
                 std::function<void()> capture_prefix;
-                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
                       try {
@@ -5331,7 +5339,8 @@ int serve(Session& ss) {
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get());
                 co_ok = ss.co_done;
                 ss.co_read.clear();
-                if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                ss.kept.mark_cur_ephemeral(req_ephemeral);
+                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }

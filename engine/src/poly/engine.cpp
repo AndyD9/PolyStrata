@@ -19728,6 +19728,7 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
 
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
+    eval_aborted_ = false;
     full_graph_synced_ = false;
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
@@ -20414,6 +20415,12 @@ void Engine::run(const int32_t* tokens, int n) {
         }
     } defer_guard{*this, pending};
     for (int il = lo_; il < hi_; il = next_layer(il)) {
+        if (eval_abort_ && il > lo_ && !(*eval_abort_)(il - lo_, hi_ - lo_)) {
+            if (up_) ck(cudaStreamSynchronize(cs(up_)), "abort");
+            sync_st("abort");
+            eval_aborted_ = true;
+            return;
+        }
         Layer& L = layers_[(size_t) il];
         const bool early_bell = bell_ && bell_early_ring() && card && L.moe && !batched(L, n);
         if (early_bell) {
@@ -22542,6 +22549,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 }
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
+    eval_aborted_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
     const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     OnCard here(device_, split_);
@@ -22557,6 +22565,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
         run(tokens, n);
+        if (eval_aborted_) return;
     } catch (...) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) {
             e->eval_picks_ = false;
@@ -22998,7 +23007,28 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 draft_pos_ = pos_;
                 stats_.tokens += call.m;
             } else {
+                std::function<bool(int, int)> chunk_turn;
+                const std::function<bool(int, int)>* prev_abort = eval_abort_;
+                struct EvalAbortGuard {
+                    const std::function<bool(int, int)>*& slot;
+                    const std::function<bool(int, int)>* prev;
+                    ~EvalAbortGuard() { slot = prev; }
+                } eval_abort_guard{eval_abort_, prev_abort};
+                if (turn) {
+                    const int call_idx = c;
+                    chunk_turn = [turn, call_idx, n_calls](int done, int of) {
+                        const int total = std::max(1, n_calls * std::max(1, of));
+                        const int cur_done = call_idx * std::max(1, of) + done;
+                        return (*turn)(cur_done, total);
+                    };
+                    eval_abort_ = &chunk_turn;
+                }
                 eval(tokens + call.at, call.m, false);
+                if (eval_aborted_) {
+                    behind.wait();
+                    settle.now();
+                    return false;
+                }
             }
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
                 settle.now();   // the copy before is done: h_state_ is free

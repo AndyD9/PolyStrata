@@ -6995,12 +6995,16 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
 
                     const std::vector<int32_t> a_tok = text(1441, 8000);   // 8000*128 + 2*64 KiB = 1.125 MiB > 1 MiB
                     const std::vector<int32_t> b_tok = text(1442, 8000);
-                    std::vector<int32_t> ra = a_tok;
-                    chat.ask(ra, 0, /*turn=*/6500);
+                    // Pin a proper prefix (7990 < 8000) so A extends past pin_a (eligible for parking) while
+                    // sharing almost all of its rows with pin_a until unpin_named() makes A exceed 1 MiB.
+                    std::vector<int32_t> a_pin(a_tok.begin(), a_tok.begin() + 7990);
+                    chat.ask(a_pin, 0, /*turn=*/6500);
                     check(chat.kept.pin_current("pin_a", /*resident=*/false) ==
                               Conversations<GuardedSaveFake>::Restored::ok,
-                          "eager-evict-5g(H5): pinned A (excluded from park_mib)");
-                    chat.kept.leave();   // Parks A in RAM while its blobs are shared with pin_a (charged 0)
+                          "eager-evict-5g(H5): pinned A prefix (excluded from park_mib)");
+                    std::vector<int32_t> ra = a_tok;
+                    chat.ask(ra, 0, /*turn=*/6500);
+                    chat.kept.leave();   // Parks A in RAM while its [0..7990) blobs are shared with pin_a (charged 0)
                     check(chat.kept.unpin_named("pin_a"), "eager-evict-5g(H5): unpinned A (now > 1 MiB budget)");
 
                     // Leave unrelated B's KV rows sitting in engine [0..8000) while cur_ is empty
@@ -10295,6 +10299,400 @@ void radix_explicit_prefix_marks() {
     check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
 }
 
+void cur_exact_pinned_not_parked() {
+    // 1. Exact pinned length after pin_current must not consume a park slot on switch.
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> pin_seq = text(701, 2500);
+        check(c.ask(pin_seq, /*reply=*/0) == 0, "exact-pinned: initial prefill");
+        check(c.kept.pin_current("linger-meta", true) == Conversations<Fake>::Restored::ok,
+              "exact-pinned: pin_current succeeds");
+        check(c.kept.can_park_cur_without_eviction(),
+              "exact-pinned: can_park_cur_without_eviction is true for exact pinned cur");
+
+        std::vector<int32_t> other = text(702, 2500);
+        check(c.ask(other, /*reply=*/3) == 0, "exact-pinned: switch away from pinned prompt");
+        check(c.kept.parked() == 0 && c.kept.evictions() == 0,
+              "exact-pinned: exact pinned cur is not parked into park_slots");
+
+        std::vector<int32_t> third = text(703, 2500);
+        check(c.ask(third, /*reply=*/3) == 0, "exact-pinned: switch away from real dialog");
+        check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "exact-pinned: real dialog still parks normally");
+    }
+
+    // 2. Rewound warm-up back to the pinned prefix's n-1 checkpoint must also not be parked.
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> pin_seq = text(711, 2500);
+        check(c.ask(pin_seq, /*reply=*/0) == 0, "exact-pinned n-1: initial prefill");
+        check(c.kept.pin_current("linger-alter-ego", true) == Conversations<Fake>::Restored::ok,
+              "exact-pinned n-1: pin_current succeeds");
+
+        // Resuming the exact pinned prompt lands at checkpoint n-1 (2499) before the last token.
+        const int64_t at = c.kept.resume(pin_seq);
+        check(at == 2499 && (int64_t) c.kept.seq().size() == 2499,
+              "exact-pinned n-1: resume lands at n-1 checkpoint");
+        // Simulate an aborted read that rewinds back to n-1.
+        const std::vector<int32_t> extra = text(712, 64);
+        c.e.eval(extra.data(), (int64_t) extra.size());
+        check(c.kept.rewind() == 2499 && (int64_t) c.kept.seq().size() == 2499,
+              "exact-pinned n-1: rewind returns to n-1 checkpoint");
+        check(c.kept.can_park_cur_without_eviction(),
+              "exact-pinned n-1: can_park_cur_without_eviction is true at n-1");
+
+        std::vector<int32_t> real = text(713, 2500);
+        check(c.ask(real, /*reply=*/3) == 0, "exact-pinned n-1: switch to real dialog");
+        check(c.kept.parked() == 0 && c.kept.evictions() == 0,
+              "exact-pinned n-1: n-1 pinned checkpoint is not parked into park_slots");
+
+        // Extending strictly beyond the pinned prefix produces a real dialog that DOES park.
+        std::vector<int32_t> extended = pin_seq + text(714, 300);
+        check(c.ask(extended, /*reply=*/3) == 2500, "exact-pinned: extended prompt resumes from pin");
+        std::vector<int32_t> other = text(715, 2500);
+        check(c.ask(other, /*reply=*/3) == 0, "exact-pinned: switch away from extended dialog");
+        check(c.kept.parked() == 2 && c.kept.evictions() == 0,
+              "exact-pinned: extended dialog past pinned prefix is parked");
+    }
+}
+
+void ephemeral_slot_drop_and_promotion() {
+    Chat c(options(16, 2));
+    std::vector<int32_t> real_a = text(721, 3000);
+    check(c.ask(real_a, /*reply=*/3) == 0, "ephemeral: read real_a");
+
+    // Ephemeral warm-up parks real_a, then marks itself ephemeral.
+    std::vector<int32_t> warm_b = text(722, 3000);
+    check(c.ask(warm_b, /*reply=*/0) == 0, "ephemeral: prefill warm_b");
+    c.kept.mark_cur_ephemeral(true);
+    check(c.kept.parked() == 1 && c.kept.evictions() == 0, "ephemeral: real_a parked on switch to warm_b");
+    check(c.kept.can_park_cur_without_eviction(), "ephemeral: ephemeral cur never blocks further warmups");
+
+    // Switching away drops warm_b without parking or incrementing evictions.
+    std::vector<int32_t> real_c = text(723, 3000);
+    check(c.ask(real_c, /*reply=*/3) == 0, "ephemeral: switch from warm_b to real_c");
+    c.kept.mark_cur_ephemeral(false);
+    check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+          "ephemeral: warm_b dropped without parking or evicting");
+    check(c.kept.max_reach(warm_b + text(724, 8)) == 0, "ephemeral: warm_b is no longer cached");
+    check(c.kept.max_reach(real_a + text(725, 8)) >= 2999, "ephemeral: real_a stayed safely parked");
+
+    // A second ephemeral warm-up followed by a real turn promotes the live slot back to parkable.
+    std::vector<int32_t> warm_d = text(726, 3000);
+    check(c.ask(warm_d, /*reply=*/0) == 0, "ephemeral: prefill warm_d");
+    c.kept.mark_cur_ephemeral(true);
+    check(c.kept.parked() == 2 && c.kept.evictions() == 0,
+          "ephemeral: real_c parked alongside real_a");
+
+    std::vector<int32_t> warm_d_real = warm_d + text(727, 40);
+    check(c.ask(warm_d_real, /*reply=*/3) == (int64_t) warm_d.size(),
+          "ephemeral: real follow-up hits warmed live slot");
+    c.kept.mark_cur_ephemeral(false);
+
+    std::vector<int32_t> other_e = text(728, 3000);
+    check(c.ask(other_e, /*reply=*/3) == 0, "ephemeral: switch away after promotion");
+    check(c.kept.parked() == 2 && c.kept.evictions() == 1,
+          "ephemeral: promoted dialog parks normally (evicting LRU slot)");
+    check(c.kept.max_reach(warm_d_real + text(729, 8)) >= (int64_t) warm_d_real.size() - 4,
+          "ephemeral: promoted dialog remained parked in RAM");
+}
+
+void ephemeral_does_not_demote_reused_real_conversation() {
+    // 1. In-place continuation of an existing real 10K cur() must NOT demote it when mark_cur_ephemeral(true) runs.
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> real_10k = text(751, 10000);
+        check(c.ask(real_10k, /*reply=*/3) == 0, "no-demote cur: read real 10K dialog");
+        c.kept.mark_cur_ephemeral(false);
+
+        std::vector<int32_t> probe = real_10k + text(752, 20);
+        check(c.ask(probe, /*reply=*/0) == (int64_t) real_10k.size(),
+              "no-demote cur: ephemeral request resumes real 10K in-place");
+        c.kept.mark_cur_ephemeral(true);
+
+        std::vector<int32_t> other = text(753, 3000);
+        check(c.ask(other, /*reply=*/3) == 0, "no-demote cur: switch away");
+        check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "no-demote cur: real 10K conversation still parks safely instead of being wiped");
+        check(c.kept.max_reach(probe + text(754, 8)) >= (int64_t) probe.size() - 1,
+              "no-demote cur: parked 10K conversation remains restorable");
+    }
+
+    // 2. Resuming a parked real 10K dialog via enter() (linear_continue) + rewind() must NOT demote it either.
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> real_10k = text(755, 10000);
+        check(c.ask(real_10k, /*reply=*/3) == 0, "no-demote enter: read real 10K dialog");
+        std::vector<int32_t> other_b = text(756, 3000);
+        check(c.ask(other_b, /*reply=*/3) == 0, "no-demote enter: park real 10K dialog");
+        check(c.kept.parked() == 1, "no-demote enter: real 10K parked");
+
+        // Ephemeral request enters parked real_10k linearly, starts reading, then rewinds on STOP.
+        const std::vector<int32_t> probe = real_10k + text(757, 64);
+        const int64_t at = c.kept.resume(probe);
+        check(at >= 9999, "no-demote enter: entered parked 10K dialog");
+        const std::vector<int32_t> extra = text(758, 32);
+        c.e.eval(extra.data(), (int64_t) extra.size());
+        check(c.kept.rewind() == at, "no-demote enter: rewind returns to entered 10K checkpoint");
+        c.kept.mark_cur_ephemeral(true);
+
+        std::vector<int32_t> other_c = text(759, 3000);
+        check(c.ask(other_c, /*reply=*/3) == 0, "no-demote enter: switch to other_c");
+        check(c.kept.parked() == 2 && c.kept.evictions() == 0,
+              "no-demote enter: real 10K dialog re-parks safely after ephemeral rewind");
+        check(c.kept.max_reach(probe) >= 9999, "no-demote enter: real 10K dialog still restorable");
+    }
+
+    // 3. Extending an ALREADY-ephemeral live slot in-place keeps it ephemeral (still dropped on switch).
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> real_a = text(760, 3000);
+        check(c.ask(real_a, /*reply=*/3) == 0, "stay-ephemeral: read real_a");
+        std::vector<int32_t> warm = text(761, 3000);
+        check(c.ask(warm, /*reply=*/0) == 0, "stay-ephemeral: initial ephemeral warm-up");
+        c.kept.mark_cur_ephemeral(true);
+        std::vector<int32_t> warm_ext = warm + text(762, 100);
+        check(c.ask(warm_ext, /*reply=*/0) == (int64_t) warm.size(),
+              "stay-ephemeral: second ephemeral warm-up extends live ephemeral slot");
+        c.kept.mark_cur_ephemeral(true);
+
+        std::vector<int32_t> other = text(763, 3000);
+        check(c.ask(other, /*reply=*/3) == 0, "stay-ephemeral: switch away");
+        check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "stay-ephemeral: extended ephemeral slot still dropped without parking");
+        check(c.kept.max_reach(warm_ext + text(764, 8)) == 0,
+              "stay-ephemeral: extended ephemeral slot was not parked");
+    }
+}
+
+void can_park_cur_without_eviction_cases() {
+    // 1. Empty cur() returns true; unparkable cur() protects >= 8192 live dialogs while allowing < 8192.
+    {
+        Chat disabled(options(0, 0));
+        check(disabled.kept.can_park_cur_without_eviction(), "can_park: empty cur returns true");
+        std::vector<int32_t> short_a = text(731, 3000);
+        check(disabled.ask(short_a, /*reply=*/3) == 0, "can_park: read short with park_mib==0");
+        check(disabled.kept.can_park_cur_without_eviction(),
+              "can_park: park_mib==0 with len(cur) < 8192 returns true");
+        std::vector<int32_t> long_a = text(765, 8192);
+        check(disabled.ask(long_a, /*reply=*/0) == 0, "can_park: read >= 8192 with park_mib==0");
+        check(!disabled.kept.can_park_cur_without_eviction(),
+              "can_park: park_mib==0 with len(cur) >= 8192 returns false");
+
+        Chat small(options(16, 1));
+        std::vector<int32_t> tiny = text(732, 400);
+        check(small.ask(tiny, /*reply=*/3) == 0, "can_park: read tiny prompt < park_min");
+        check(small.kept.can_park_cur_without_eviction(), "can_park: cur < park_min and < 8192 returns true");
+
+        // adopt() leaves s.marks empty (unparkable): < 8192 returns true, >= 8192 returns false.
+        Chat adopted(options(16, 2));
+        adopted.kept.adopt(text(766, 3000));
+        check(adopted.kept.can_park_cur_without_eviction(),
+              "can_park: adopt(< 8192) with empty marks returns true");
+        adopted.kept.adopt(text(767, 8192));
+        check(!adopted.kept.can_park_cur_without_eviction(),
+              "can_park: adopt(>= 8192) with empty marks returns false");
+    }
+
+    // 2. Host RAM admission callback (o_.admit) rejecting extra returns false.
+    {
+        bool allow = true;
+        CacheOptions o = options(16, 2);
+        o.admit = [&](size_t) { return allow; };
+        Chat c(o);
+        std::vector<int32_t> a = text(733, 3000);
+        check(c.ask(a, /*reply=*/3) == 0, "can_park admit: read a");
+        check(c.kept.can_park_cur_without_eviction(), "can_park admit: true when admit allows");
+        allow = false;
+        check(!c.kept.can_park_cur_without_eviction(), "can_park admit: false when admit rejects extra");
+    }
+
+    // 3. cur() alone exceeding park_mib budget returns false.
+    {
+        CacheOptions o = options(1, 2);   // 1 MiB budget
+        o.every = 1024;
+        Chat c(o);
+        c.e.state = 600u << 10;           // 600 KiB per checkpoint -> 2 checkpoints exceed 1 MiB
+        std::vector<int32_t> a = text(734, 2500);
+        check(c.ask(a, /*reply=*/3) == 0, "can_park budget: read a exceeding 1 MiB");
+        check(!c.kept.can_park_cur_without_eviction(), "can_park budget: false when cur itself exceeds budget");
+    }
+
+    // 4. Slot eviction: evicting a short (< 8192) conversation returns true; evicting >= 8192 returns false.
+    {
+        Chat c(options(16, 1));
+        std::vector<int32_t> short_a = text(735, 3000);
+        check(c.ask(short_a, /*reply=*/3) == 0, "can_park short: read short_a");
+        check(c.kept.can_park_cur_without_eviction(), "can_park short: true when park slot is free");
+
+        std::vector<int32_t> cur_b = text(736, 3000);
+        check(c.ask(cur_b, /*reply=*/3) == 0, "can_park short: switch to cur_b (parks short_a)");
+        check(c.kept.parked() == 1, "can_park short: short_a is parked");
+        check(c.kept.can_park_cur_without_eviction(),
+              "can_park short: true when only < 8192 conversation would be LRU-evicted");
+    }
+    {
+        Chat c(options(16, 1));
+        std::vector<int32_t> long_a = text(737, 8193);   // checkpoint at 8192 -> parked len >= 8192
+        check(c.ask(long_a, /*reply=*/3) == 0, "can_park long: read long_a");
+        std::vector<int32_t> cur_b = text(738, 3000);
+        check(c.ask(cur_b, /*reply=*/3) == 0, "can_park long: switch to cur_b (parks long_a)");
+        check(c.kept.parked() == 1, "can_park long: long_a is parked");
+        check(!c.kept.can_park_cur_without_eviction(),
+              "can_park long: false when >= 8192 conversation would be evicted by slot cap");
+    }
+
+    // 5. LRU order with 2 slots: oldest is >= 8192 -> false; touching >= 8192 makes < 8192 oldest -> true.
+    {
+        Chat c(options(16, 2));
+        std::vector<int32_t> long_a = text(739, 8200);
+        std::vector<int32_t> short_b = text(740, 2500);
+        std::vector<int32_t> cur_c = text(741, 2500);
+        check(c.ask(long_a, /*reply=*/3) == 0, "can_park lru: read long_a");
+        check(c.ask(short_b, /*reply=*/3) == 0, "can_park lru: read short_b");
+        check(c.ask(cur_c, /*reply=*/3) == 0, "can_park lru: read cur_c (long_a oldest, short_b newer)");
+        check(c.kept.parked() == 2, "can_park lru: both parked");
+        check(!c.kept.can_park_cur_without_eviction(),
+              "can_park lru: false when LRU victim is the >= 8192 conversation");
+
+        // Touch long_a so it becomes newest, then switch to cur_d: short_b is evicted and parked holds
+        // {cur_c (short, oldest), long_a (newest)}, so parking cur_d only evicts short cur_c.
+        long_a = long_a + text(742, 10);
+        check(c.ask(long_a, /*reply=*/3) >= 8199, "can_park lru: touch long_a");
+        std::vector<int32_t> cur_d = text(743, 2500);
+        check(c.ask(cur_d, /*reply=*/3) == 0, "can_park lru: switch to cur_d (evicts short_b, parks long_a)");
+        check(c.kept.parked() == 2, "can_park lru: parked = {cur_c(short, oldest), long_a(newest)}");
+        check(c.kept.can_park_cur_without_eviction(),
+              "can_park lru: true when LRU victim is short (< 8192) and long (>= 8192) stays protected");
+    }
+
+    // 6. Byte budget eviction (slots free, bytes tight) protects >= 8192 conversation.
+    {
+        CacheOptions o = options(1, 4);   // 1 MiB budget, 4 slots
+        o.every = 0;                      // only prompt-end checkpoint per conversation
+        Chat c(o);
+        c.e.state = 450u << 10;           // 450 KiB checkpoint + rows (~128 KiB for 8192, ~48 KiB for 3000)
+        std::vector<int32_t> long_a = text(744, 8193);
+        check(c.ask(long_a, /*reply=*/3) == 0, "can_park byte-budget: read long_a");
+        std::vector<int32_t> cur_b = text(745, 3000);
+        check(c.ask(cur_b, /*reply=*/3) == 0, "can_park byte-budget: switch to cur_b (parks long_a)");
+        check(c.kept.parked() == 1, "can_park byte-budget: long_a parked within 1 MiB");
+        // long_a (~578 KiB) + cur_b (~498 KiB) > 1024 KiB -> parking cur_b would evict long_a.
+        check(!c.kept.can_park_cur_without_eviction(),
+              "can_park byte-budget: false when byte budget would evict >= 8192 conversation");
+    }
+
+    // 7. --park-checkpoints >= 2: sim_held() matches trim_marks_for_park() so tight budgets do not false-reject.
+    {
+        CacheOptions o = options(1, 2);   // 1 MiB budget
+        o.every = 1024;
+        o.checkpoints = 6;
+        o.park_checkpoints = 2;
+        Chat c(o);
+        c.e.state = 300u << 10;           // 5 live checkpoints = 1500 KiB > 1 MiB; trimmed to 2 = 600 KiB <= 1 MiB
+        std::vector<int32_t> a = text(771, 4500);
+        check(c.ask(a, /*reply=*/3) == 0, "can_park trim: read 4500 tokens with 5 live checkpoints");
+        check(c.kept.can_park_cur_without_eviction(),
+              "can_park trim: true because trim_marks_for_park brings cur within 1 MiB budget");
+        std::vector<int32_t> b = text(772, 2000);
+        check(c.ask(b, /*reply=*/3) == 0, "can_park trim: switch away parks a without eviction");
+        check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "can_park trim: parked count and evictions match prediction");
+
+        // Control: with park_checkpoints == 0 (no trimming), the same 5 checkpoints exceed 1 MiB -> false.
+        CacheOptions o_notrim = options(1, 2);
+        o_notrim.every = 1024;
+        o_notrim.checkpoints = 6;
+        o_notrim.park_checkpoints = 0;
+        Chat c_notrim(o_notrim);
+        c_notrim.e.state = 300u << 10;
+        std::vector<int32_t> a2 = text(773, 4500);
+        check(c_notrim.ask(a2, /*reply=*/3) == 0, "can_park no-trim: read 4500 tokens");
+        check(!c_notrim.kept.can_park_cur_without_eviction(),
+              "can_park no-trim: false when untrimmed checkpoints exceed 1 MiB budget");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 8. Disk tier enabled: trailing partial (< 4096) row block replacement is counted in extra / admit / budget.
+    {
+        const std::string dir = disk_test_dir("can_park_partial");
+        size_t admit_cap = (size_t) -1;
+        CacheOptions o = options(1, 4);   // 1 MiB RAM budget, 4 slots
+        o.every = 0;
+        o.disk_dir = dir;
+        o.disk_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        o.admit = [&](size_t need) { return need <= admit_cap; };
+        {
+            Chat c(o);
+            check(c.kept.disk_enabled(), "can_park disk: disk tier enabled");
+            // 3 checkpoints total (long_a@8192, short_ext@2048, short_ext@5048) * 285000 = 855000 B.
+            // park_with_disk pops short_p's unshared partial 2048-row block before fit() and requires
+            // extra = 5048 * 16 = 80768 B; total = 855000 + 131072 (long_a) + 80768 = 1066840 > 1048576 -> false.
+            c.e.state = 285000;
+            std::vector<int32_t> short_p = text(782, 2049);
+            check(c.ask(short_p, /*reply=*/0) == 0, "can_park disk: read short_p");
+            std::vector<int32_t> long_a = text(781, 8193);
+            check(c.ask(long_a, /*reply=*/0) == 0, "can_park disk: read long_a (parks short_p partial block)");
+            check(c.kept.parked() == 1, "can_park disk: short_p parked in RAM with partial 2048-row block");
+            std::vector<int32_t> short_ext = short_p + text(784, 3000);
+            check(c.ask(short_ext, /*reply=*/0) == 2048, "can_park disk: extend short_p past 4096 (parks long_a)");
+            check(c.kept.parked() == 1, "can_park disk: long_a parked in RAM");
+            check(!c.kept.can_park_cur_without_eviction(),
+                  "can_park disk: false because partial-block replacement extra would evict >= 8192 long_a");
+        }
+        // Admit gate check with ample RAM budget (16 MiB) verifying exact replaced-block extra = 5048 * 16 = 80768 B.
+        {
+            const std::string dir2 = disk_test_dir("can_park_partial_admit");
+            CacheOptions o2 = o;
+            o2.park_mib = 16;
+            o2.disk_dir = dir2;
+            admit_cap = (size_t) -1;
+            Chat c(o2);
+            std::vector<int32_t> short_p = text(785, 2049);
+            check(c.ask(short_p, /*reply=*/0) == 0, "can_park disk admit: read short_p");
+            std::vector<int32_t> tmp = text(786, 1500);
+            check(c.ask(tmp, /*reply=*/0) == 0, "can_park disk admit: park short_p partial block");
+            std::vector<int32_t> short_ext = short_p + text(787, 3000);
+            check(c.ask(short_ext, /*reply=*/0) == 2048, "can_park disk admit: extend short_p past 4096");
+            admit_cap = 60000;   // > 48000 (delta only), < 80768 (full replaced block)
+            check(!c.kept.can_park_cur_without_eviction(),
+                  "can_park disk admit: false when admit rejects full replaced-block extra");
+            admit_cap = 80768;
+            check(c.kept.can_park_cur_without_eviction(),
+                  "can_park disk admit: true when admit accepts full replaced-block extra");
+            std::error_code ec2;
+            std::filesystem::remove_all(dir2, ec2);
+        }
+        // Disk tier with --park-checkpoints >= 2 also trims marks (matching park_with_disk()).
+        {
+            const std::string dir3 = disk_test_dir("can_park_disk_trim");
+            CacheOptions o3 = options(1, 2);
+            o3.every = 1024;
+            o3.checkpoints = 6;
+            o3.park_checkpoints = 2;
+            o3.disk_dir = dir3;
+            o3.disk_mib = 64;
+            o3.disk_min_tokens = 1024;
+            o3.disk_space_floor_bytes = 0;
+            o3.read_disk_env = false;
+            Chat c(o3);
+            c.e.state = 300u << 10;
+            std::vector<int32_t> a = text(788, 4500);
+            check(c.ask(a, /*reply=*/3) == 0, "can_park disk trim: read 4500 tokens");
+            check(c.kept.can_park_cur_without_eviction(),
+                  "can_park disk trim: true when trim_marks_for_park brings disk-tier cur within 1 MiB");
+            std::error_code ec3;
+            std::filesystem::remove_all(dir3, ec3);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+#endif
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -10353,6 +10751,10 @@ int main() {
     flush_to_disk_and_bound_batch_slot_cases();
     same_session_eviction_and_supersede_cases();
     whi1670_eager_eviction_and_spill_skip_cases();
+    cur_exact_pinned_not_parked();
+    ephemeral_slot_drop_and_promotion();
+    ephemeral_does_not_demote_reused_real_conversation();
+    can_park_cur_without_eviction_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
