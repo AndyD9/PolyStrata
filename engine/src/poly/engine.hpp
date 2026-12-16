@@ -395,7 +395,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 27;
+constexpr uint32_t kPolyEngineAbiRev = 28;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -613,18 +613,32 @@ public:
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr);
-    const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+    const float* logits_of(int i) const {
+        return next_ ? next_->logits_of(i) : (wlogits_host_ ? wlogits_host_ : h_wlogits_) + (size_t) i * n_vocab_;
+    }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
     /// a step() takes it back.  picked() is the token either way.
-    void step_picks() { step_picks_ = !next_; }
+    void step_picks(bool keep_logits = false) {
+        step_picks_ = !next_;
+        step_picks_keep_logits_ = !next_ && keep_logits;
+    }
     int32_t picked(int i) const;
+    /// On-demand host-readable logits for row `i` after a picks-only window() / step() / burst_window() called with
+    /// keep_logits=true (lock-free zero-copy on Metal UMA; mutex-serialized single-row D2H copy on discrete GPUs).
+    const float* logits_of_picked(int i) const;
+    /// On-demand host-readable logits after a picks-only single-token eval() called with keep_logits=true
+    /// (lock-free zero-copy on Metal UMA; mutex-serialized D2H copy on discrete GPUs).
+    const float* logits_picked() const;
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
-    void eval_picks() {
-        if (next_) next_->eval_picks();
-        else eval_picks_ = true;
+    void eval_picks(bool keep_logits = false) {
+        if (next_) next_->eval_picks(keep_logits);
+        else {
+            eval_picks_ = true;
+            eval_picks_keep_logits_ = keep_logits;
+        }
     }
     void keep(int n, const PolyCommitPath* path = nullptr);
 
@@ -642,7 +656,7 @@ public:
     virtual bool can_burst_window() const { return !next_ && !split_; }
 #endif
     void burst_window(const int32_t* tokens, int t, bool picks,
-                      const std::function<bool(int off, int count)>& on_slice);
+                      const std::function<bool(int off, int count)>& on_slice, bool keep_logits = false);
     void burst_keep(int n);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
@@ -1477,8 +1491,9 @@ protected:
     void start_swaps();
     void plan_ahead(Layer& L, int il);
     void run(const int32_t* tokens, int n);
-    bool try_eval_full_graph(const int32_t* tokens, bool picks);
-    bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree);
+    bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
+    bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
+                               bool keep_logits);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -1983,6 +1998,7 @@ protected:
     size_t rec_dropped_ = 0, rec_unrecorded_ = 0;
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
     void* tail_picks_ = nullptr;  ///< the same, the most likely token in place of the logits (eval_picks())
+    void* tail_picks_logits_ = nullptr;   ///< eval_picks(true): materializes logits_ alongside GPU argmax
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
@@ -2118,6 +2134,7 @@ protected:
         std::map<std::vector<int>, void*> full_window_passes;
         void* tail = nullptr;
         void* tail_picks = nullptr;
+        void* tail_picks_logits = nullptr;
         // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
@@ -2181,6 +2198,7 @@ protected:
     int d_picks_rows_ = 0;                                ///< allocated rows in d_picks_ / h_picks_
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
+    bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
@@ -2201,7 +2219,10 @@ protected:
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
+    const float* wlogits_host_ = nullptr;               ///< host-readable wlogits_ view (Metal UMA or h_wlogits_)
+    const float* logits_host_ = nullptr;                ///< host-readable logits_ view (Metal UMA or h_logits_)
     int wlogits_rows_ = 0;
+    mutable std::mutex fallback_logits_mu_;             ///< serializes on-demand D2H logits copy on discrete GPUs
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
     size_t h_state_bytes_ = 0;
