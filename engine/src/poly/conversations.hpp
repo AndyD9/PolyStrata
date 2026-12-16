@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "conv_disk_writer.hpp"
+#include "prefix_disk_index.hpp"
 #include "spill.hpp"
 
 #ifndef STRATA_POLY_HAVE_DISK_STORE
@@ -208,14 +209,14 @@ public:
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n, allow_exact));
         }
         for (const PinnedEntry& p : auto_prefixes_) {
-            if (p.cow_id != 0 && !cow_has(p.cow_id)) {
-                // the pool dropped the snapshot: resume() hydrates a disk-backed entry, and drops one without
+            const int64_t c = common(p.slot.seq, ids);
+            if (p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id))) {
+                // A lazy or evicted CoW prefix can only use positions in its disk file.
                 if (p.disk_path.empty()) continue;
-                const int64_t l = len(p.slot);
-                if (l > 0 && (allow_exact ? l <= n : l < n) && common(p.slot.seq, ids) == l) best = std::max(best, l);
+                best = std::max(best, disk_auto_reach(p, c, n, allow_exact));
                 continue;
             }
-            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n, allow_exact));
+            best = std::max(best, marked(p.slot, c, n, allow_exact));
         }
         for (const DiskConvEntry& d : disk_convs_)
             best = std::max(best, marked_positions(d.mark_positions, common(d.seq, ids), n));
@@ -304,8 +305,10 @@ public:
             int64_t best_auto_far = best_far, best_auto_same = 0;
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
-                const int64_t c = common(auto_prefixes_[i].slot.seq, ids);
-                const int64_t f = marked(auto_prefixes_[i].slot, c, n, allow_exact);
+                const PinnedEntry& p = auto_prefixes_[i];
+                const int64_t c = common(p.slot.seq, ids);
+                const int64_t f = p.disk_lazy ? disk_auto_reach(p, c, n, allow_exact)
+                                              : marked(p.slot, c, n, allow_exact);
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
                      (c > best_auto_same ||
@@ -385,6 +388,14 @@ public:
                         continue;
                     }
                     best_auto = idx;
+                    // The file may have been replaced since header-only indexing. Re-run
+                    // selection if its verified marks differ at the requested boundary.
+                    // Never pass an index-only position to from_pinned().
+                    const Slot& verified = auto_prefixes_[best_auto].slot;
+                    if (marked(verified, common(verified.seq, ids), n, allow_exact) != best_auto_far) {
+                        skip_auto.assign(auto_prefixes_.size(), false);
+                        continue;
+                    }
                 }
                 auto_prefixes_[best_auto].stamp = clock_;
                 const uint64_t cid = auto_prefixes_[best_auto].cow_id;
@@ -1489,11 +1500,13 @@ public:
         return Restored::ok;
     }
     /// Register an on-disk persisted shared prefix for lazy on-demand hydration (0 RAM/Spill bytes while lazy).
-    bool register_disk_auto_prefix(std::vector<int32_t> tokens, std::string disk_path, size_t approx_bytes) {
+    bool register_disk_auto_prefix(std::vector<int32_t> tokens, std::string disk_path, size_t approx_bytes,
+                                   std::vector<int64_t> disk_marks = {}) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || disk_path.empty()) return false;
         const int64_t at = (int64_t) tokens.size();
         if (at < o_.auto_prefix_min) return false;
+        if (!disk_marks.empty() && !valid_disk_prefix_marks(disk_marks, at)) return false;
         for (int32_t t : tokens)
             if (t < 0) return false;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
@@ -1504,7 +1517,10 @@ public:
                 return false;
         for (PinnedEntry& p : auto_prefixes_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), tokens.begin())) {
-                if (p.disk_path.empty()) p.disk_path = std::move(disk_path);
+                if (p.disk_path.empty()) {
+                    p.disk_path = std::move(disk_path);
+                    p.disk_mark_positions = std::move(disk_marks);
+                }
                 return true;
             }
         }
@@ -1520,6 +1536,7 @@ public:
         entry.stamp = st;
         entry.slot = std::move(lazy_slot);
         entry.disk_path = std::move(disk_path);
+        entry.disk_mark_positions = std::move(disk_marks);
         entry.disk_lazy = true;
         auto_prefixes_.push_back(std::move(entry));
         return true;
@@ -1530,6 +1547,7 @@ public:
         if (at < 1 || (int64_t) prefix_tokens.size() < at || disk_path.empty()) return false;
         for (PinnedEntry& p : auto_prefixes_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), prefix_tokens.begin())) {
+                if (p.disk_path != disk_path) p.disk_mark_positions.clear();
                 p.disk_path = std::move(disk_path);
                 return true;
             }
@@ -2095,6 +2113,9 @@ private:
         bool disk_verified = false;
         bool disk_lazy = false;
         uint64_t cow_id = 0;   ///< BasinKV CoW snapshot of the rows (auto prefixes only); 0: none
+        // Disk positions are independent of RAM marks, which can be added or dropped.
+        // Empty means only the endpoint is known (e.g. a newly attached disk path).
+        std::vector<int64_t> disk_mark_positions;
     };
     struct Held {
         size_t count = 0, bytes = 0;
@@ -2417,6 +2438,9 @@ private:
         if (res != DiskPrefixLoad::ok) return res;
         if (!staged_ok) return DiskPrefixLoad::corrupt;
 
+        std::vector<int64_t> verified_marks;
+        verified_marks.reserve(staged.marks.size());
+        for (const Checkpoint& m : staged.marks) verified_marks.push_back(m.pos);
         std::vector<const Blob*> staged_blobs;
         for (const Checkpoint& m : staged.marks)
             if (m.state) staged_blobs.push_back(m.state.get());
@@ -2429,6 +2453,7 @@ private:
         cow_release(auto_prefixes_[idx].cow_id);
         auto_prefixes_[idx].cow_id = 0;   // a hydrated entry is a host copy
         auto_prefixes_[idx].slot = std::move(staged);
+        auto_prefixes_[idx].disk_mark_positions = std::move(verified_marks);
         auto_prefixes_[idx].disk_lazy = false;
         auto_prefixes_[idx].stamp = clock_;
         if (o_.log) {
@@ -2746,6 +2771,17 @@ private:
         const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
         for (const Checkpoint& m : s.marks)
             if (m.pos <= lim) at = m.pos;
+        return at;
+    }
+    static int64_t disk_auto_reach(const PinnedEntry& p, int64_t same, int64_t n, bool allow_exact) {
+        const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+        if (p.disk_mark_positions.empty()) {
+            const int64_t end = len(p.slot);
+            return end > 0 && end <= lim ? end : 0;
+        }
+        int64_t at = 0;
+        for (int64_t pos : p.disk_mark_positions)
+            if (pos <= lim) at = pos;
         return at;
     }
     static int64_t marked_positions(const std::vector<int64_t>& pos, int64_t same, int64_t n) {

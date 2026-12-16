@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -2770,6 +2771,113 @@ void persistent_shared_prefix() {
         check(producer.kept.pin_auto_prefix(512, &cap2, &disk2) == Restored::ok && !cap2 && disk2 == f1.string(),
               "second pin_auto_prefix reports captured_new == false and preserves disk_path");
         check(producer.e.save_rows_calls == saves_before, "idempotent capture does zero GPU saves");
+    }
+
+    // A restart must find explicit internal marks without reading KV/state at index time.
+    // The existing fake engine verifies every restored row and recurrent-state hash.
+    {
+        const fs::path file = tmp_dir / "prefix-internal-marks.bin";
+        CacheOptions o = options(0, 0);
+        o.every = 128;
+        o.checkpoints = 16;
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat producer(o);
+        auto p = sys1 + text(750, 120);
+        check(producer.ask(p, 0, -1, 512, false, {300, 400}) == 0, "internal-mark producer is cold");
+        check(producer.kept.pin_auto_prefix(512) == Restored::ok, "internal-mark prefix captured");
+        write_prefix_file(producer, 512, kBindsA, file);
+
+        Conversations<Fake>::Saved h{};
+        std::vector<int64_t> marks;
+        {
+            std::ifstream in(file, std::ios::binary);
+            in.seekg(sizeof(kMagic) + 8);
+            check(bool(in.read(reinterpret_cast<char*>(&h), sizeof h)), "read indexed prefix header");
+            check(h.tokens == 512 && h.marks == 3, "disk file has endpoint and two explicit marks");
+            in.seekg((std::streamoff) (h.tokens * sizeof(int32_t)), std::ios::cur);
+            check(strata::poly::read_disk_prefix_marks(in, h.marks, h.tokens, h.state_bytes, marks) &&
+                      marks == std::vector<int64_t>({300, 400, 512}), "read all saved positions without loading states");
+        }
+        // Malformed metadata: descending/duplicate positions, missing endpoint,
+        // excessive count and a truncated last state must never enter the index.
+        const auto read_fixture = [&](std::vector<int64_t> positions, bool truncate, uint64_t count) {
+            std::string bytes;
+            for (int64_t pos : positions) {
+                bytes.append(reinterpret_cast<const char*>(&pos), sizeof pos);
+                bytes.append(8, '\0');
+            }
+            bytes.push_back('r'); // rows/checksum follow the state region
+            if (truncate) bytes.resize(bytes.size() - 3);
+            std::istringstream in(bytes, std::ios::binary | std::ios::in);
+            std::vector<int64_t> result{99};
+            const bool ok = strata::poly::read_disk_prefix_marks(in, count, 512, 8, result);
+            return !ok && result.empty();
+        };
+        check(read_fixture({400, 300, 512}, false, 3), "descending marks rejected");
+        check(read_fixture({300, 300, 512}, false, 3), "duplicate marks rejected");
+        check(read_fixture({300, 400}, false, 2), "missing endpoint rejected");
+        check(read_fixture({512}, false, 65), "oversized mark count rejected");
+        check(read_fixture({300, 400, 512}, true, 3), "truncated mark state rejected");
+
+        int loads = 0;
+        o.load_disk_prefix = make_loader(kBindsA, &loads);
+        const size_t approx = (size_t) (h.tokens * h.row_bytes + h.marks * h.state_bytes);
+        Chat restarted(o);
+        check(!restarted.kept.register_disk_auto_prefix(sys1, file.string(), approx, {300, 300, 512}) &&
+                  !restarted.kept.register_disk_auto_prefix(sys1, file.string(), approx, {300, 400}),
+              "invalid mark metadata refused at registration");
+        check(restarted.kept.register_disk_auto_prefix(sys1, file.string(), approx, marks), "index internal marks");
+        check(loads == 0 && restarted.kept.auto_prefix_bytes() == 0, "index remains lazy");
+        auto q = sys1;
+        q[450] ^= 1;
+        const std::vector<int32_t> exact(sys1.begin(), sys1.begin() + 400);
+        check(restarted.kept.max_reach(q) == 400 && restarted.kept.max_reach(exact) == 300 &&
+                  restarted.kept.max_reach(exact, true) == 400 && loads == 0,
+              "lazy reach respects common-prefix and last-token boundaries");
+        check(restarted.ask(q, 0) == 400 && loads == 1, "restore partial prefix after restart");
+        restarted.kept.clear_auto_prefixes();
+        auto wipe = text(751, 60);
+        check(restarted.ask(wipe, 0) == 0, "unrelated request after dehydration is cold");
+        q = sys1;
+        q[350] ^= 1;
+        check(restarted.kept.max_reach(q) == 300 && restarted.ask(q, 0) == 300 && loads == 2,
+              "dehydration preserves disk checkpoint positions and exact restoration");
+
+        // Valid file changed between metadata indexing and checksum-verified hydration.
+        // The chosen 450 mark is absent; the engine must reselect 400, not load null state.
+        int stale_loads = 0;
+        o.load_disk_prefix = make_loader(kBindsA, &stale_loads);
+        Chat stale(o);
+        check(stale.kept.register_disk_auto_prefix(sys1, file.string(), approx, {300, 450, 512}),
+              "simulate stale but structurally valid index");
+        q = sys1;
+        q[450] ^= 1;
+        check(stale.kept.max_reach(q) == 450 && stale.ask(q, 0) == 400 && stale_loads == 1,
+              "verified file wins over stale index before any state restoration");
+
+        // A bad checksum selected through an internal checkpoint must fall back cold.
+        const fs::path corrupt = tmp_dir / "prefix-internal-bad-crc.bin";
+        fs::copy_file(file, corrupt, fs::copy_options::overwrite_existing, ec);
+        check(!ec, "copy internal-prefix file for corruption test");
+        {
+            std::fstream f(corrupt, std::ios::binary | std::ios::in | std::ios::out);
+            char byte = 0;
+            f.seekg(-1, std::ios::end);
+            check(bool(f.read(&byte, 1)), "read checksum byte");
+            byte ^= 1;
+            f.seekp(-1, std::ios::end);
+            check(bool(f.write(&byte, 1)), "damage checksum byte");
+        }
+        bool unlinked = false;
+        o.load_disk_prefix = make_loader(kBindsA, nullptr, &unlinked);
+        Chat bad(o);
+        check(bad.kept.register_disk_auto_prefix(sys1, corrupt.string(), approx, marks), "index corrupt payload lazily");
+        q = sys1;
+        q[450] ^= 1;
+        check(bad.ask(q, 0) == 0 && unlinked && !fs::exists(corrupt), "corrupt internal-prefix payload falls back cold");
     }
 
     {
