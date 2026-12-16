@@ -1303,6 +1303,17 @@ void* host_view(const void* p) {
     return a ? a->cpu + off : nullptr;
 }
 
+void* metal_host_ptr(void* host, size_t bytes) {
+    if (!host || !bytes || !caps().unified_memory) return nullptr;
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lk(r.mu);
+    size_t off = 0;
+    const Alloc* a = find_unlocked(r, host, &off);
+    if (!a || !a->host || a->purged || a->retired || a->cpu + off != host || bytes > a->bytes - off)
+        return nullptr;
+    return reinterpret_cast<void*>(uintptr_t(a->gpu + off));
+}
+
 // The Metal decode window reads the model itself; the device copies of the weights the shared host code uploads for
 // the CUDA-shaped kernels (the pack's dense pool, the native head, ...) are never read on Metal.  On a small Mac their
 // memory is worth more as expert arena: every device (not host) allocation of min_bytes or more is made purgeable-empty

@@ -123,14 +123,14 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
 if(STRATA_METAL_POLY)
-  add_library(strata_poly_metal_kernels STATIC src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
+  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
     STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
     STRATA_POLY_ATTENTION_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attention.metal"
     STRATA_POLY_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash.metal"
     STRATA_POLY_RECURRENT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent.metal"
     STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal")
-  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal)
+  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
   add_executable(poly_basic_parity poly_tests/basic_parity.cpp)
   target_link_libraries(poly_basic_parity PRIVATE strata_poly_metal_kernels)
   set_source_files_properties(${STRATA_ROOT}/src/poly/shortconv_test.cu PROPERTIES LANGUAGE CXX)
@@ -367,6 +367,19 @@ if(STRATA_METAL_POLY)
     endif()
   endforeach()
   if(BUILD_TESTING)
+    add_test(NAME poly_mv_bench COMMAND poly_mv_bench 10 8 rows16 1)
+    set_tests_properties(poly_mv_bench PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "MV_ROWS16_SHAPES=2048x2048;STRATA_METAL_MULR16=all" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_executable(poly_hw_topo_test poly_tests/hw_topo_test.cpp)
+    target_include_directories(poly_hw_topo_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(poly_hw_topo_test PRIVATE strata_poly_metal_kernels)
+    add_test(NAME poly_hw_topo_test COMMAND poly_hw_topo_test)
+    set_tests_properties(poly_hw_topo_test PROPERTIES LABELS "metal;poly;cpu")
+    add_executable(poly_online_tune_test poly_tests/online_tune_test.cpp)
+    target_include_directories(poly_online_tune_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(poly_online_tune_test PRIVATE strata_poly_metal_kernels)
+    add_test(NAME poly_online_tune_test COMMAND poly_online_tune_test)
+    set_tests_properties(poly_online_tune_test PROPERTIES LABELS "metal;poly;cpu")
     add_test(NAME poly_quantized_parity_iq3s_k1 COMMAND poly_quantized_parity)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
@@ -392,6 +405,26 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_mv_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_mv_parity_mulr16_off COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_off PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=0")
+    add_test(NAME poly_mv_parity_mulr16_on COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_on PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=1")
+    add_test(NAME poly_mv_parity_mulr16_all COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_all PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=all")
+    add_test(NAME poly_mv_parity_iq3_mma COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_iq3_mma PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_IQ3_MMA=1;STRATA_METAL_MULR16=all")
+    add_test(NAME poly_mv_parity_q8_ks4 COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_q8_ks4 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_Q8_KS4=1;STRATA_METAL_MULR16=all;STRATA_METAL_IQ3_MMA=1")
     add_test(NAME poly_qwen4_parity_m5_decode COMMAND poly_qwen4_parity)
     set_tests_properties(poly_qwen4_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120

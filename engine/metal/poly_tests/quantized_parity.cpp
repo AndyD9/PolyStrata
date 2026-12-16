@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #include "mmq.hpp"
 #include "draft_head_q4.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
@@ -99,6 +100,17 @@ int main(){
                 ref[ids[r]*stride+o]=sum;
             }
             bad+=compare(got,ref,units_used?"compact empty/nonzero/stride, matrix units":"compact empty/nonzero/stride",1e-4f);
+            if (units_used) {
+                for (int mode : {0, 1}) {
+                    p::metal_detail::set_mm_16x32_mode(mode);
+                    ck(g::memset_async(out.ptr, 0, rows2 * stride * 4, stream));
+                    mmq.mul(dw.ptr, type, no2, ni2, wb, 2, qx.ptr, bd.as<int32_t>(), id.as<int32_t>(),
+                            rows2, 4, out.as(), stride, stream);
+                    ck(g::stream_synchronize(stream));
+                    bad += compare(out.read(rows2 * stride), ref, mode ? "16x32" : "16x64", 1e-4f);
+                }
+                p::metal_detail::set_mm_16x32_mode(-1);
+            }
             if(!units_used){if(!optimized)old=got;else bad+=compare(got,old,"compact against plain",0);}
         }
     }
@@ -189,6 +201,16 @@ int main(){
             }
             char label[64];std::snprintf(label,sizeof label,"gemm_bf16 %d outputs",no6);
             bad+=compare(out.read(size_t(rows6)*no6),ref,label,1e-2f);
+            if (no6 == 256) {
+                // Reuse the FP16 input and exercise topology-based tiling on older GPUs too.
+                p::metal_detail::set_gemm_auto_tile_mode(1, true);
+                ck(g::memset_async(out.ptr, 0, ref.size() * sizeof(float), stream));
+                if (!p::gemm_bf16(dw.as<uint16_t>(), nullptr, xh.ptr, nullptr, 0, out.as(),
+                                  ni6, no6, no6, rows6, stream)) ++bad;
+                ck(g::stream_synchronize(stream));
+                bad += compare(out.read(ref.size()), ref, "gemm_bf16 auto tile, shared X", 1e-2f);
+                p::metal_detail::set_gemm_auto_tile_mode(-1);
+            }
         }
     }
     // Fused half-output activations (situ_half_rows, swiglu_clamp_half_rows, geglu_half_rows)
@@ -1001,15 +1023,21 @@ int main(){
             return mism;
         };
 
-        const char* iq3s_env = std::getenv("STRATA_METAL_IQ3S_K1");
-        const bool want_iq3s = iq3s_env && std::string(iq3s_env) == "1";
-        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_iq3s ||
-            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_iq3s) {
-            std::printf("FAIL: STRATA_METAL_IQ3S_K1 opt-in gate mismatch (want=%d)\n", want_iq3s);
-            ++bad;
-        }
         g::DeviceProp dp{};
         const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
+        const bool autotune = p::metal_detail::metal_autotune_enabled();
+        const int iq3s_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
+        const bool want_iq3s_k1 = (iq3s_env >= 0) ? (iq3s_env != 0) : autotune;
+        const int iq3_mma_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3_MMA");
+        const bool want_iq3_mma = is_a10 && ((iq3_mma_env >= 0) ? (iq3_mma_env != 0) : autotune);
+        const bool want_t21 = want_iq3_mma || want_iq3s_k1;
+        const bool want_t16 = want_iq3s_k1;
+        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_t21 ||
+            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_t16) {
+            std::printf("FAIL: STRATA_METAL_IQ3S_K1/IQ3_MMA gate mismatch (want_t21=%d want_t16=%d)\n",
+                        int(want_t21), int(want_t16));
+            ++bad;
+        }
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
         const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
@@ -1020,7 +1048,8 @@ int main(){
         }
         std::vector<int> ftypes = {12, 17, 18, 22, 40};
         if (want_q568) { ftypes.push_back(13); ftypes.push_back(14); ftypes.push_back(8); }
-        if (want_iq3s) { ftypes.push_back(21); ftypes.push_back(16); }
+        if (want_t21) ftypes.push_back(21);
+        if (want_t16) ftypes.push_back(16);
         for (int ftype : ftypes) {
             auto ft = ggml_type(ftype);
             ggml_quantize_init(ft);
@@ -1360,8 +1389,7 @@ int main(){
         g::metal::set_optimize(true);
         p::metal_detail::allow_mm_rows(false);
 
-        const char* dedup256_env = std::getenv("STRATA_METAL_DEDUP_256");
-        const bool dedup256_on = dedup256_env && std::string(dedup256_env) == "1";
+        const bool dedup256_on = p::metal_detail::metal_dedup_max_count() >= 256;
 
         // (1) MmvqIdsGroup count = 128 and 256 (when STRATA_METAL_DEDUP_256=1)
         if (dedup256_on) {
@@ -1816,6 +1844,74 @@ int main(){
         for(size_t r=0;r<in.size();++r)
             if(got[r].token!=want[r] || got[r].prob!=in[r].prob){std::printf("likeliest_remap_ids row %zu: %d\n",r,got[r].token);++bad;}
     }
+
+    // Indexed poly_mm_idx (from != nullptr) parity across TM=16 (rows<=16), TM=32 (rows=24), and TM=64 (rows=40)
+    // on representative quantized weight formats (q4_K, q8_0, iq2_xs, iq3_xxs).
+    {
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(true);
+        const int ini = 256, ino = 70, n_exp = 2, n_tok = 64;
+        if (p::metal_detail::mm_rows(ini)) {
+            auto ix = values(size_t(n_tok) * ini, 0.7f);
+            auto iwf = values(size_t(n_exp) * ino * ini, 0.5f);
+            std::vector<float> iimp(ini, 1.0f);
+            Buffer dix(ix), iqx(p::Mmq::q8_bytes(n_tok, ini));
+            p::Mmq::quantize(dix.as(), nullptr, iqx.ptr, 8, ini, ini, n_tok, stream);
+            ck(g::stream_synchronize(stream));
+            auto ix_in = mmq_rows(iqx, ix, ini, n_tok);
+            for (int type : {12, 8, 17, 18, 21}) {   // q4_K, q8_0, iq2_xs, iq3_xxs, iq3_s
+                auto ty = ggml_type(type);
+                ggml_quantize_init(ty);
+                const size_t wb = k::native_mmvq_weight_bytes(type, ini, ino);
+                std::vector<uint8_t> packed(wb * n_exp);
+                ggml_quantize_chunk(ty, iwf.data(), packed.data(), 0, n_exp * ino, ini, iimp.data());
+                std::vector<float> dwf(iwf.size());
+                ggml_get_type_traits(ty)->to_float(packed.data(), dwf.data(), dwf.size());
+                Buffer dw(packed.size());
+                dw.put(packed.data(), packed.size());
+                for (int max_r : {1, 7, 16, 24, 40}) {
+                    const int r_e0 = max_r;
+                    const int r_e1 = std::max(1, max_r - 3);
+                    const int total_routed = r_e0 + r_e1;
+                    std::vector<int32_t> bounds = {0, r_e0, total_routed};
+                    std::vector<int32_t> from(static_cast<size_t>(total_routed));
+                    std::vector<int32_t> ids(static_cast<size_t>(total_routed));
+                    for (int r = 0; r < total_routed; ++r) {
+                        from[size_t(r)] = (r * 13 + 5) % n_tok;
+                        ids[size_t(r)] = (total_routed - 1 - r);
+                    }
+                    Buffer db(bounds.size() * 4), df(from.size() * 4), di(ids.size() * 4);
+                    Buffer dy(size_t(total_routed) * ino * 4);
+                    db.put(bounds.data(), bounds.size() * 4);
+                    df.put(from.data(), from.size() * 4);
+                    di.put(ids.data(), ids.size() * 4);
+                    ck(g::memset_async(dy.ptr, 0, size_t(total_routed) * ino * 4, stream));
+                    p::Mmq mmq;
+                    mmq.mul(dw.ptr, type, ino, ini, wb, n_exp, iqx.ptr, db.as<int32_t>(), di.as<int32_t>(),
+                            n_tok, max_r, dy.as(), ino, stream, df.as<int32_t>());
+                    ck(g::stream_synchronize(stream));
+                    std::vector<float> ref(size_t(total_routed) * ino, 0.0f);
+                    for (int r = 0; r < total_routed; ++r) {
+                        const int e = r < r_e0 ? 0 : 1;
+                        const int src = from[size_t(r)];
+                        const int dst = ids[size_t(r)];
+                        for (int o = 0; o < ino; ++o) {
+                            double sum = 0.0;
+                            for (int i = 0; i < ini; ++i) {
+                                const float wv = float(_Float16(dwf[(size_t(e) * ino + o) * ini + i]));
+                                sum += double(wv) * double(ix_in[size_t(src) * ini + i]);
+                            }
+                            ref[size_t(dst) * ino + o] = float(sum);
+                        }
+                    }
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "poly_mm_idx %s max_r=%d", ggml_type_name(ty), max_r);
+                    bad += compare(dy.read(ref.size()), ref, lbl, 1e-4f);
+                }
+            }
+        }
+    }
+
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

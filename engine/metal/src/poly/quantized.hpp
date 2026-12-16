@@ -16,6 +16,12 @@ static_assert(sizeof(QArgs)==248);
 
 void qrun(const std::string&,const QArgs&,void*,gpu::metal::Grid,size_t=0);
 const char* quant_name(int);
+/// The GPU is Apple10 (M5 family), probed once (honors hw_topo test override).
+bool is_apple10();
+/// Active Apple10 16-row decode tile mode (0=off, 1=large-matrix auto/1, 2=all).
+int metal_mulr16_mode();
+/// GPU expert deduplication table size (256 on >=16 GPU cores or Apple10 under autotune, 64 elsewhere).
+int metal_dedup_max_count() noexcept;
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal):
 /// with --metal-optimize, where matmul2d compiles (Metal 4) and cols is whole 64-value steps.  Else q8_1 rows and
 /// poly_mul, as before.
@@ -32,6 +38,12 @@ void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,voi
 void allow_mm_rows(bool on);
 /// mm.metal's tile as "rows,outputs,values,simdgroups" (an instance mm.metal has); null: the default.  For benchmarks.
 void set_mm_tile(const char* tile);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
+void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on.
+void set_mm_16x32_mode(int mode);
+/// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
+bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
 }
