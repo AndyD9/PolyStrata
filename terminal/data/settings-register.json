@@ -21903,6 +21903,29 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MAX_VRAM_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5620,
+     "text": "if (const char* v = std::getenv(\"STRATA_MAX_VRAM_MIB\"); v && *v) {   // --max-vram-mib overrides it"
+    }
+   ],
+   "docs": [],
+   "kind": "number",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in fixed per-model GPU VRAM ceiling in MiB (0 disables; --max-vram-mib overrides env; #758; engine/src/poly/main.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MEGAKERNEL",
    "backends": [
     "cuda-hip"
@@ -63546,5 +63569,6 @@
    "retire_after": "",
    "retired_in": ""
   }
- ]
+ ],
+ "count": 1543
 }

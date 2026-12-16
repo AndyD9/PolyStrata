@@ -37,6 +37,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -117,6 +118,7 @@ struct Options {
                                   ///< (worker_cpu_order()), or a list such as "2,4,6-9" (STRATA_POLY_PIN_WORKERS,
                                   ///< --pin-workers; Linux)
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
+    int max_vram_mib = 0;         ///< opt-in per-model VRAM ceiling in MiB (--max-vram-mib / STRATA_MAX_VRAM_MIB); 0: off
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
@@ -1768,6 +1770,11 @@ protected:
     size_t kv_step_bytes() const;
     size_t total_kv_mapped_bytes() const;
     size_t pool_bytes_total() const;
+    void track_dev_alloc(void* ptr, size_t bytes);
+    void untrack_dev_alloc(void* ptr);
+    void clear_tracked_dev_allocs();
+    uint64_t engine_ledger_vram_bytes() const;
+    uint64_t engine_vram_used_bytes(const VramBudgetSnapshot* snap = nullptr) const;
     size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
@@ -2051,6 +2058,9 @@ protected:
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
     std::vector<void*> dev_allocs_, host_allocs_;
+    std::unordered_map<void*, size_t> dev_alloc_sizes_;
+    uint64_t dev_alloc_bytes_ = 0;      ///< live bytes tracked across dev_allocs_
+    bool max_vram_exceeded_warned_ = false;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
