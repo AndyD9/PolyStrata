@@ -102,7 +102,7 @@ usage() {
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
-  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 传 1024，符合条件的 >=64 GB Apple10 由引擎提升到 4096）
+  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认省略由引擎决定：1024，Apple10 >=64 GiB 自动 4096）
   --radix-prefix             启用动态 Radix 前缀复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
   --no-radix-prefix          关闭动态 Radix 前缀复用（所有模式均可用）
   --stage-mib <N>            固定专家暂存缓冲区大小（正整数 MiB，不可与 --stage-fit 同用）
@@ -130,9 +130,9 @@ usage() {
 
 说明:
   * 脚本在所有模式下默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
-  * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
+  * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap，并省略 --prompt-batch、--defer-rank 0 与 --window 2（由引擎自动选择 prompt batch 与默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * --stage-fit 和 --moe-agg 未指定时由引擎选择，可设 STRATA_METAL_AUTOTUNE=0 关闭自动调优。暂存环默认跟随 --metal-optimize，可用 -- --stage-ring 0 关闭。
-  * 仅 Apple M5 Ultra 在未设置时使用 STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4、STRATA_METAL_MOE_DQ_MIN_ROWS=640。INT8 计算默认关闭。
+  * 仅 Apple M5 Ultra 在未设置且未关闭 STRATA_METAL_AUTOTUNE 时使用 STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4、STRATA_METAL_MOE_DQ_MIN_ROWS=640。INT8 计算默认关闭。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
@@ -376,12 +376,12 @@ if [ "$RAM_GB" -gt 0 ] && [ "$RAM_GB" -lt 32 ]; then
   if [ "$MIN_FREE_MIB" -lt 512 ]; then MIN_FREE_MIB="512"; fi
 fi
 
-# Keep 1024 as the engine's auto value. Eligible Apple10 Macs promote it to 4096.
+# Omit --prompt-batch on >= 32 GiB Macs unless explicitly overridden so strata-poly's
+# hw_topo + STRATA_METAL_AUTOTUNE selects 1024 (or 4096 on >= 64 GiB Apple10).
+PROMPT_BATCH=""
 if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   PROMPT_BATCH="$PROMPT_BATCH_OVERRIDE"
-elif [ "$RAM_GB" -ge 32 ]; then
-  PROMPT_BATCH="1024"
-else
+elif [ "$RAM_GB" -lt 32 ]; then
   PROMPT_BATCH="256"
 fi
 
@@ -398,12 +398,14 @@ fi
 # Build strata-poly args
 ARGS=(
   "--model" "$MODEL_FILE"
-  "--prompt-batch" "$PROMPT_BATCH"
   "--metal-optimize"
   "--metal-memory" "balanced"
   "$PLE_FLAG"
   "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
 )
+if [ -n "$PROMPT_BATCH" ]; then
+  ARGS+=("--prompt-batch" "$PROMPT_BATCH")
+fi
 
 # Leave omitted switches to the engine, including STRATA_METAL_AUTOTUNE=0.
 if [ -n "$STAGE_MIB_OVERRIDE" ]; then ARGS+=("--stage-mib" "$STAGE_MIB_OVERRIDE"); fi
@@ -858,7 +860,11 @@ if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
 fi
 
 CHIP_BRAND="${POLYSTRATA_TEST_CHIP:-$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)}"
-if [ "$CHIP_BRAND" = "Apple M5 Ultra" ]; then
+AUTOTUNE_DISABLED=0
+case "${STRATA_METAL_AUTOTUNE:-}" in
+  0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) AUTOTUNE_DISABLED=1 ;;
+esac
+if [ "$CHIP_BRAND" = "Apple M5 Ultra" ] && [ "$AUTOTUNE_DISABLED" = "0" ]; then
   # Preserve explicit values (including zero). Thresholds alone do not enable INT8.
   export STRATA_METAL_DENSE_I8_MIN_N="${STRATA_METAL_DENSE_I8_MIN_N-256}"
   export STRATA_METAL_DENSE_I8_MIN_K="${STRATA_METAL_DENSE_I8_MIN_K-512}"
@@ -872,6 +878,7 @@ if [ "$DRY_RUN" = "1" ]; then
   printf 'ENV:'
   for name in STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED \
               STRATA_METAL_STAGE_SORT STRATA_METAL_STAGERS STRATA_METAL_AUTOTUNE \
+              STRATA_METAL_SERVE_WARMUP STRATA_METAL_BELL_DIRECT \
               STRATA_METAL_DENSE_I8_MIN_N STRATA_METAL_DENSE_I8_MIN_K STRATA_POLY_MTP_WINDOW \
               STRATA_METAL_MOE_DQ_MIN_ROWS STRATA_METAL_DENSE_I8 STRATA_METAL_MOE_I8 \
               STRATA_TRACE_EVENTS STRATA_METAL_BASINKV_QSA_PREFILL; do

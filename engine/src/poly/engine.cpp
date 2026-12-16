@@ -8893,16 +8893,9 @@ void Engine::load(const Options& o) {
     }
 #elif defined(STRATA_GPU_METAL)
     // Large-RAM Apple10 Macs (>= 64 GiB unified memory) amortize dense Q8_0 dequant and boost MoE matmul2d
-    // tile utilization 4x by using prompt_batch=4096 when the caller left the default 1024.
-    // Small-RAM Macs (<= 32 GiB) keep prompt_batch=1024 to stay strictly inside memory headroom.
-    if (!opt_.dump && opt_.metal_optimize && opt_.prompt_batch == 1024 && opt_.max_context >= 4096 &&
-        metal_small_ram_cap() == SIZE_MAX && metal_host_total_bytes() >= (uint64_t(64) << 30)) {
-        gpu::DeviceProp prop{};
-        if (gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
-            std::string_view(prop.gcnArchName) == "apple10") {
-            opt_.prompt_batch = 4096;
-        }
-    }
+    // tile utilization 4x by using prompt_batch=4096 when --prompt-batch is omitted and autotune is on.
+    // Small-RAM Macs (<= 32 GiB), explicit --prompt-batch, or STRATA_METAL_AUTOTUNE=0 keep the caller's value.
+    opt_.prompt_batch = resolve_metal_prompt_batch(opt_, metal_small_ram_cap());
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {
@@ -10827,7 +10820,9 @@ void Engine::warmup_serve_graphs() {
                 } catch (...) {}
             }
             e.picks_ = false;
+            e.picks_has_logits_ = false;
             e.eval_picks_ = false;
+            e.eval_picks_keep_logits_ = false;
             e.freeze_experts_ = prev_freeze;
             e.recorded_ = prev_recorded;
             e.stats_ = prev_stats;
@@ -10835,19 +10830,32 @@ void Engine::warmup_serve_graphs() {
             e.recent_ = std::move(prev_recent);
         }
     } guard{*this, freeze_experts_, recorded_, stats_, use_, recent_};
-    freeze_experts_ = true;
-    const int32_t tok0 = 0;
-    eval(&tok0, 1, /*want_logits=*/true);
-    reset();
-    if (d_picks_) {
-        eval_picks();
+    try {
+        freeze_experts_ = true;
+        const int32_t tok0 = 0;
         eval(&tok0, 1, /*want_logits=*/true);
         reset();
+        if (d_picks_) {
+            eval_picks();
+            eval(&tok0, 1, /*want_logits=*/true);
+            reset();
+        }
+        sync_st("serve warmup");
+        pool_drain();
+        guard.done = true;
+        std::fprintf(stderr, "strata-poly: Metal serve warmup completed in %.0f ms\n", ms_since(t0));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata-poly: Metal serve warmup skipped: %s\n", e.what());
     }
-    sync_st("serve warmup");
-    pool_drain();
-    guard.done = true;
-    std::fprintf(stderr, "strata-poly: Metal serve warmup completed in %.0f ms\n", ms_since(t0));
+}
+
+int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept {
+    if (opt.dump || !opt.metal_optimize || opt.prompt_batch_explicit || opt.prompt_batch != 1024 ||
+        small_ram_cap != SIZE_MAX || !metal_detail::metal_autotune_enabled()) {
+        return opt.prompt_batch;
+    }
+    const int auto_pb = metal_detail::topo_default_prompt_batch(metal_detail::hw_topo());
+    return (auto_pb > opt.prompt_batch && opt.max_context >= auto_pb) ? auto_pb : opt.prompt_batch;
 }
 #endif
 
@@ -21973,13 +21981,12 @@ bool Engine::hybrid_df2_enabled() noexcept {
 
 #if defined(STRATA_GPU_METAL)
 bool Engine::metal_gpu_embed_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_EMBED");
-        if (v && *v) return v[0] == '1';
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+        if (v && *v) return v[0] == '1' ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 bool Engine::metal_zero_blit_picks() const noexcept {

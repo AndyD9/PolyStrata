@@ -28,6 +28,8 @@
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/poly/metal_repack.hpp"
 #endif
@@ -172,21 +174,13 @@ void Qwen4::begin_pass() {
 }
 
 #if defined(STRATA_GPU_METAL)
-static bool metal_is_apple10_q4() noexcept {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
-}
-
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_PLE");
-        if (v && *v) return v[0] == '1';
-        return metal_is_apple10_q4();
+        if (v && *v) return v[0] == '1' ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 bool Qwen4::metal_mtp_chain_enabled() noexcept {
@@ -207,12 +201,12 @@ int Qwen4::metal_mtp_chain_k() noexcept {
 }
 
 bool Qwen4::metal_df2_fuse_next_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_DF2_FUSE_NEXT");
-        if (v && *v) return v[0] == '1';
-        return metal_is_apple10_q4();
+        if (v && *v) return v[0] == '1' ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 void Qwen4::drop_qwen4_metal_graphs() {
@@ -1727,10 +1721,10 @@ void Qwen4::load_block_drafter() {
     h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
     d_df2_ring_ = nullptr;
 #if defined(STRATA_GPU_METAL)
-    static const bool df2_zero_blit = [] {
+    const bool df2_zero_blit = [] {
         const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
         if (zb && *zb) return zb[0] == '1';
-        return metal_is_apple10_q4();
+        return metal_detail::hw_topo().is_apple10 && metal_detail::metal_autotune_enabled();
     }();
     if (df2_zero_blit) {
         void* dev_ring = nullptr;
@@ -1777,11 +1771,12 @@ void Qwen4::load_block_drafter() {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
 #if defined(STRATA_GPU_METAL)
-            static const bool allow_fs = [] {
+            static const int fs_env_val = [] {
                 const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
-                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0;
-                return metal_is_apple10_q4();
+                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0 ? 1 : 0;
+                return -1;
             }();
+            const bool allow_fs = fs_env_val >= 0 ? (fs_env_val != 0) : metal_detail::hw_topo().is_apple10;
             if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
 #else
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
@@ -3926,11 +3921,12 @@ void Qwen4::stop_ple_warmer() {
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
 #if defined(STRATA_GPU_METAL)
-    static const bool enabled = [] {
+    static const int lin_mixed_env = [] {
         const char* v = std::getenv("STRATA_METAL_LIN_MIXED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return metal_is_apple10_q4();
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
     }();
+    const bool enabled = lin_mixed_env >= 0 ? (lin_mixed_env != 0) : metal_detail::hw_topo().is_apple10;
     if (!enabled || !opt_.metal_optimize || !xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
     const int n_in = ws[0]->n_in;
     const int t0 = (int) ws[0]->type;
@@ -8354,11 +8350,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         }
     }
 
-    static const int max_grp = [] {
-        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
-        return metal_is_apple10_q4() ? 256 : 64;
-    }();
+    const int max_grp = metal_detail::metal_dedup_max_count();
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred
     if (grp) {
