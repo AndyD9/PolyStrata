@@ -184,8 +184,9 @@ tokens of context and the small-RAM cap inactive, Apple10 Macs with at least 64 
 4096 (passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keeps 1024).
 The tiers of 24 GB and more were sized from the memory rules and await measurements on those Macs.
 
-The launcher uses `terminal/data/draft_vocab.bin` when available. Use `--no-draft-vocab` or set
-`USE_DRAFT_VOCAB=0` to skip it. The flags `--draft-vocab` and `--no-draft-vocab` take priority over that setting.
+The launcher uses `terminal/data/draft_vocab.bin` by default on Macs with 24 GB of memory or less when
+available, and leaves it off at 32 GB and above. Pass `--draft-vocab` or `--no-draft-vocab`, or set
+`USE_DRAFT_VOCAB=1` or `0`, to override it. The flags take priority over that setting.
 The launcher leaves staging and expert aggregation to the engine unless you pass `--stage-fit`,
 `--no-stage-fit`, `--moe-agg` or `--no-moe-agg`. To fix the buffer size, use `--stage-mib N` with a
 positive number of MiB. The launcher rejects combining it with `--stage-fit`.
@@ -660,6 +661,9 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
 - **16-bit rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Opt-in (default `f32`, byte-identical).
   Halves speculative GDN rollback snapshot VRAM; `fp16` auto-switches permanently to `bf16` on overflow with
   zero reallocation. Recommended alongside `--partial-window`.
+- **Direct Metal doorbell chunking (`STRATA_METAL_BELL_DIRECT`):** On by default for Qwen4 when
+  `--defer-rank >= 0` on eligible unrecorded calls, including BasinKV with UVA. Set
+  `STRATA_METAL_BELL_DIRECT=0` to turn it off.
 - **Expert profile blending (`terminal/tools/blend_poly_profile.py`):** To extract what a workload run added
   to a base `--expert-profile` file and blend it with a chosen weight, use
   `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a new file while the
@@ -726,6 +730,8 @@ You can turn each feature off separately.
   long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
   limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
   the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
+- `STRATA_METAL_BASINKV_QSA_PREFILL=1` turns on QSA-sparse BasinKV prefill for Qwen4. It selects past
+  cold blocks while keeping the sink, local context and current pack. It is off by default.
 
 ### Optional INT8 prompt processing on Apple10
 

@@ -54,7 +54,7 @@ WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-1}"
+USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-}"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
@@ -116,8 +116,8 @@ usage() {
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；文件存在时默认开启，仅占 0.41 MB）
-  --no-draft-vocab           关闭草稿词表（也可设置 USE_DRAFT_VOCAB=0）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；<=24 GB 默认开启，>=32 GB 默认关闭以保留 131K 英文/代码命中率，仅占 0.41 MB）
+  --no-draft-vocab           关闭草稿词表（也可用环境变量 USE_DRAFT_VOCAB=0 覆盖）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
@@ -360,6 +360,14 @@ if [ -n "${POLYSTRATA_TEST_RAM_GB:-}" ]; then
 else
   MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
   RAM_GB="$(( (MEM_BYTES + 536870912) / 1073741824 ))"
+fi
+
+if [ -z "$USE_DRAFT_VOCAB" ]; then
+  if [ "$RAM_GB" -le 24 ]; then
+    USE_DRAFT_VOCAB="1"
+  else
+    USE_DRAFT_VOCAB="0"
+  fi
 fi
 
 USE_PARTIAL_OPT="1"
