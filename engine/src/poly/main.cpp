@@ -943,6 +943,9 @@ struct Session {
             const auto avail = e.effective_host_avail_bytes();
             return !avail || (*avail > floor_b && (*avail - floor_b) >= need);
         };
+        o.recoverable_load_error = [](const std::exception& ex) {
+            return dynamic_cast<const strata::poly::KvFull*>(&ex) != nullptr;
+        };
         if (!f.shared_prefix_dir.empty()) {
             o.load_disk_prefix = [&e, sp_binds](const std::string& path,
                                                 const strata::poly::PrefixStreamLoader& load) {
@@ -997,6 +1000,7 @@ struct Session {
                     out.key = key;
                     out.path_utf8 = final_utf8;
                     out.pruned_fnames = std::move(sr.pruned_fnames);
+                    if (sr.dedup_saved || sr.dedup_inflight) out.enqueued_pins = false;
                     if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
                     else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
                     return out;
@@ -1009,12 +1013,14 @@ struct Session {
                     out.status = strata::poly::DiskConvSpillStatus::ready;
                     out.key = key;
                     out.path_utf8 = final_utf8;
+                    out.enqueued_pins = false;
                     return out;
                 }
                 if (pre == ConvWriter::EnqueueResult::dedup_inflight) {
                     out.status = strata::poly::DiskConvSpillStatus::queued;
                     out.key = key;
                     out.path_utf8 = final_utf8;
+                    out.enqueued_pins = false;
                     return out;
                 }
                 if (pre != ConvWriter::EnqueueResult::queued) return out;
@@ -1031,10 +1037,15 @@ struct Session {
                 const auto er = cd_writer->enqueue(std::move(job));
                 out.key = key;
                 out.path_utf8 = final_utf8;
-                if (er == ConvWriter::EnqueueResult::queued || er == ConvWriter::EnqueueResult::dedup_inflight)
+                if (er == ConvWriter::EnqueueResult::queued) {
                     out.status = strata::poly::DiskConvSpillStatus::queued;
-                else if (er == ConvWriter::EnqueueResult::dedup_saved)
+                } else if (er == ConvWriter::EnqueueResult::dedup_inflight) {
+                    out.status = strata::poly::DiskConvSpillStatus::queued;
+                    out.enqueued_pins = false;
+                } else if (er == ConvWriter::EnqueueResult::dedup_saved) {
                     out.status = strata::poly::DiskConvSpillStatus::ready;
+                    out.enqueued_pins = false;
+                }
                 return out;
             };
             o.spill_disk_conv_direct = [cd_writer, dir, cd_binds](
@@ -1058,6 +1069,7 @@ struct Session {
                 out.key = key;
                 out.path_utf8 = final_utf8;
                 out.pruned_fnames = std::move(sr.pruned_fnames);
+                if (sr.dedup_saved || sr.dedup_inflight) out.enqueued_pins = false;
                 if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
                 else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
                 return out;
@@ -2464,6 +2476,9 @@ struct Slot {
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
+    uint64_t origin_lineage = 0;    // non-zero only when copied from seq 0 via copy_seq (never BCO)
+    int64_t origin_prompt = -1;     // pre-batch prompt boundary when copied from seq 0
+    bool incomplete_prefill = false; // true when yielded mid-prefill before completion
     std::unique_ptr<PolyGrammarState> grammar;
     Clock::time_point t0;
     int64_t prompt_tokens = 0, reused = 0, prompt_read = 0;
@@ -4309,7 +4324,8 @@ int serve(Session& ss) {
                 return;
             }
         }
-        ss.kept.adopt(slots[best].held);
+        ss.kept.adopt(slots[best].held, slots[best].origin_lineage, slots[best].origin_prompt,
+                      slots[best].incomplete_prefill);
     };
     int admit = -1, gives_to = -1;
     // BCO <slot> <id,id,...> (Strata's protocol; STRATA_COALESCE_PREFILL on the server): a waiting request's prompt,
@@ -5326,6 +5342,9 @@ int serve(Session& ss) {
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
                 slots[(size_t) gives_to].yielded_unread = orig_unread;
+                slots[(size_t) gives_to].origin_lineage = ss.kept.current_lineage();
+                slots[(size_t) gives_to].origin_prompt = ss.kept.current_turn_prompt_end();
+                slots[(size_t) gives_to].incomplete_prefill = true;
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
             } else if (yielded_slot < slots.size()) {
                 slots[yielded_slot].yielded_unread = 0;
@@ -5394,6 +5413,9 @@ int serve(Session& ss) {
             try {
                 if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
                 sl.held = ahead ? ids : ss.kept.seq();
+                sl.origin_lineage = ahead ? 0 : ss.kept.current_lineage();
+                sl.origin_prompt = ahead ? n : ss.kept.current_turn_prompt_end();
+                sl.incomplete_prefill = false;
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 if (paged_error(e)) {
