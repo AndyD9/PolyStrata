@@ -1067,13 +1067,15 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
             self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
 
-            env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0"}
+            env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0",
+                       "STRATA_METAL_BASINKV_QSA_PREFILL": "1"}
             proc_gr0 = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                  "--dry-run", "--mode", "linger", "--trace"],
                 capture_output=True, text=True, check=True, env=env_gr0,
             )
             self.assertIn("STRATA_METAL_GR_FUSED=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_BASINKV_QSA_PREFILL=1", proc_gr0.stdout)
             marker = "Config JSON ("
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())

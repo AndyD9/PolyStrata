@@ -22145,6 +22145,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BASINKV_QSA_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2136,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Qwen4 BasinKV QSA prefill is off by default. Set 1 to select past blocks and keep the sink, local context and current pack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"
@@ -22257,13 +22285,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13591,
+     "line": 13778,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22276,9 +22304,9 @@
    "since": null,
    "last_commit": "5f58fadaf8",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "default",
    "owner": "poly/metal",
-   "note": "1: Qwen4 calls that are not recorded whole (--no-graphs, first tokens) ring the Metal doorbell in chunks of STRATA_METAL_BELL_CHUNK instead of one submit and wait per MoE layer; needs --defer-rank >= 0; off with BasinKV or a KV ring (engine/src/poly/engine.cpp)",
+   "note": "Qwen4 direct Metal doorbell chunking is on by default with --defer-rank >= 0 for eligible unrecorded calls, including BasinKV with UVA. Set 0 to disable.",
    "retire_after": "",
    "retired_in": ""
   },

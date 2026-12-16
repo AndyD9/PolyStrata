@@ -395,20 +395,33 @@ public:
     /// Synchronize host-side `seq_len`/`step` mirrors from device scalars if dirty.
     void sync_host_state(void* main_stream = nullptr);
 
+    /// Finish deferred Metal prefill before graph capture or replay. The kernels handle pre-rotated tails.
+    void prepare_for_graph(void* main_stream = nullptr);
+
     /// Host-blocking sync of the background lookahead stream (diagnostics / teardown / tests).
     void sync_background();
 
     /// Streaming chunked prefill: appends `n_tokens` FP32 NHD `[n_tokens, H_kv, D]` starting at
     /// `start_pos`. Auto-truncates if `start_pos < layer.seq_len`. Flushes all newly completed
     /// blocks to pinned host KV, seals their GPU index, and updates the GPU hot slab.
+    /// When `defer_hot_rebuild` is true (intermediate multi-pack prefill chunks past `W * B`),
+    /// skips `rebuild_hot_slab_for_len()` while keeping cold blocks and open-tail rows valid for
+    /// exact `materialize_range_f16()` attention until the final pack rebuilds the hot slab once.
     void append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                  int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr);
+                                  int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr,
+                                  bool defer_hot_rebuild = false);
 
     /// Reconstruct logical rows `[row0, row0 + count)` into contiguous FP16 NHD GPU buffers
     /// `dst_k_f16` / `dst_v_f16` (`[count, H_kv, D]`) from pinned host KV + any open-tail rows
     /// in the hot slab. Used for exact chunked prefill online softmax.
     void materialize_range_f16(int32_t layer, int32_t row0, int32_t count,
                                uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
+
+    /// Reconstruct selected flushed logical blocks `block_ids_dev[0 .. n_blocks)` (device memory,
+    /// each block ID in `[0, seq_len / block_size)`) into contiguous FP16 NHD GPU buffers
+    /// `dst_k_f16` / `dst_v_f16` (`[n_blocks * block_size, H_kv, D]`).
+    void materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
 
     /// Eager single-token decode append from FP32 `[H_kv, D]`. Auto-truncates if `pos < seq_len`.
     void append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,

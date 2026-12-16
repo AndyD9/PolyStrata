@@ -927,9 +927,9 @@ struct Session {
                                    const std::shared_ptr<RamPolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
-        o.available = []() { return strata::core::available_host_bytes(); };
-        o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
-            const auto avail = strata::core::available_host_bytes();
+        o.available = [&e]() { return e.effective_host_avail_bytes(); };
+        o.admit = [&e, floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
+            const auto avail = e.effective_host_avail_bytes();
             if (policy && floor > 0) {
                 std::lock_guard<std::mutex> lk(policy->mu);
                 const auto d = policy->evaluate(Clock::now(), avail, true);
@@ -937,9 +937,9 @@ struct Session {
             }
             return strata::core::conversation_memory_admit(avail, bytes, floor);
         };
-        o.auto_prefix_admit = [floor_b = min_free_mib_to_bytes(f.min_free_mib)](size_t need) {
+        o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib)](size_t need) {
             if (floor_b == 0) return true;
-            const auto avail = strata::core::available_host_bytes();
+            const auto avail = e.effective_host_avail_bytes();
             return !avail || (*avail > floor_b && (*avail - floor_b) >= need);
         };
         if (!f.shared_prefix_dir.empty()) {
@@ -1097,7 +1097,7 @@ struct Session {
         std::unique_lock<std::mutex> lk(ram_policy->mu);
         const Clock::time_point now = Clock::now();
         if (!ram_policy->should_poll(now, force)) return;
-        const auto avail = strata::core::available_host_bytes();
+        const auto avail = engine.effective_host_avail_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
         lk.unlock();
         if (!decision.under_pressure) {
@@ -1119,7 +1119,7 @@ struct Session {
                        : (size_t) std::min<uint64_t>(
                              (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
             eng_freed = engine.shrink_host_ram(target);
-            if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = strata::core::available_host_bytes();
+            if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = engine.effective_host_avail_bytes();
             if (eng_freed > 0) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
@@ -1186,6 +1186,7 @@ struct Session {
             std::fflush(stdout);
         }
         if (const size_t freed = engine.trim_kv(n)) {
+            maybe_shrink_host_ram(false);
             const int had = engine.cached_experts();
             engine.mind_vram();
             sync_policy_all_cached();
@@ -5210,6 +5211,7 @@ int serve(Session& ss) {
                 ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
+                ss.maybe_shrink_host_ram(false);
                 const int had = engine.cached_experts();
                 if (engine.mind_vram()) {
                     ss.sync_policy_all_cached();
@@ -5217,7 +5219,6 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 }
-                ss.maybe_shrink_host_ram(false);
                 maybe_emit_cache();
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
