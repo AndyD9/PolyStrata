@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (469)
+## Switches you can turn on (470)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -218,6 +218,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_Q8_FAST_MODE` | number | Mac | - |
 | `STRATA_METAL_SME_LONG` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGERS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | text | Mac | [MAC.md](MAC.md) |
@@ -486,7 +487,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (238)
+## Switches that go back to earlier behaviour (242)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -558,6 +559,7 @@ version made it the default.
 | `STRATA_METAL_GEMM_AUTO_TILE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_GPU_PLE` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_FUSED` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_GR_V2` | on / off | Mac | - | - |
 | `STRATA_METAL_ICB` | on / off | Mac | - | - |
 | `STRATA_METAL_IQ3S_K1` | on / off | Mac | - | [M4_QUICK_BENCH.md](M4_QUICK_BENCH.md), [MAC.md](MAC.md) |
 | `STRATA_METAL_IQ3_MMA` | on / off | Mac | - | [MAC.md](MAC.md) |
@@ -575,7 +577,10 @@ version made it the default.
 | `STRATA_METAL_MUL_AT` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_PREFILL_FUSE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_Q568_K1` | on / off | Mac | - | - |
+| `STRATA_METAL_Q8_DECODE_V2` | on / off | Mac | - | - |
 | `STRATA_METAL_Q8_KS4` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_QSA_MERGE_GATE_Q8` | on / off | Mac | - | - |
+| `STRATA_METAL_QSA_TOPK_SMALL` | on / off | Mac | - | - |
 | `STRATA_METAL_SERVE_WARMUP` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_SMALL_N_MMVQ` | text | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_FIT` | on / off | Mac | - | [MAC.md](MAC.md) |
