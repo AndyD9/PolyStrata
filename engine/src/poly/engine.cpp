@@ -1350,7 +1350,10 @@ size_t ram_available(bool* own = nullptr) {
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+    if (!GlobalMemoryStatusEx(&st)) return 0;
+    uint64_t avail = st.ullAvailPhys;
+    if (st.ullAvailPageFile > 0 && st.ullAvailPageFile < avail) avail = st.ullAvailPageFile;
+    return (size_t) avail;
 #else
     size_t kb = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
@@ -8676,6 +8679,7 @@ void Engine::load(const Options& o) {
     // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
     // the same; when both are set the new name decides.
     opt_.vram_physical = resolve_vram_physical_opt(opt_.vram_physical);
+    if (opt_.host_min_free_bytes > 0) host_min_free_bytes_ = opt_.host_min_free_bytes;
 #if !defined(STRATA_GPU_METAL)
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -9307,15 +9311,17 @@ void Engine::load(const Options& o) {
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
     ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     if (opt_.ram_experts_mib < -1) {
-        const bool relaxed_ram = prefill_fast_enabled() || should_win_direct_mirror();
-        const size_t kRamHeadroom = relaxed_ram ? (size_t(2) << 30) : (size_t(4) << 30);
+        const bool fast_ram = prefill_fast_enabled();
+        const bool win_direct = should_win_direct_mirror();
+        const size_t base_headroom = fast_ram ? (size_t(2) << 30) : (size_t(4) << 30);
+        const size_t kRamHeadroom = std::max(base_headroom, (size_t) host_min_free_bytes_);
         size_t avail = ram_available();
 #ifdef _WIN32
         // fill_expert_cache() let the card's experts go from the working set to the standby list, which Windows
         // counts as available: the budget would take for the CPU's experts the RAM the load just saved.  They are
         // counted as used, as they were before they went.  On the laptop Qwen3.6 UD-Q3_K_M saw 11.0 GiB free with
         // its 3.6 GiB of cached experts let go, and 7.3 GiB held.  Linux counts file pages as available either way.
-        const size_t held = relaxed_ram ? 0 : cached_file_bytes();
+        const size_t held = (fast_ram || win_direct) ? 0 : cached_file_bytes();
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
 #endif
         opt_.ram_experts_mib = -1;
@@ -10063,7 +10069,12 @@ void Engine::alloc() {
         zero_vram(d_use_, layers_.size() * (size_t) n_expert_ * sizeof(int32_t));
         // the doorbell (bell_on()): every layer's experts by picks on the card, or none of them; STRATA_POLY_BELL=0: none
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
-        bool bell = bells() && (!split_ || split_elastic_) && !(bell_env && bell_env[0] == '0');
+        const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
+        const bool launch_blocking = lb_env && *lb_env && std::strcmp(lb_env, "0") != 0;
+        if (launch_blocking && bells() && !(bell_env && bell_env[0] == '0')) {
+            std::fprintf(stderr, "strata-poly: CUDA_LAUNCH_BLOCKING is set; disabling GPU doorbell to avoid launch deadlock\n");
+        }
+        bool bell = bells() && (!split_ || split_elastic_) && !(bell_env && bell_env[0] == '0') && !launch_blocking;
         size_t most = 0;
         for (int il = 0; il < n_layer_ && bell; ++il) {
             const Layer& L = layers_[(size_t) il];
@@ -10960,6 +10971,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
             trim_soft_budget(host_min_free_bytes_);
         } else if (!kept_.empty()) {
             std::lock_guard<std::mutex> l(swap_m_);
+            const size_t total = layers_.size() * ne;
+            if (!pool_ && host_dropped_.size() != total) host_dropped_.assign(total, 0);
             if (target_bytes == SIZE_MAX) {
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -10967,6 +10980,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // Emergency shrink re-drops already-dropped experts too
@@ -10984,8 +10998,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     }
                 }
             } else {
-                const size_t total = layers_.size() * ne;
-                if (!pool_ && host_dropped_.size() != total) host_dropped_.assign(total, 0);
                 std::vector<DropCand> cands;
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -10993,6 +11005,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
@@ -11013,6 +11026,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                 }
             }
         } else if (!bounded_pinned_ && (target_bytes == SIZE_MAX || !host_pages_dropped_)) {
+            const size_t total = layers_.size() * ne;
+            if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
             if (target_bytes == SIZE_MAX) {
                 size_t dropped = 0;
                 for (size_t il = 0; il < layers_.size(); ++il) {
@@ -11021,6 +11036,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // As in the kept_ emergency branch: re-drop covers
@@ -11039,8 +11055,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     freed += dropped;
                 }
             } else {
-                const size_t total = layers_.size() * ne;
-                if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
                 std::vector<DropCand> cands;
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -11048,6 +11062,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || host_dropped_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         cands.push_back({hotness(x), il, e});
@@ -14328,6 +14343,7 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
+    if (const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING"); lb && *lb && std::strcmp(lb, "0") != 0) return false;
     if (!bell_retain_ && started_all_cached_) return false;
     const bool bell_pool_force = pool_bell && std::strcmp(pool_bell, "pool") == 0;
     const int max_rows = bell_multi_ ? std::min(kBellMaxRows, kStageRows - 1) : kCpuRows;
@@ -15706,11 +15722,12 @@ void Engine::build_mirror() {
         }
     };
     count_total();
-    const bool relaxed_headroom = prefill_fast_enabled() || win_direct;
-    const size_t kHeadroom = relaxed_headroom ? (size_t(2) << 30) : (size_t(4) << 30);   // as the RAM budget's (load())
+    const bool fast_headroom = prefill_fast_enabled();
+    const size_t base_headroom = fast_headroom ? (size_t(2) << 30) : (size_t(4) << 30);
+    const size_t kHeadroom = std::max(base_headroom, (size_t) host_min_free_bytes_);   // as the RAM budget's (load())
     size_t avail = ram_available();
 #ifdef _WIN32
-    if (avail && !relaxed_headroom) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
+    if (avail && !fast_headroom && !win_direct) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);

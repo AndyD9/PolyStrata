@@ -6952,6 +6952,8 @@ int main(int argc, char** argv) {
             return 2;
         }
 
+        o.host_min_free_bytes =
+            strata::core::HostRamPressurePolicy(Session::min_free_mib_to_bytes(cache.min_free_mib)).soft_floor_bytes();
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;

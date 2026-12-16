@@ -854,6 +854,71 @@ struct StageNextTestAccess {
         return cudaGetLastError() == cudaSuccess && got == ref_logits;
 #endif
     }
+    // #573-B regression: CUDA_LAUNCH_BLOCKING=1 must disable GPU doorbell allocation and bell_on().
+    static bool test_launch_blocking_disables_bell(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        return !e.h_bell_ && !e.bell_on(1);
+#endif
+    }
+    // #800 regression:
+    //   1) Options::host_min_free_bytes propagates into Engine::host_min_free_bytes_ at open().
+    //   2) shrink_host_ram(SIZE_MAX) skips experts backed by pinned mirror_of_ and initializes host_dropped_
+    //      on the emergency path so consecutive calls return 0 instead of repeating false releases.
+    static bool test_host_min_free_and_shrink_idempotent(Engine& e, uint64_t expected_floor) {
+        if (e.host_min_free_bytes_ != expected_floor) return false;
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.n_expert_ >= 2) { il = l; break; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+
+        // Save state we temporarily adjust.
+        uint8_t* saved_s0 = L.slot[0];
+        uint8_t* saved_s1 = L.slot[1];
+        const auto saved_mirror = e.mirror_of_;
+        const auto saved_dropped = e.host_dropped_;
+        const bool saved_pages_dropped = e.host_pages_dropped_;
+        const bool saved_soft = e.soft_mmap_;
+        const bool saved_bp = e.bounded_pinned_;
+        const auto saved_kept = e.kept_;
+
+        uint8_t dummy_mirror_byte = 0;
+        L.slot[0] = nullptr;
+        L.slot[1] = nullptr;
+        e.soft_mmap_ = false;
+        e.bounded_pinned_ = false;
+        e.kept_.clear();
+        e.host_dropped_.clear();
+        e.host_pages_dropped_ = false;
+        e.mirror_of_.assign(total, nullptr);
+        // Expert 1 is in pinned mirror_of_; expert 0 is not.
+        e.mirror_of_[(size_t) il * ne + 1] = &dummy_mirror_byte;
+
+        const size_t one_expert_bytes = L.gu_stride + (L.gu_stride == L.gu_bytes ? L.u_stride : 0) + L.d_bytes;
+        const size_t first = e.shrink_host_ram(SIZE_MAX);
+        const size_t second = e.shrink_host_ram(SIZE_MAX);
+        const bool dropped_marked =
+            e.host_dropped_.size() == total && e.host_dropped_[(size_t) il * ne + 0] == 1 &&
+            e.host_dropped_[(size_t) il * ne + 1] == 0;
+
+        // Restore cleanly.
+        L.slot[0] = saved_s0;
+        L.slot[1] = saved_s1;
+        e.mirror_of_ = saved_mirror;
+        e.host_dropped_ = saved_dropped;
+        e.host_pages_dropped_ = saved_pages_dropped;
+        e.soft_mmap_ = saved_soft;
+        e.bounded_pinned_ = saved_bp;
+        e.kept_ = saved_kept;
+
+        return first == one_expert_bytes && second == 0 && dropped_marked;
+    }
 };
 }  // namespace strata::poly
 
@@ -5534,6 +5599,35 @@ int main() {
             expect(qsa_ok, "#507/#573: q4_qsa_gather_slots / cache_add concurrent eviction matches reference bit-exact");
         }
 #endif
+    }
+
+    // 20. #573-B (CUDA_LAUNCH_BLOCKING=1 doorbell deadlock) & #800 (host_min_free_bytes + shrink_host_ram idempotency).
+    {
+        const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
+        if (fs::exists(q4_sn_path)) {
+            ScopedEnv lb("CUDA_LAUNCH_BLOCKING", "1");
+            ScopedEnv q4_bell("STRATA_QWEN4_BELL", "1");
+            ScopedEnv poly_bell("STRATA_POLY_BELL", nullptr);
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_sn_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.window = 4;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = false;
+            o.gpu_experts = true;
+            constexpr uint64_t kExpectedFloor = uint64_t(5632) << 20;
+            o.host_min_free_bytes = kExpectedFloor;
+            auto eng = Engine::open(o);
+            const int32_t tok = 5;
+            eng->eval(&tok, 1, true);
+            expect(StageNextTestAccess::test_launch_blocking_disables_bell(*eng) && cudaGetLastError() == cudaSuccess,
+                   "#573-B: CUDA_LAUNCH_BLOCKING=1 auto-disables GPU doorbell without deadlocking eval()");
+            expect(StageNextTestAccess::test_host_min_free_and_shrink_idempotent(*eng, kExpectedFloor),
+                   "#800: Options::host_min_free_bytes propagates and shrink_host_ram(SIZE_MAX) skips mirror & is idempotent");
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

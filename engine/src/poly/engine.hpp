@@ -315,6 +315,7 @@ struct Options {
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
+    uint64_t host_min_free_bytes = 0;     ///< soft free-RAM floor (bytes) applied during load/mirror auto-budgeting (0 = default)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -406,7 +407,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 32;
+constexpr uint32_t kPolyEngineAbiRev = 33;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
