@@ -6398,56 +6398,60 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                         attend(q_t, hk, hv, r.pos + t, 1, score_, chunk_, out_t, head_dim_, n_head_, n_kv_,
                                attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, kq8, vq8, nullptr,
                                score_floats_);
-                    if (t == 0) {
-                        // Select using the anchor token (t == 0) before appending any speculative guess (t == 1),
-                        // so a rejected guess cannot cross a block boundary and pollute the sparse working set,
-                        // and an accepted guess attends over the updated working set (matching !graph_cap).
-                        // Skip selection on the guess row (t == 1); accepted guesses defer selection by 1 token.
-                        pool->submit_lookahead_graph_f32(S.basin_layer, q_t, st_);
-                        if (m > 1) pool->join_bg_in_capture(st_);
-                    }
                 }
+                // Select strictly from the anchor row (t == 0) AFTER all m rows have attended, passing
+                // seq_len_back = m - 1 so eligibility uses the anchor length (*d_seq_len - (m - 1) == r.pos + 1).
+                // This avoids a mid-layer join_bg_in_capture() barrier between t == 0 and t == 1 (letting bg_stream
+                // overlap with wo/MoE/later layers until on_end_capture()) while isolating the sparse working set
+                // from any speculative guess row (t > 0), including across 16-token block boundaries.
+                pool->submit_lookahead_graph_f32(S.basin_layer, q_ + (size_t) i * hq, st_, -1, m - 1);
             } else {
-                // When m == 2 (token + MTP guess), process each row as a 1-row step and skip selection on the guess
-                // row: selecting with the guess's query would leave the sparse working set chosen by a token that
-                // keep_step() may reject (truncate_layer() drops the row, not the selection). Accepted guesses
-                // (kept == 2) intentionally defer selection by 1 token.
-                for (int t = 0; t < m; ++t) {
-                    const int row = i + t;
-                    const int64_t cur_pos = r.pos + t;
-                    pool->append_decode_token_f32(S.basin_layer, k_ + (size_t) row * kv,
-                                                  v_ + (size_t) row * kv, (int32_t) cur_pos, st_);
-                    const int64_t epos = pool->effective_pos(cur_pos);
-                    const float* q_row = q_ + (size_t) row * hq;
-                    float* out_row = att_ + (size_t) row * hq;
-                    if (!(fdec_ && epos >= fdec_from_ &&
-                          (q8_hot ? fdec_q8(q_row, kq8, vq8, epos, 1, nullptr, 0, out_row, head_dim_, n_head_,
-                                            n_kv_, attn_scale_, score_, score_floats_, st_)
-                                  : fdec_f16(q_row, hk, hv, epos, 1, nullptr, 0, out_row, head_dim_, n_head_, n_kv_,
-                                             attn_scale_, score_, score_floats_, st_))))
-                        attend(q_row, hk, hv, epos, 1, score_, chunk_, out_row, head_dim_, n_head_, n_kv_,
-                               attn_scale_, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
-                    if (m > 1 && t + 1 == m) break;   // the guess row
-                    if (use_qsa_sel) {
-                        if (float* dst = pool->external_scores_buffer(S.basin_layer)) {
-                            const int ratio = std::max(1, pool->config().block_size / B.idx_block);
-                            const int nb4 = (int) ((cur_pos + 1) / B.idx_block);
-                            const int nb16 = nb4 / ratio;
-                            if (nb16 <= 0 || cur_pos + 1 <= res) {
-                                pool->submit_select_from_scores(S.basin_layer, dst, st_, opt_.basinkv_cap);
-                            } else {
-                                pool->wait_layer_ready(S.basin_layer, st_);
-                                q4_qsa_score(idx_q_ + (size_t) row * iq, (const float*) seq_buf(r.seq, S.idx_pool),
-                                             basin_qsa_buf_, nb4, nb4, idx_heads_, idx_dim_, B.idx_block, cur_pos, 1,
-                                             st_, nullptr);
-                                basinkv_qsa_reduce_blocks(basin_qsa_buf_, nb4, dst, basin_bscore_blocks_,
-                                                          basin_bscore_blocks_, ratio, n_kv_, st_);
-                                pool->submit_select_from_scores(S.basin_layer, dst, st_, opt_.basinkv_cap);
-                            }
-                        }
-                    } else {
-                        pool->submit_lookahead_f32(S.basin_layer, q_row, st_);
+                // Process rows in contiguous block segments (restoring batched seg_n == 2 attention on 15/16 steps
+                // when m == 2), then run anchor-only lookahead/QSA selection with seq_len_back = m - 1 so bg_stream
+                // overlaps instead of stalling t == 1 on wait_layer_ready(), while keeping rejected guesses isolated
+                // from the sparse working set (matching graph_cap). Accepted guesses defer selection by 1 token.
+                const int blk_sz = pool->config().block_size;
+                for (int off = 0; off < m;) {
+                    const int64_t cur_pos = r.pos + off;
+                    const int rem_in_blk = blk_sz - (int) (cur_pos % blk_sz);
+                    const int seg_n = std::min(m - off, rem_in_blk);
+                    for (int t = 0; t < seg_n; ++t) {
+                        pool->append_decode_token_f32(S.basin_layer, k_ + (size_t) (i + off + t) * kv,
+                                                      v_ + (size_t) (i + off + t) * kv, (int32_t) (cur_pos + t), st_);
                     }
+                    const int64_t epos = pool->effective_pos(cur_pos);
+                    const float* q_seg = q_ + (size_t) (i + off) * hq;
+                    float* out_seg = att_ + (size_t) (i + off) * hq;
+                    if (!(fdec_ && epos >= fdec_from_ &&
+                          (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_,
+                                            n_kv_, attn_scale_, score_, score_floats_, st_)
+                                  : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                             attn_scale_, score_, score_floats_, st_))))
+                        attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_,
+                               attn_scale_, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
+                    off += seg_n;
+                }
+                const int anchor_row = i;
+                const int64_t anchor_pos = r.pos;
+                if (use_qsa_sel) {
+                    if (float* dst = pool->external_scores_buffer(S.basin_layer)) {
+                        const int ratio = std::max(1, pool->config().block_size / B.idx_block);
+                        const int nb4 = (int) ((anchor_pos + 1) / B.idx_block);
+                        const int nb16 = nb4 / ratio;
+                        if (nb16 <= 0 || anchor_pos + 1 <= res) {
+                            pool->submit_select_from_scores(S.basin_layer, dst, st_, opt_.basinkv_cap, m - 1);
+                        } else {
+                            pool->wait_layer_ready(S.basin_layer, st_);
+                            q4_qsa_score(idx_q_ + (size_t) anchor_row * iq, (const float*) seq_buf(r.seq, S.idx_pool),
+                                         basin_qsa_buf_, nb4, nb4, idx_heads_, idx_dim_, B.idx_block, anchor_pos, 1,
+                                         st_, nullptr);
+                            basinkv_qsa_reduce_blocks(basin_qsa_buf_, nb4, dst, basin_bscore_blocks_,
+                                                      basin_bscore_blocks_, ratio, n_kv_, st_);
+                            pool->submit_select_from_scores(S.basin_layer, dst, st_, opt_.basinkv_cap, m - 1);
+                        }
+                    }
+                } else {
+                    pool->submit_lookahead_f32(S.basin_layer, q_ + (size_t) anchor_row * hq, st_, -1, m - 1);
                 }
             }
             continue;

@@ -616,6 +616,7 @@ kernel void bkv_quest_score_fast_t(
     const int H_q = a.n[0], H_kv = a.n[1], M = a.n[2], B = a.n[3], local_blocks = a.n[4];
     int elig_start = a.n[6], elig_end = a.n[7];
     const int reduce_mode = a.n[8];
+    const int seq_len_back = a.n[9], resident_tokens = a.n[10];
     const float alpha = a.f[0];
 
     const int h = int(group.y);
@@ -627,11 +628,15 @@ kernel void bkv_quest_score_fast_t(
     device float* out_row = static_cast<device float*>(a.p[5]) + long(h) * long(M);
     device const int* d_seq_len_ptr = static_cast<device const int*>(a.p[6]);
     if (d_seq_len_ptr != nullptr) {
-        int sl = *d_seq_len_ptr;
-        int nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int b = tile_start + int(tid); b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -718,6 +723,7 @@ kernel void bkv_quest_score_general(
     const int H_q = a.n[0], H_kv = a.n[1], M = a.n[2], B = a.n[3], local_blocks = a.n[4], D = a.n[5];
     int elig_start = a.n[6], elig_end = a.n[7];
     const int reduce_mode = a.n[8];
+    const int seq_len_back = a.n[9], resident_tokens = a.n[10];
     const float alpha = a.f[0];
 
     const int h = int(group.y);
@@ -729,11 +735,15 @@ kernel void bkv_quest_score_general(
     device float* out_row = static_cast<device float*>(a.p[5]) + long(h) * long(M);
     device const int* d_seq_len_ptr = static_cast<device const int*>(a.p[6]);
     if (d_seq_len_ptr != nullptr) {
-        int sl = *d_seq_len_ptr;
-        int nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int b = tile_start + int(tid); b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -879,6 +889,7 @@ kernel void bkv_sphere_score_t(
     const int H_q = a.n[0], H_kv = a.n[1], M = a.n[2], B = a.n[3], local_blocks = a.n[4], rope_dim = a.n[5];
     int elig_start = a.n[6], elig_end = a.n[7];
     const int reduce_mode = a.n[8];
+    const int seq_len_back = a.n[9], resident_tokens = a.n[10];
     const float beta = a.f[0];
 
     const int tile_start = int(group.x) * BLOCKS_PER_CTA;
@@ -890,11 +901,15 @@ kernel void bkv_sphere_score_t(
     device float* out_row = static_cast<device float*>(a.p[5]) + long(h_kv) * long(M);
     device const int* d_seq_len_ptr = static_cast<device const int*>(a.p[6]);
     if (d_seq_len_ptr != nullptr) {
-        int sl = *d_seq_len_ptr;
-        int nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int b = tile_start + int(tid); b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -1095,6 +1110,7 @@ kernel void bkv_topk_evict_rebind(
     int elig_end = a.n[8];
     const int C = a.n[9];
     const bool successor_cofetch = (a.n[10] != 0);
+    const int seq_len_back = a.n[11];
     long step = a.i64[0];
 
     const int h = int(h_u);
@@ -1103,11 +1119,15 @@ kernel void bkv_topk_evict_rebind(
     device const int* d_seq_len_ptr = static_cast<device const int*>(a.p[8]);
     device const long* d_step_ptr   = static_cast<device const long*>(a.p[9]);
     if (d_seq_len_ptr != nullptr) {
-        int sl = *d_seq_len_ptr;
-        int nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= W * B) {
+            elig_end = 0;
+        } else {
+            int nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (d_step_ptr != nullptr) step = *d_step_ptr;
 
