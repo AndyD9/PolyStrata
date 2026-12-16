@@ -39,6 +39,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import inspect
 import codecs
 import json
 import math
@@ -5101,7 +5102,7 @@ class StrataEngine:
             return [dict(solo_live, slot=0)]
         return [{"slot": 0, "state": "idle", "held_tokens": 0}]
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -5115,12 +5116,14 @@ class StrataEngine:
         if prefill_only and getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
             with self._exclusive_control():
                 yield from self._generate_solo(ids, max_new, sampling, cancel,
-                                               embeddings=embeddings, prefill_only=prefill_only)
+                                               embeddings=embeddings, prefill_only=prefill_only,
+                                               ephemeral=ephemeral)
             return
         yield from self._generate_solo(ids, max_new, sampling, cancel,
-                                       embeddings=embeddings, prefill_only=prefill_only)
+                                       embeddings=embeddings, prefill_only=prefill_only,
+                                       ephemeral=ephemeral)
 
-    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
         hy4 = getattr(self, "hy4_engine", False)
         split = getattr(self, "split_engine", False)
         raw_gspec = None if prefill_only else (sampling or {}).get(GRAMMAR_SPEC_KEY)
@@ -5165,7 +5168,8 @@ class StrataEngine:
         while True:
             emitted = False
             sub = self._generate_solo_once(ids, max_new, sampling, cancel,
-                                           embeddings=embeddings, prefill_only=prefill_only)
+                                           embeddings=embeddings, prefill_only=prefill_only,
+                                           ephemeral=ephemeral)
             try:
                 for item in sub:
                     if item is not None:
@@ -5202,7 +5206,7 @@ class StrataEngine:
             finally:
                 sub.close()
 
-    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
@@ -5229,7 +5233,12 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             # carry the cvec key: the engine defaults cvec=1 when it is absent, which would compute this prefix
             # with the wrong vector when the global/toggle is off (and it would later be dropped on the first flip)
-            self._send_gen("GEN", 0, " prefill=1" + keys, ids, proc0=proc0, via_send=False)
+            eph_key = (
+                " ephemeral=1"
+                if (ephemeral and (getattr(self, "info", None) or {}).get("ephemeral_prefill") in (1, True, "1"))
+                else ""
+            )
+            self._send_gen("GEN", 0, " prefill=1" + eph_key + keys, ids, proc0=proc0, via_send=False)
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
@@ -5282,7 +5291,7 @@ class StrataEngine:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
                     else:
-                        poll_s = 0.05 if getattr(cancel, "_fast_poll", False) else 0.5
+                        poll_s = 0.015 if getattr(cancel, "_fast_poll", False) else 0.5
                         line = lines_q.get(timeout=min(wait, poll_s))
                 except queue.Empty:
                     if cancel.is_set():
@@ -5393,8 +5402,10 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._raise_if_fatal_gpu(line)
-                    self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    msg = line[4:].strip()
+                    if msg != "ephemeral_would_evict":
+                        self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
+                    raise ValueError(msg)
         finally:
             if solo_live is not None and getattr(self, "_solo_live", None) is solo_live:
                 self._solo_live = None
@@ -10557,6 +10568,30 @@ class Service:
         print(f"[strata] tool-call grammar: falling back to unconstrained for {gid} ({reason})", flush=True)
         return None
 
+    def _engine_generate_accepts(self, *names: str) -> bool:
+        """True when `self.engine.generate` accepts every named keyword argument (explicitly or via `**kwargs`)."""
+        gen = getattr(self.engine, "generate", None)
+        if gen is None:
+            return False
+        try:
+            params = inspect.signature(gen).parameters
+        except (TypeError, ValueError):
+            return False
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return True
+        return all(
+            n in params and params[n].kind is not inspect.Parameter.POSITIONAL_ONLY
+            for n in names
+        )
+
+    def _engine_supports_ephemeral_prefill(self) -> bool:
+        """True when the engine advertises `ephemeral_prefill=1` and its `generate()` accepts `prefill_only` + `ephemeral`."""
+        eng_info = getattr(self.engine, "info", None) or {}
+        return (
+            eng_info.get("ephemeral_prefill") in (1, True, "1")
+            and self._engine_generate_accepts("prefill_only", "ephemeral")
+        )
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
@@ -10575,6 +10610,7 @@ class Service:
         images = self.has_vision()
         cd = self.supports_constrained_decoding()
         queued = self.queued_requests()
+        eng_info = getattr(self.engine, "info", None) or {}
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
@@ -10585,7 +10621,9 @@ class Service:
                 "stream_buffered": not cd,
                 "tool_call_grammar": self.supports_tool_call_grammar(),
             },
-            "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            "engine": eng_info.get("version"),
+            "all_cached": eng_info.get("all_cached") in (1, True, "1"),
+            "ephemeral_non_evicting": self._engine_supports_ephemeral_prefill(),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
@@ -11733,11 +11771,18 @@ class Service:
 
                 t0 = time.perf_counter()
                 warm_cancel = _CombinedCancel(cancel, self.pin_preempt)
-                gen = self.engine.generate(prefix_ids, 0, {}, warm_cancel, prefill_only=True)
+                gen_kw: dict = {"prefill_only": True}
+                if self._engine_generate_accepts("ephemeral"):
+                    gen_kw["ephemeral"] = True
+                gen = self.engine.generate(prefix_ids, 0, {}, warm_cancel, **gen_kw)
                 try:
                     for _ in gen:
                         if self.pin_preempt.is_set() or (cancel is not None and cancel.is_set()):
                             break
+                except ValueError as exc:
+                    if "ephemeral_would_evict" in str(exc):
+                        return _skipped("would_evict")
+                    raise
                 finally:
                     gen.close()
                 if (self.pin_preempt.is_set() or warm_cancel.preempt_seen) and not (cancel is not None and cancel.is_set()):

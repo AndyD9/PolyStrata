@@ -2362,6 +2362,8 @@ protected:
     float *h_x_def_[2] = {}, *h_cpu_def_[2] = {};
     int defer_slot_ = 0;
     bool eval_wants_logits_ = false;   ///< eval(want_logits) context for gating decode-only deferral on n == 1
+    const std::function<bool(int, int)>* eval_abort_ = nullptr;   ///< optional layer-boundary abort callback during read() chunk eval
+    bool eval_aborted_ = false;                                    ///< true when the latest eval()/run() returned early on abort
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
