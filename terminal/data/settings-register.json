@@ -22145,6 +22145,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AUTOTUNE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 212,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 240,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:652"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Enable automatic Metal feature selection by default. Set to 0 to disable it. Explicit feature settings take priority.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BASINKV_QSA_PREFILL",
    "backends": [
     "metal"
@@ -22459,12 +22500,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 13442,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/poly/qwen4.cpp",
      "line": 7951,
      "backend": "metal",
@@ -22472,28 +22507,242 @@
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 317,
+     "line": 407,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:660"
+   ],
    "first_commit": "8facef7e16",
    "first_date": "2026-12-11",
    "since": null,
    "last_commit": "d8b88499d1",
    "last_date": "2026-12-11",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use 256 slots for expert grouping on Apple10 or with autotune on GPUs with at least 16 cores. Set to 0 for 64 slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 455,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:713"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in 256-slot Metal GPU expert deduplication table (0/unset=64 slots, 1=256 slots).",
+   "note": "Apple10 Metal 4 dense prefill. Use row or 1 for per-row INT8, k256 for 256-value blocks, or 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_FORCE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 460,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:728"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Bypass the Apple10 check for dense INT8 tests. Requires a dense INT8 mode and Metal 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_MAX_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 473,
+     "backend": "metal",
+     "fn": "parse_env_nonneg"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:717"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Maximum input width for dense INT8. Zero removes this extra limit. Row mode still requires K <= 131072.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_MIN_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 472,
+     "backend": "metal",
+     "fn": "parse_env_nonneg"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:195",
+    "docs/MAC.md:735"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Minimum input width for dense INT8 projections. On Apple M5 Ultra, run-qwen4.sh supplies 512 if unset. This does not enable INT8.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_MIN_N",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 471,
+     "backend": "metal",
+     "fn": "parse_env_nonneg"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:195",
+    "docs/MAC.md:734"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Minimum output width for dense INT8 projections. On Apple M5 Ultra, run-qwen4.sh supplies 256 if unset. This does not enable INT8.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_I8_XCACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 519,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:719"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Reuse the INT8 activation and its scales within one SameX epoch when dense INT8 is enabled.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22593,6 +22842,111 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Metal UMA zero-blit DFlash2 draft/verify handoff skipping explicit host-device copies (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DQ_CACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 208,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:692"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Reuse dequantized weights across packs in one layer under optimized Metal autotuning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DQ_CACHE_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 217,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:694"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Permit INT8_ROW and INT8_K256 cache entries. Independent of the computation mode.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DQ_CACHE_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:693"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "metal/poly",
+   "note": "Layer cache limit in MiB. Defaults to 64, 96 or 128 according to RAM. Zero disables caching.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23171,6 +23525,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GEMM64",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 570,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:663"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Select dense GEMM tiles for compatible Apple10 layouts. Follows MoE MPP or MPP verification.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GEMM_64",
    "backends": [
     "metal"
@@ -23200,6 +23589,41 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Use 64-K tiled Metal poly_mm GEMM path on Apple9/Apple10 (=0 disables, =1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GEMM_AUTO_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 197,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:663"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Choose Apple10 dense GEMM tiles by GPU core count and matrix size. Follows STRATA_METAL_PREFILL_FUSE.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23598,13 +24022,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 587,
+     "line": 760,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23614,16 +24038,53 @@
    "doc_mentions": [
     "docs/M4_QUICK_BENCH.md:47",
     "docs/M4_QUICK_BENCH.md:48",
-    "docs/MAC.md:193"
+    "docs/MAC.md:193",
+    "docs/MAC.md:193",
+    "docs/MAC.md:665"
    ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
    "since": null,
    "last_commit": "efea852afe",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal k1/k1g/gu_swiglu_q8 MoE kernels for IQ3_S and IQ2_XXS (off by default, =1 enables).",
+   "note": "Enable single-row IQ3_S and IQ2_XXS expert kernels with autotune. Set to 0 to disable this path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_IQ3_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 394,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:666"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Enable Apple10 matrix kernels for IQ3_XXS and IQ3_S with autotune.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24292,6 +24753,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MM_16X32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 211,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:662"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use a 16 by 32 tile for short non-indexed products. Follows STRATA_METAL_PREFILL_FUSE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MM_INDEXED",
    "backends": [
     "metal"
@@ -24430,19 +24926,89 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_MOE_MPP",
+   "name": "STRATA_METAL_MOE_AGG",
    "backends": [
     "metal"
    ],
    "reads": [
     {
-     "file": "engine/metal/src/poly/repack.cpp",
-     "line": 108,
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8546,
      "backend": "metal",
-     "fn": "env_is_one"
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:684"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Group prompt tokens across packs by expert under optimized Metal autotuning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_AGG_WINDOW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8557,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "8192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:687"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "metal/poly",
+   "note": "Maximum grouped tokens. Auto selects 16384 at 64 GiB and above, otherwise 8192.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_DQ_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8554,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -24450,15 +25016,269 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:196",
+    "docs/MAC.md:708"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Override online selection of per-expert dequantization. Zero disables it. Positive values have a floor of 128. On Apple M5 Ultra, run-qwen4.sh supplies 640 if unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 35,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:722"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Apple10 Metal 4 batched experts with --moe-agg. Use row for all projections, gu for gate and up only, k256 for block-scaled down, or 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8_FORCE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 65,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:728"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Bypass the Apple10 check for batched INT8 expert tests. Requires an MoE INT8 mode and Metal 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 51,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "128",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:726"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Minimum rows per expert for batched INT8. Zero disables splitting and positive values below 64 count as 64.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 554,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    },
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 101,
+     "backend": "metal",
+     "fn": "env_is_one"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:697"
+   ],
    "first_commit": "d8b88499d1",
    "first_date": "2026-12-11",
    "since": null,
    "last_commit": "d8b88499d1",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal MoE MPP path guard checked by STRATA_METAL_PLANAR_Q8 mutual-exclusion validation (off by default).",
+   "note": "Prefer GPU-planned MoE prefill on optimized Apple10 with autotuning and a successful layout probe.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_MPP_COMBINE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 582,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:700"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Combine expert results using coalesced output from the threadgroup MPP kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_MPP_TG",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 35,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:699"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use threadgroup staging in MPP MoE prefill. Zero selects the gu6 and down6 kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MPP_MOE_MIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 50,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:701"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "metal/poly",
+   "note": "Minimum rows for MoE verification with MPP, from 4 to 64.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24469,21 +25289,29 @@
    ],
    "reads": [
     {
+     "file": "engine/metal/src/poly/moe_mpp.cpp",
+     "line": 591,
+     "backend": "metal",
+     "fn": "env_flag_default0"
+    },
+    {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 107,
+     "line": 100,
      "backend": "metal",
      "fn": "env_is_one"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:700"
+   ],
    "first_commit": "d8b88499d1",
    "first_date": "2026-12-11",
    "since": null,
@@ -24491,7 +25319,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal MPP verify path guard checked by STRATA_METAL_PLANAR_Q8 mutual-exclusion validation (off by default).",
+   "note": "Enable direct dequantization with MPP for supported verification and dense products.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24724,6 +25552,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MULR16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 678,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:667"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "On Apple10 with optimized dispatch, autotune selects 1 for large Q8_0 and Q6_K matrices. Use 0 for eight rows or all for every supported shape.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MUL_AT",
    "backends": [
     "metal"
@@ -24731,28 +25594,30 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8433,
+     "line": 8448,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:659"
+   ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
    "since": null,
    "last_commit": "efea852afe",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal Mmq::mul_at cached-expert tile collapse across non-contiguous expert slots (off by default, =1 enables).",
+   "note": "Group cached experts across non-contiguous slots by byte offset. Enabled with Metal optimization and autotune.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25064,6 +25929,41 @@
    "status": "default",
    "owner": "metal/engine",
    "note": "[auto] tunable with a built-in default big ? 0 : 1 (metal/src/engine/stream.cpp:162)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PREFILL_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 267,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:662"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Set the default for GEMM_AUTO_TILE and MM_16X32. Follows autotune.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25566,6 +26466,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_Q8_KS4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 400,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:666"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use four SIMD groups to split the input for eligible Apple10 Q8_0 products. Enabled with Metal optimization and autotune.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_MPP",
    "backends": [
     "metal"
@@ -25739,6 +26674,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SERVE_WARMUP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 231,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 242,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:656"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Warm one-token graphs before serving. Follows autotune. Set to 0 to skip warmup.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SKIP",
    "backends": [
     "metal"
@@ -25772,6 +26748,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SMALL_N_MMVQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10988,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:669"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use vector kernels during small Apple10 batch steps. Autotune or 1 selects 4096 outputs. Set 0 to disable or supply a limit of 256 to 16384.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SME_LONG",
    "backends": [
     "metal"
@@ -25779,20 +26790,22 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15688,
+     "line": 16138,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:703"
+   ],
    "first_commit": "a4fc612c98",
    "first_date": "2026-12-10",
    "since": null,
@@ -25800,7 +26813,7 @@
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in long-prefill M4+ (FEAT_SME) cold-only auto-SME offload in strata-poly (n >= 64, including ahead; excludes VRAM-hot and L.ahead experts, caps disk-only reads). Default off.",
+   "note": "Allow automatic CPU SME2 offload of cold experts on long Metal prompts.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25879,6 +26892,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STAGE_FIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8541,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:682"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Size the balanced Metal staging buffer for uncached trunk experts. A positive --stage-mib wins.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STAGE_RING",
    "backends": [
     "metal"
@@ -25886,28 +26934,30 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8431,
+     "line": 8518,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:704"
+   ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
    "since": null,
    "last_commit": "efea852afe",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal UMA ping-pong expert staging ring (off by default, =1 enables).",
+   "note": "Use both staging halves with Metal optimization. On Metal, --stage-ring 0|1 takes priority over this setting (0/1, off/on, false/true), then STRATA_POLY_STAGE_RING, then --metal-optimize.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26103,6 +27153,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STEP_MOE_CARD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 18714,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:671"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Set to 1 to dispatch 32-row steps to the GPU with all experts cached, at most eight experts per token and sufficient scratch space.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STREAM",
    "backends": [
     "metal"
@@ -26243,6 +27328,53 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in adaptive follow() expert swap burst throttling by available host RAM (--swap-adaptive). Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TEST_GPU_CORES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 160,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 241,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 296,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:673"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Override the detected GPU core count for tests. Positive integers are capped at 512.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26503,6 +27635,41 @@
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ZERO_COPY_RES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8348,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:657"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Use mapped pinned residual rows for layer-by-layer reads when Metal optimization and autotune are enabled. Fall back to copies if mapping fails.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40758,13 +41925,20 @@
   {
    "name": "STRATA_POLY_MTP_WINDOW",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5134,
+     "line": 5609,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5609,
+     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -40776,7 +41950,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:196"
+   ],
    "first_commit": "8f103f7c7e",
    "first_date": "2026-12-09",
    "since": null,
@@ -40784,7 +41960,7 @@
    "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "poly",
-   "note": "MTP draft window size override 1..--window (same as --mtp-window; default 8 on Qwen4 when --window>=8 else 4; 4 rolls back to legacy window; engine/src/poly/main.cpp)",
+   "note": "MTP draft window from 1 to --window. Qwen4 defaults to 8 when --window is at least 8, otherwise 4. On Apple M5 Ultra, run-qwen4.sh supplies 4 if unset. An explicit --mtp-window takes priority.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41473,6 +42649,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SME_DISK_CAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16139,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:704"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "metal/poly",
+   "note": "Maximum disk-only experts per layer in automatic SME selection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SME_FP32",
    "backends": [
     "metal"
@@ -41502,6 +42713,41 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Force FP32 cblas_sgemm fallback instead of Accelerate BNNS FP16->FP32 SME2 matmul during opt-in SME prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_MAX_REQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16139,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:705"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "metal/poly",
+   "note": "Maximum request length for short-prompt automatic SME selection. Zero removes the limit.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41791,12 +43037,19 @@
   {
    "name": "STRATA_POLY_STAGE_RING",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8332,
+     "line": 8522,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8531,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41811,6 +43064,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1465",
+    "docs/MAC.md:705",
     "docs/models/inkling.md:426"
    ],
    "first_commit": "5bddf3729e",
@@ -41820,7 +43074,7 @@
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "poly",
-   "note": "1 splits the prompt staging buffer into two halves (--stage-ring 1) to overlap expert copies with compute; off by default",
+   "note": "Split the prompt staging buffer into two halves to overlap expert copies with computation. Metal uses this setting only when --stage-ring and STRATA_METAL_STAGE_RING are unset. By default it follows Metal optimization.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42309,7 +43563,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42344,7 +43598,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },

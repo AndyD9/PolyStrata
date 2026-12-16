@@ -6779,7 +6779,9 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     } else {
         // Inside a whole-pass recording OR Metal prompt prefill (n >= kStageRows), defer the FFN residual write into
         // the next layer's hc_attn gr_read_after_write (eliminating q4_gr_write + 1 full r_ round-trip per layer).
-        const bool can_defer = !loop_on() && (whole_rec_ || (n >= kStageRows && !rows_of_ && !in_step_)) &&
+        // A layer-major read reuses fo_ and gr_inj_ffn_ for the next pack before advancing a layer.
+        const bool can_defer = !layer_major_read_ && !loop_on() &&
+                               (whole_rec_ || (n >= kStageRows && !rows_of_ && !in_step_)) &&
                                !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ &&
                                !blocks_[(size_t) (il + 1)].has_ple &&
                                !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&

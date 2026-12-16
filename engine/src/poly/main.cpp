@@ -17,6 +17,7 @@
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
+#include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -3453,6 +3454,9 @@ int serve(Session& ss) {
     if (!ss.conv_cache_dir.empty()) load_conv_cache_dir(ss);
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
+#if defined(STRATA_GPU_METAL)
+    engine.warmup_serve_graphs();
+#endif
     const bool extra_conv_info =
         engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     const int total_experts = engine.total_experts();
@@ -3461,7 +3465,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3471,7 +3475,7 @@ int serve(Session& ss) {
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
-                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0);
+                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -5879,11 +5883,16 @@ void usage() {
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
                  "                         than a layer's experts take); with less, more of them are copied after the\n"
                  "                         layer has routed\n"
+                 "  --stage-fit            fit cold trunk experts in the Metal balanced staging buffer. A positive\n"
+                 "                         --stage-mib overrides this. Use --no-stage-fit to disable it.\n"
+                 "  --moe-agg              group prompt batches by expert on Metal. Use --no-moe-agg to disable it.\n"
+                 "                         Both default on with Metal optimization and autotuning.\n"
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
-                 "                         each round copied while the one before it is multiplied (default 0; also\n"
-                 "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
+                 "                         each round copied while the one before it is multiplied. On Metal the CLI\n"
+                 "                         overrides STRATA_METAL_STAGE_RING, then STRATA_POLY_STAGE_RING, then\n"
+                 "                         --metal-optimize. Other backends require --stage-ahead.\n"
                  "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
                  "                         to two layers' experts, and the next layer's are copied while a layer is\n"
                  "                         multiplied; without it, a read's layer copies the next layer's experts\n"
@@ -5906,7 +5915,8 @@ void usage() {
                  "  --conversation-cache-slots N        parked conversations at most (default 4)\n"
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
-                 "                         2560)\n"
+                 "                         2560 MiB, or 1/16 of RAM with a 512 MiB minimum on Apple Silicon\n"
+                 "                         Macs with less than 32 GiB of unified memory)\n"
                  "  --conversation-cache-disk-dir DIR   opt-in directory for non-blocking async 4096-cell disk-tier\n"
                  "                         conversation parking (default off; also STRATA_POLY_CONV_DISK_DIR)\n"
                  "  --conversation-cache-dir DIR --serve: disk spill directory for evicted parked conversations\n"
@@ -6198,6 +6208,10 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+#if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
+    // Set the default before option parsing so an explicit floor, including zero, always wins.
+    cache.min_free_mib = strata::poly::poly_default_conversation_min_free_mib(Engine::metal_system_ram_bytes(), true);
+#endif
     Sampling s;
     bool want_serve = false;
     bool want_grammar = true;
@@ -6723,8 +6737,15 @@ int main(int argc, char** argv) {
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
+        else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
+        else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }
+        else if (a == "--moe-agg") { o.moe_agg = true; o.moe_agg_explicit = true; }
+        else if (a == "--no-moe-agg") { o.moe_agg = false; o.moe_agg_explicit = true; }
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
+        else if (a == "--stage-ring") {
+            o.stage_ring = std::atoi(val()) != 0;
+            o.stage_ring_explicit = true;
+        }
         else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());

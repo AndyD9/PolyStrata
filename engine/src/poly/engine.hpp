@@ -18,6 +18,9 @@
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/online_tune.hpp"
+#endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
 #endif
@@ -130,6 +133,13 @@ struct Options {
     int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
                                   ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
                                   ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
+    bool stage_fit = false;           ///< Metal whole-layer stage auto-fit (default ON on Metal with metal_optimize &
+                                      ///< autotune; --stage-fit / --no-stage-fit / STRATA_METAL_STAGE_FIT; explicit
+                                      ///< --stage-mib N always overrides)
+    bool stage_fit_explicit = false;  ///< true when --stage-fit or --no-stage-fit was explicitly passed on the CLI
+    bool moe_agg = false;             ///< Metal whole-layer token-aggregated streaming MoE (default ON on Metal with
+                                      ///< metal_optimize & autotune; --moe-agg / --no-moe-agg / STRATA_METAL_MOE_AGG)
+    bool moe_agg_explicit = false;    ///< true when --moe-agg or --no-moe-agg was explicitly passed on the CLI
     int stage_read_mib = -1;      ///< a read of several calls: the staging buffer grows to this, at most what a
                                   ///< layer's experts take, with VRAM the expert cache lends it until the read is
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
@@ -138,7 +148,8 @@ struct Options {
     bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
-                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
+                                  ///< (on with Metal optimization, --stage-ring 0|1 overrides both environment settings)
+    bool stage_ring_explicit = false; ///< distinguish --stage-ring 0 from the automatic Metal default
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
@@ -395,7 +406,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 29;
+constexpr uint32_t kPolyEngineAbiRev = 32;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -591,6 +602,30 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read();
+    bool stage_fit() const {
+#if defined(STRATA_GPU_METAL)
+        return opt_.metal_balanced && opt_.stage_fit && opt_.stage_mib <= 0;
+#else
+        return false;
+#endif
+    }
+    bool moe_agg() const {
+#if defined(STRATA_GPU_METAL)
+        return opt_.moe_agg;
+#else
+        return false;
+#endif
+    }
+    static size_t metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
+                                        size_t min_bytes, size_t cap_bytes) noexcept;
+    static size_t metal_ring_half_bytes(size_t stage_bytes) noexcept;
+    static int metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept;
+#if defined(STRATA_GPU_METAL)
+    static uint64_t metal_system_ram_bytes();
+    static bool parse_metal_bool_env(const char* raw, const char* name);
+    static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
+    static int parse_metal_moe_agg_window_env(const char* raw);
+#endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
     virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
@@ -748,6 +783,10 @@ public:
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
     /// is given back.
     void trim();
+#if defined(STRATA_GPU_METAL)
+    /// Prime one-token serve graphs before accepting requests.
+    void warmup_serve_graphs();
+#endif
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
@@ -1086,6 +1125,11 @@ protected:
     /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
     /// layers keep rows of their own between them, or do not run in order.
     virtual bool reads_by_layer() const { return true; }
+    /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
+    virtual bool supports_moe_agg() const { return false; }
+    /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
+    virtual int agg_tail_state_floats() const { return 0; }
+    virtual float* agg_tail_state_ptr() { return nullptr; }
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -1480,21 +1524,32 @@ protected:
     struct SameX {
         Engine& e;
         explicit SameX(Engine& en) : e(en) {
-            if (e.same_x_++ == 0) e.held_x_ = nullptr;
+            if (e.same_x_++ == 0) e.drop_held_x();
         }
         ~SameX() {
-            if (--e.same_x_ == 0) e.held_x_ = nullptr;
+            if (--e.same_x_ == 0) e.drop_held_x();
         }
         SameX(const SameX&) = delete;
         SameX& operator=(const SameX&) = delete;
     };
     static bool quantize_once();
+#if defined(STRATA_GPU_METAL)
+    uint64_t held_x_epoch() noexcept;
+    void invalidate_held_x_epoch() noexcept;
+#endif
+    void drop_held_x() noexcept {
+        held_x_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+        if (held_x_epoch_) invalidate_held_x_epoch();
+#endif
+    }
     /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type) {
         if (same_x_ == 0) return;
+        drop_held_x();
         held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
     }
-    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -1537,10 +1592,10 @@ protected:
     bool moe_card_ring(Layer& L, int il, int n, bool defer_active = false, bool defer_cur = false);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false, bool pre_rung = false);
-    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, partial-cache prompt calls of 17..31 tokens
-    /// exceed kMetalBellMaxRows (16) and bypass the GPU doorbell, so routing them through moe_rows() avoids the
-    /// pure-CPU Engine::moe() cliff while keeping all_cached(), decode windows, batch step(), and block passes at
-    /// kStageRows (32).
+    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, non-step/window/block prompts above
+    /// kMetalBellMaxRows (16) when partial-cache — or above max(1, card_rows() / n_used_) when all_cached() and
+    /// metal_autotune_enabled() — enter moe_rows() directly instead of falling through to host-synced Engine::moe(),
+    /// while keeping decode windows, batch step(), and block passes at kStageRows (32).
     int moe_stage_min_rows() const;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
@@ -1576,10 +1631,14 @@ protected:
     void ring_stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, unsigned slot);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
+    bool stage_ring_enabled() const noexcept { return opt_.stage_ring || metal_stage_ring_; }
     bool ring_plan(int* half);
+    bool ring_plan_for(const Layer& L, int* half);
     void drop_ring_next();
     void reset_call_state();
 #if defined(STRATA_GPU_METAL)
+    static int parse_metal_moe_dq_min_rows_env(const char* raw);
+    void fit_metal_stage();
     struct MetalStageJob {
         const Layer* L = nullptr;
         int il = -1;
@@ -1604,6 +1663,13 @@ protected:
     void metal_stage_drain();
     void metal_stage_clear_halves();
     void metal_stage_stop();
+    static constexpr int kMaxAggWindow = 8192;
+    int agg_max_window() const noexcept { return metal_moe_agg_window_; }
+    void ensure_agg_buffers(int win_rows, int tail_floats);
+    void ensure_agg_cpu_buffer(int win_rows);
+    void free_agg_buffers() noexcept;
+    size_t agg_buffers_bytes() const noexcept;
+    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il);
 #endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
@@ -1758,7 +1824,6 @@ protected:
     size_t metal_external_reserve_bytes() const noexcept;
 #if defined(STRATA_GPU_METAL)
     using MetalVmStats = MetalVmSample;
-    static uint64_t metal_system_ram_bytes();
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
         std::optional<uint64_t> file_backed_avail,
         uint64_t total_ram,
@@ -1859,11 +1924,15 @@ protected:
         float share = 0.25f;
         int min_rows = 24;
         bool fp32 = false;
+        int disk_exp_cap = 16;
+        int max_req_tokens = 1024;
     };
     static bool metal_cpu_has_sme();
     static SmePrefillEnv parse_sme_prefill_env(const char* en, bool has_sme,
                                                const char* sh, const char* mr, const char* f32,
-                                               const char* lng = nullptr);
+                                               const char* lng = nullptr,
+                                               const char* disk_cap = nullptr,
+                                               const char* max_req = nullptr);
     static SmePrefillEnv read_sme_prefill_env();
     bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
                                   int gu_type, int u_type, int d_type) const noexcept;
@@ -2305,6 +2374,9 @@ protected:
     const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
+#if defined(STRATA_GPU_METAL)
+    uint64_t held_x_epoch_ = 0;  ///< Unique while mqx_ holds the same activation across dense INT8 projections.
+#endif
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
@@ -2424,7 +2496,7 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
-    bool metal_stage_ring_ = false;               ///< opt-in Metal UMA ping-pong staging ring (STRATA_METAL_STAGE_RING=1)
+    bool metal_stage_ring_ = false;               ///< Metal UMA ping-pong staging ring (defaults on with Metal optimization)
 #if defined(STRATA_GPU_METAL)
     // Metal async double-buffered stage_ worker state (uses stagers_, never workers_).
     std::mutex mstage_mu_;
@@ -2440,6 +2512,48 @@ protected:
     bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
     std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: scratch sort order for metal_stage_copy()
+    bool metal_dq_cache_used_ = false;
+    bool layer_major_read_ = false;               ///< residuals must be written before the next pack reuses scratch
+    bool agg_layer_head_ = false;                 ///< Phase A routes even a short tail into the window's tables
+    int metal_moe_dq_min_rows_ = 0;               ///< opt-in STRATA_METAL_MOE_DQ_MIN_ROWS (>= 0, default 0 = off)
+    bool metal_moe_dq_explicit_ = false;          ///< true when STRATA_METAL_MOE_DQ_MIN_ROWS was explicitly set in env
+    metal_detail::OnlineTwoWayBandit moe_dq_bandit_;   ///< in-situ EMA bandit for MOE_DQ vs poly_mm on >=16c all-cached
+#if defined(STRATA_HAS_METAL_SME)
+    metal_detail::OnlineTwoWayBandit sme_share_bandit_; ///< in-situ EMA bandit for SME_SHARE (0.0 vs 0.30) under SME_LONG
+#endif
+    int metal_moe_agg_window_ = kMaxAggWindow;    ///< opt-in STRATA_METAL_MOE_AGG_WINDOW (default 8192; auto or 4096..32768 step 1024)
+    size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
+    // Whole-layer token-aggregated streaming MoE buffers (--moe-agg / STRATA_METAL_MOE_AGG=1), lazily allocated.
+    int agg_rows_ = 0;
+    size_t agg_tab_bytes_ = 0;
+    int agg_tail_floats_ = 0;
+    uint8_t* agg_h_xq_ = nullptr;
+    uint8_t* agg_d_xq_ = nullptr;
+    float* agg_fo_ = nullptr;
+    float* agg_tail_ = nullptr;
+    float* agg_h_rl_ = nullptr;
+    float* agg_d_rl_ = nullptr;
+    uint8_t* agg_h_tab_ = nullptr;
+    uint8_t* agg_d_tab_ = nullptr;
+    int agg_cpu_rows_ = 0;
+    float* agg_h_cpu_ = nullptr;
+    float* agg_d_cpu_ = nullptr;
+    std::vector<int32_t> agg_ids_;
+    std::vector<float> agg_wts_;
+    std::vector<uint32_t> agg_tok_mark_;
+    std::vector<int32_t> agg_tok_pos_;
+    uint32_t agg_tok_epoch_ = 0;
+    std::vector<int32_t> agg_row_tok_;
+    std::vector<float> agg_row_w_;
+    std::vector<int32_t> agg_exp_off_;
+    std::vector<int32_t> agg_exp_cnt_;
+    std::vector<int32_t> agg_csr_tok_;
+    std::vector<int32_t> agg_csr_cnt_;
+    std::vector<int32_t> agg_csr_cur_;
+    std::vector<int32_t> agg_sub_ex_;
+    std::vector<int32_t> agg_sub_off_;
+    std::vector<int32_t> agg_sub_len_;
+    std::vector<int64_t> agg_sub_at_;
 #endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1
@@ -2515,7 +2629,13 @@ protected:
     // turns it off).  The int8 products only, whose rows do not depend on the launch: the same numbers in fewer
     // launches.
     bool expert_tiles_ = false;
-    bool metal_mul_at_ = false;                   ///< opt-in Metal Mmq::mul_at() cached-expert tile collapse (STRATA_METAL_MUL_AT=1)
+    bool metal_mul_at_ = false;   ///< collapse non-contiguous cached slots into one launch per class
+#if defined(STRATA_GPU_METAL)
+    bool metal_zero_copy_res_ = false;
+    size_t q8_bytes_ = 0;
+    bool metal_step_moe_card() const;
+    void pool_drain();
+#endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
     std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
     std::vector<uint8_t> sent_;

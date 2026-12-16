@@ -21,6 +21,12 @@
 #include <thread>
 #include <unordered_map>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::DiskPrefixLoad;
@@ -38,6 +44,20 @@ void check(bool ok, const char* what) {
 }
 
 uint64_t mix(uint64_t h, int32_t t) { return (h ^ (uint64_t) (uint32_t) t) * 0x9E3779B97F4A7C15ull + 0x7F4A7C15ull; }
+
+std::filesystem::path unique_test_temp_dir(const char* prefix) {
+    static std::atomic<uint64_t> seq{0};
+#ifdef _WIN32
+    const unsigned long long pid = static_cast<unsigned long long>(_getpid());
+#else
+    const unsigned long long pid = static_cast<unsigned long long>(getpid());
+#endif
+    const unsigned long long tick =
+        static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const unsigned long long n = ++seq;
+    return std::filesystem::temp_directory_path() /
+           (std::string(prefix) + "_" + std::to_string(pid) + "_" + std::to_string(tick) + "_" + std::to_string(n));
+}
 
 // The recurrent state is a hash of the tokens read.  A token leaves two rows, as the real engine's layers do: the
 // hash after it, and the token.
@@ -1659,7 +1679,7 @@ void conv_disk_spill_and_restore_cases() {
     };
     using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_conv_disk_spill_test";
+    const fs::path tmp = unique_test_temp_dir("strata_conv_disk_spill_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -3060,7 +3080,7 @@ void async_shared_prefix_disk_writer() {
     };
     using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_async_prefix_writer_test";
+    const fs::path tmp = unique_test_temp_dir("strata_async_prefix_writer_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -3915,7 +3935,7 @@ void flush_to_disk_and_bound_batch_slot_cases() {
     };
     using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_conv_flush_test";
+    const fs::path tmp = unique_test_temp_dir("strata_conv_flush_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -4110,7 +4130,7 @@ void flush_to_disk_and_bound_batch_slot_cases() {
 #if STRATA_POLY_HAVE_DISK_STORE
 static void flush_to_disk_store_and_bound_batch_slot_cases() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "poly_flush_disk_store_test";
+    const fs::path tmp = unique_test_temp_dir("poly_flush_disk_store_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -4265,7 +4285,7 @@ static void flush_to_disk_store_review_regressions() {
         }
     };
 
-    const fs::path base = fs::temp_directory_path() / "poly_flush_review_regressions";
+    const fs::path base = unique_test_temp_dir("poly_flush_review_regressions");
     std::error_code ec;
     fs::remove_all(base, ec);
 
