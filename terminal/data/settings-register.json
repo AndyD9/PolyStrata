@@ -281,8 +281,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1401",
-    "docs/DETAILS.md:1930",
+    "docs/DETAILS.md:1413",
+    "docs/DETAILS.md:1942",
     "docs/bench-results/2026-10-11-rtx-5090-callback-affinity/README.md:46"
    ],
    "first_commit": "4058aa782b",
@@ -415,7 +415,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1450"
+    "docs/DETAILS.md:1462"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -456,7 +456,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1450"
+    "docs/DETAILS.md:1462"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -497,7 +497,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1450"
+    "docs/DETAILS.md:1462"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -532,7 +532,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1450"
+    "docs/DETAILS.md:1462"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -574,7 +574,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1634"
+    "docs/DETAILS.md:1646"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -635,12 +635,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1448",
-    "docs/DETAILS.md:1449",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1679",
-    "docs/DETAILS.md:1683",
-    "docs/DETAILS.md:1975",
+    "docs/DETAILS.md:1460",
+    "docs/DETAILS.md:1461",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1691",
+    "docs/DETAILS.md:1695",
+    "docs/DETAILS.md:1987",
     "docs/OLDER_GPUS.md:165",
     "docs/bench-results/2026-10-05-community-e5-2673v3-rtx-4060ti/README.md:56",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:40"
@@ -692,11 +692,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1448",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1679",
-    "docs/DETAILS.md:1683",
-    "docs/DETAILS.md:1684",
+    "docs/DETAILS.md:1460",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1691",
+    "docs/DETAILS.md:1695",
+    "docs/DETAILS.md:1696",
     "docs/OLDER_GPUS.md:165",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:113",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:104",
@@ -749,11 +749,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1448",
-    "docs/DETAILS.md:1450",
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1683",
-    "docs/DETAILS.md:1976",
+    "docs/DETAILS.md:1460",
+    "docs/DETAILS.md:1462",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1695",
+    "docs/DETAILS.md:1988",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:275"
    ],
@@ -895,7 +895,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1402"
+    "docs/DETAILS.md:1414"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1004,7 +1004,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1034"
+    "docs/DETAILS.md:1046"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1039,7 +1039,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1012"
+    "docs/DETAILS.md:1024"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1207,7 +1207,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:354",
-    "docs/DETAILS.md:1922",
+    "docs/DETAILS.md:1934",
     "docs/bench-results/2026-10-03-community-2x-mi50/README.md:52",
     "docs/bench-results/2026-10-03-community-2x-mi50/README.md:69"
    ],
@@ -1341,7 +1341,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1011"
+    "docs/DETAILS.md:1023"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1475,7 +1475,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1877"
+    "docs/DETAILS.md:1889"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1550,7 +1550,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:73",
     "docs/NVIDIA_V100.md:133"
@@ -1634,11 +1634,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1486",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1680",
-    "docs/DETAILS.md:1681",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1498",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1692",
+    "docs/DETAILS.md:1693",
+    "docs/DETAILS.md:1978",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:118"
    ],
@@ -1917,9 +1917,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:653",
-    "docs/INTEL.md:753",
-    "docs/INTEL.md:754"
+    "docs/INTEL.md:680",
+    "docs/INTEL.md:780",
+    "docs/INTEL.md:781"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1954,7 +1954,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533"
+    "docs/DETAILS.md:1545"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2008,7 +2008,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8762,
+     "line": 9170,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2022,7 +2022,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:637"
+    "docs/MAC.md:654"
    ],
    "first_commit": "b7dd50454a",
    "first_date": "2026-12-10",
@@ -2063,7 +2063,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1630"
+    "docs/DETAILS.md:1642"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2098,7 +2098,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1635",
+    "docs/DETAILS.md:1647",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341"
    ],
    "first_commit": "4058aa782b",
@@ -2128,13 +2128,13 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 793,
+     "line": 792,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
-     "line": 521,
+     "line": 750,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2173,11 +2173,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1490",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1679",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1502",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1691",
+    "docs/DETAILS.md:1978",
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:165"
@@ -2196,12 +2196,19 @@
   {
    "name": "STRATA_BASINKV_TEST_LOSE_BLOCK",
    "backends": [
+    "cuda-hip",
     "metal"
    ],
    "reads": [
     {
+     "file": "engine/src/poly/basinkv.cu",
+     "line": 7937,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/poly/basinkv.cpp",
-     "line": 4024,
+     "line": 4244,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2625,7 +2632,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5150,
+     "line": 6259,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2752,7 +2759,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5167,
+     "line": 6284,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2785,7 +2792,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5176,
+     "line": 6293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3314,7 +3321,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1537",
+    "docs/DETAILS.md:1549",
     "docs/NVIDIA_V100.md:41",
     "docs/OLDER_GPUS.md:27",
     "docs/OLDER_GPUS.md:143",
@@ -3409,7 +3416,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8801,
+     "line": 9209,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3627,10 +3634,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2042",
-    "docs/DETAILS.md:2048",
-    "docs/DETAILS.md:2049",
-    "docs/DETAILS.md:2056"
+    "docs/DETAILS.md:2054",
+    "docs/DETAILS.md:2060",
+    "docs/DETAILS.md:2061",
+    "docs/DETAILS.md:2068"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3665,9 +3672,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2042",
-    "docs/DETAILS.md:2051",
-    "docs/DETAILS.md:2052"
+    "docs/DETAILS.md:2054",
+    "docs/DETAILS.md:2063",
+    "docs/DETAILS.md:2064"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3735,7 +3742,7 @@
    "doc_mentions": [
     "docs/BATCHING.md:199",
     "docs/BATCHING.md:200",
-    "docs/DETAILS.md:2051"
+    "docs/DETAILS.md:2063"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3777,7 +3784,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2051"
+    "docs/DETAILS.md:2063"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3915,7 +3922,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2049"
+    "docs/DETAILS.md:2061"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3938,7 +3945,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14743,
+     "line": 15499,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4027,7 +4034,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9108,
+     "line": 9521,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4303,7 +4310,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:217",
-    "docs/INTEL.md:642"
+    "docs/INTEL.md:669"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4357,7 +4364,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8965,
+     "line": 9376,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4822,10 +4829,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1459",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1885",
+    "docs/DETAILS.md:1471",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1897",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -5319,7 +5326,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:635",
-    "docs/INTEL.md:659",
+    "docs/INTEL.md:686",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -5608,18 +5615,18 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 10176
+     "line": 10256
     }
    ],
    "doc_mentions": [
     "docs/AMD_HIP.md:656",
     "docs/BATCHING.md:544",
     "docs/BATCHING.md:546",
-    "docs/DETAILS.md:1394",
-    "docs/DETAILS.md:1473",
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1694",
-    "docs/DETAILS.md:1709",
+    "docs/DETAILS.md:1406",
+    "docs/DETAILS.md:1485",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1706",
+    "docs/DETAILS.md:1721",
     "docs/DGX_SPARK_LINUX.md:103",
     "docs/DGX_SPARK_LINUX.md:121",
     "docs/MMVQ_IL_TABLE.md:18",
@@ -5729,7 +5736,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5777,
+     "line": 6936,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5809,7 +5816,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/COMMUNITY_BENCHMARKS.md:255",
+    "docs/COMMUNITY_BENCHMARKS.md:256",
     "docs/OLDER_GPUS.md:25",
     "docs/OLDER_GPUS.md:155",
     "docs/OLDER_GPUS.md:269",
@@ -5938,7 +5945,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:281",
-    "docs/DETAILS.md:1477",
+    "docs/DETAILS.md:1489",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:24",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:26"
    ],
@@ -6033,7 +6040,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2082"
+    "docs/DETAILS.md:2094"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6068,11 +6075,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1498",
-    "docs/DETAILS.md:1499",
-    "docs/DETAILS.md:1686",
-    "docs/DETAILS.md:1966",
-    "docs/DETAILS.md:2069",
+    "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1698",
+    "docs/DETAILS.md:1978",
+    "docs/DETAILS.md:2081",
     "docs/OLDER_GPUS.md:153",
     "docs/OLDER_GPUS.md:266",
     "docs/release-notes-0.2.7.md:23",
@@ -6462,7 +6469,8 @@
   {
    "name": "STRATA_DF2_GEMM",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -6473,8 +6481,14 @@
     },
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4399,
+     "line": 4526,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2100,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -7334,7 +7348,8 @@
   {
    "name": "STRATA_DFLASH_WMMA",
    "backends": [
-    "hip"
+    "hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -7345,8 +7360,14 @@
     },
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4383,
+     "line": 4510,
      "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2074,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -7701,7 +7722,7 @@
    "doc_mentions": [
     "docs/BATCHED_DMA.md:3",
     "docs/BATCHED_DMA.md:9",
-    "docs/DETAILS.md:1448"
+    "docs/DETAILS.md:1460"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -7870,7 +7891,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5193,
+     "line": 6310,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -8544,7 +8565,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2082"
+    "docs/DETAILS.md:2094"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -8579,8 +8600,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1457",
-    "docs/DETAILS.md:1979"
+    "docs/DETAILS.md:1469",
+    "docs/DETAILS.md:1991"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -8758,9 +8779,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:364",
-    "docs/DETAILS.md:1588",
-    "docs/DETAILS.md:1686",
-    "docs/DETAILS.md:1932",
+    "docs/DETAILS.md:1600",
+    "docs/DETAILS.md:1698",
+    "docs/DETAILS.md:1944",
     "docs/EXCHANGE_ROTATION.md:11",
     "docs/EXCHANGE_ROTATION.md:15",
     "docs/EXCHANGE_ROTATION.md:19",
@@ -8810,9 +8831,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1488",
-    "docs/DETAILS.md:1684",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1500",
+    "docs/DETAILS.md:1696",
+    "docs/DETAILS.md:1978",
     "docs/EXPERTDEC.md:1",
     "docs/EXPERTDEC.md:4",
     "docs/EXPERTDEC.md:5",
@@ -9121,7 +9142,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cpu_experts.cpp",
-     "line": 834,
+     "line": 836,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9426,7 +9447,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:655"
+    "docs/INTEL.md:682"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -9748,7 +9769,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2583,
+     "line": 2591,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9763,10 +9784,10 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/COMMUNITY_BENCHMARKS.md:47",
-    "docs/DETAILS.md:1712",
     "docs/DETAILS.md:1724",
-    "docs/DETAILS.md:1725",
-    "docs/DETAILS.md:1751",
+    "docs/DETAILS.md:1736",
+    "docs/DETAILS.md:1737",
+    "docs/DETAILS.md:1763",
     "docs/bench-results/2026-10-28-community-rtx4060-laptop-128k/README.md:60"
    ],
    "first_commit": "eb5ff835a6",
@@ -9794,7 +9815,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2587,
+     "line": 2595,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9812,10 +9833,10 @@
     "docs/AMD_HIP.md:1005",
     "docs/AMD_HIP.md:1084",
     "docs/COMMUNITY_BENCHMARKS.md:47",
-    "docs/DETAILS.md:1737",
-    "docs/DETAILS.md:1746",
-    "docs/DETAILS.md:1747",
-    "docs/DETAILS.md:1748",
+    "docs/DETAILS.md:1749",
+    "docs/DETAILS.md:1758",
+    "docs/DETAILS.md:1759",
+    "docs/DETAILS.md:1760",
     "docs/Q8_KV.md:211",
     "docs/bench-results/2026-10-28-community-rtx4060-laptop-128k/README.md:61"
    ],
@@ -9977,7 +9998,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:356",
-    "docs/DETAILS.md:1931",
+    "docs/DETAILS.md:1943",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:4",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:18",
     "docs/bench-results/2026-10-04-windows-mapped-release/README.md:106",
@@ -10161,7 +10182,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:649"
+    "docs/INTEL.md:676"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10324,7 +10345,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1462"
+    "docs/DETAILS.md:1474"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10411,7 +10432,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1462",
+    "docs/DETAILS.md:1474",
     "docs/INSTALL.md:114"
    ],
    "first_commit": "4058aa782b",
@@ -10433,7 +10454,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8483,
+     "line": 8875,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10453,9 +10474,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:563",
-    "docs/BASINKV.md:156",
+    "docs/BASINKV.md:157",
     "docs/COMMUNITY_BENCHMARKS.md:70",
-    "docs/DETAILS.md:1132",
+    "docs/DETAILS.md:1144",
     "docs/GLM.md:284",
     "docs/Q8_KV.md:199",
     "docs/Q8_KV.md:393",
@@ -10642,8 +10663,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:340",
-    "docs/DETAILS.md:1454",
-    "docs/DETAILS.md:1973",
+    "docs/DETAILS.md:1466",
+    "docs/DETAILS.md:1985",
     "docs/OLDER_GPUS.md:242"
    ],
    "first_commit": "4058aa782b",
@@ -10792,7 +10813,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1679",
+    "docs/DETAILS.md:1691",
     "docs/NVIDIA_V100.md:70",
     "docs/NVIDIA_V100.md:136",
     "docs/OLDER_GPUS.md:166"
@@ -10941,8 +10962,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533",
-    "docs/DETAILS.md:1679",
+    "docs/DETAILS.md:1545",
+    "docs/DETAILS.md:1691",
     "docs/OLDER_GPUS.md:165"
    ],
    "first_commit": "4058aa782b",
@@ -11073,8 +11094,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:316",
     "docs/AMD_HIP.md:326",
-    "docs/DETAILS.md:1453",
-    "docs/DETAILS.md:1972",
+    "docs/DETAILS.md:1465",
+    "docs/DETAILS.md:1984",
     "docs/GDN_CONTRACT.md:66",
     "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/README.md:73"
    ],
@@ -11263,7 +11284,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:568",
+    "docs/INTEL.md:595",
     "docs/RADEON_780M.md:84",
     "docs/STRIX_HALO.md:111"
    ],
@@ -11307,7 +11328,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:568"
+    "docs/INTEL.md:595"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11452,7 +11473,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:732"
+    "docs/INTEL.md:759"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11488,8 +11509,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BACKENDS.md:35",
-    "docs/DETAILS.md:2087",
-    "docs/DETAILS.md:2104",
+    "docs/DETAILS.md:2099",
+    "docs/DETAILS.md:2116",
     "docs/bench-results/2026-10-24-community-rtx3060-polystrata-poly2-poly3/README.md:39",
     "docs/bench-results/2026-12-05-community-rx-6800-xt-qwen4-35b-a3b-ud-iq4-xs/README.md:67",
     "docs/models/qwen4.md:313"
@@ -11901,7 +11922,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:117"
@@ -11958,8 +11979,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2073",
-    "docs/DETAILS.md:2081",
+    "docs/DETAILS.md:2085",
+    "docs/DETAILS.md:2093",
     "docs/GDN_CONTRACT.md:64"
    ],
    "first_commit": "4058aa782b",
@@ -12167,9 +12188,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:271",
-    "docs/INTEL.md:640",
-    "docs/INTEL.md:737",
-    "docs/INTEL.md:751"
+    "docs/INTEL.md:667",
+    "docs/INTEL.md:764",
+    "docs/INTEL.md:778"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12575,7 +12596,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1397"
+    "docs/DETAILS.md:1409"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12653,8 +12674,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1397",
-    "docs/DETAILS.md:1398"
+    "docs/DETAILS.md:1409",
+    "docs/DETAILS.md:1410"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12722,7 +12743,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1399"
+    "docs/DETAILS.md:1411"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12919,7 +12940,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8489,
+     "line": 8881,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12939,7 +12960,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:532",
-    "docs/BASINKV.md:156",
+    "docs/BASINKV.md:157",
     "docs/models/inkling.md:578",
     "docs/models/inkling.md:585",
     "docs/models/qwen4.md:358"
@@ -12963,7 +12984,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8147,
+     "line": 8494,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12996,7 +13017,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8154,
+     "line": 8501,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13029,7 +13050,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8140,
+     "line": 8487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13076,7 +13097,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2066"
+    "docs/DETAILS.md:2078"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13425,10 +13446,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1532",
-    "docs/DETAILS.md:1680",
-    "docs/DETAILS.md:1681",
-    "docs/DETAILS.md:1685",
+    "docs/DETAILS.md:1544",
+    "docs/DETAILS.md:1692",
+    "docs/DETAILS.md:1693",
+    "docs/DETAILS.md:1697",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:118"
    ],
@@ -13621,8 +13642,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1685",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1697",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:74",
     "docs/NVIDIA_V100.md:133"
@@ -13785,7 +13806,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -13881,7 +13902,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -13925,7 +13946,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -14128,10 +14149,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1532",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1679",
-    "docs/DETAILS.md:1680",
+    "docs/DETAILS.md:1544",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1691",
+    "docs/DETAILS.md:1692",
     "docs/DGX_SPARK_LINUX.md:119",
     "docs/OLDER_GPUS.md:166"
    ],
@@ -14333,7 +14354,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1494",
+    "docs/DETAILS.md:1506",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:39",
@@ -14488,8 +14509,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1680",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1692",
     "docs/DGX_SPARK_LINUX.md:119"
    ],
    "first_commit": "4058aa782b",
@@ -14780,8 +14801,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:315",
     "docs/AMD_HIP.md:871",
-    "docs/MAC.md:362",
-    "docs/MAC.md:494",
+    "docs/MAC.md:379",
+    "docs/MAC.md:511",
     "docs/QUANTS.md:166",
     "docs/release-notes-0.2.3.md:5",
     "docs/STRIX_HALO.md:120",
@@ -14973,8 +14994,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1495",
-    "docs/DETAILS.md:1966"
+    "docs/DETAILS.md:1507",
+    "docs/DETAILS.md:1978"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -15130,8 +15151,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:467",
-    "docs/DETAILS.md:1492",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1504",
+    "docs/DETAILS.md:1978",
     "docs/DGX_SPARK_LINUX.md:110",
     "docs/DGX_SPARK_LINUX.md:136",
     "docs/RADEON_780M.md:92",
@@ -15617,7 +15638,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:282",
     "docs/AMD_HIP.md:296",
-    "docs/DETAILS.md:1477",
+    "docs/DETAILS.md:1489",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:13",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:23",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:73",
@@ -16390,8 +16411,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1474",
-    "docs/DETAILS.md:1685"
+    "docs/DETAILS.md:1486",
+    "docs/DETAILS.md:1697"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -17085,7 +17106,7 @@
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 748,
+     "line": 763,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -18199,7 +18220,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:375",
-    "docs/DETAILS.md:1923",
+    "docs/DETAILS.md:1935",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
    ],
@@ -18545,7 +18566,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1472"
+    "docs/DETAILS.md:1484"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18580,7 +18601,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:654"
+    "docs/INTEL.md:681"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18860,9 +18881,9 @@
     "docs/BATCHING.md:696",
     "docs/BATCHING.md:827",
     "docs/DETAILS.md:456",
-    "docs/DETAILS.md:740",
-    "docs/DETAILS.md:1472",
-    "docs/DETAILS.md:1879",
+    "docs/DETAILS.md:752",
+    "docs/DETAILS.md:1484",
+    "docs/DETAILS.md:1891",
     "docs/OLDER_GPUS.md:283",
     "docs/RESEARCH_RUNS.md:21",
     "docs/SPLIT_SERVE.md:125",
@@ -19445,7 +19466,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1393"
+    "docs/DETAILS.md:1405"
    ],
    "first_commit": "461b94b43a",
    "first_date": "2026-11-19",
@@ -20428,7 +20449,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:322",
-    "docs/DETAILS.md:1685"
+    "docs/DETAILS.md:1697"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -20770,7 +20791,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1081",
+    "docs/DETAILS.md:1093",
     "docs/SPLIT_SERVE.md:159",
     "docs/SPLIT_SERVE.md:187"
    ],
@@ -20985,8 +21006,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1455",
-    "docs/DETAILS.md:1886"
+    "docs/DETAILS.md:1467",
+    "docs/DETAILS.md:1898"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -21021,7 +21042,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1455"
+    "docs/DETAILS.md:1467"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -21196,8 +21217,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:219",
-    "docs/INTEL.md:627",
-    "docs/INTEL.md:647",
+    "docs/INTEL.md:654",
+    "docs/INTEL.md:674",
     "docs/INTEL_ARC.md:200"
    ],
    "first_commit": "4058aa782b",
@@ -21285,7 +21306,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:116"
@@ -21856,7 +21877,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1468"
+    "docs/DETAILS.md:1480"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -21910,12 +21931,20 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5620,
-     "text": "if (const char* v = std::getenv(\"STRATA_MAX_VRAM_MIB\"); v && *v) {   // --max-vram-mib overrides it"
+     "line": 6268,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
-   "docs": [],
-   "kind": "number",
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
    "since": null,
    "last_commit": "",
    "last_date": "",
@@ -21980,7 +22009,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1002"
+    "docs/DETAILS.md:1014"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -22040,7 +22069,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 1230,
+     "line": 1231,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22120,8 +22149,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:299",
-    "docs/MAC.md:503"
+    "docs/MAC.md:316",
+    "docs/MAC.md:520"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -22186,8 +22215,8 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "on",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22195,7 +22224,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:652"
+    "docs/MAC.md:669"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22216,13 +22245,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2136,
+     "line": 2115,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22283,7 +22312,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13672,
+     "line": 14412,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22316,7 +22345,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13579,
+     "line": 14316,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22349,13 +22378,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13778,
+     "line": 14326,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22382,13 +22411,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13568,
+     "line": 14305,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13678,
+     "line": 14418,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22470,7 +22499,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:502"
+    "docs/MAC.md:519"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -22524,19 +22553,19 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 7951,
+     "line": 8350,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 407,
+     "line": 792,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22544,7 +22573,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:660"
+    "docs/MAC.md:677"
    ],
    "first_commit": "8facef7e16",
    "first_date": "2026-12-11",
@@ -22570,16 +22599,16 @@
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:713"
+    "docs/MAC.md:732"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22606,15 +22635,15 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:728"
+    "docs/MAC.md:747"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22640,16 +22669,16 @@
      "fn": "parse_env_nonneg"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:717"
+    "docs/MAC.md:736"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22675,9 +22704,9 @@
      "fn": "parse_env_nonneg"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "1024",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -22711,9 +22740,9 @@
      "fn": "parse_env_nonneg"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "1024",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -22747,16 +22776,16 @@
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "flag",
-   "default_state": "on",
-   "code_default": "1",
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:719"
+    "docs/MAC.md:738"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22777,7 +22806,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 211,
+     "line": 194,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22810,7 +22839,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 807,
+     "line": 817,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22843,7 +22872,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1727,
+     "line": 1710,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22876,13 +22905,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 208,
+     "line": 225,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22890,7 +22919,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:692"
+    "docs/MAC.md:711"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22911,13 +22940,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 217,
+     "line": 234,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22925,7 +22954,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:694"
+    "docs/MAC.md:713",
+    "docs/MAC.md:740"
    ],
    "first_commit": "",
    "first_date": "",
@@ -22946,7 +22976,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 228,
+     "line": 245,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22960,7 +22990,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:693"
+    "docs/MAC.md:712"
    ],
    "first_commit": "",
    "first_date": "",
@@ -23118,7 +23148,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:508"
+    "docs/MAC.md:525"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -23205,7 +23235,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 98,
+     "line": 91,
      "backend": "metal",
      "fn": "env_is_one"
     }
@@ -23271,7 +23301,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1777,
+     "line": 1760,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23324,7 +23354,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:499"
+    "docs/MAC.md:516"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -23345,7 +23375,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 1178,
+     "line": 1426,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23378,19 +23408,19 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13469,
+     "line": 14208,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1109,
+     "line": 1748,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1109,
+     "line": 1748,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23489,14 +23519,14 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/recurrent.cpp",
-     "line": 37,
+     "line": 43,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "default",
-   "code_default": "1 on apple10",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -23561,7 +23591,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23569,7 +23599,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:663"
+    "docs/MAC.md:680"
    ],
    "first_commit": "",
    "first_date": "",
@@ -23590,7 +23620,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 197,
+     "line": 576,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23623,13 +23653,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 197,
+     "line": 549,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23637,7 +23667,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:663"
+    "docs/MAC.md:680"
    ],
    "first_commit": "",
    "first_date": "",
@@ -23724,7 +23754,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19868,
+     "line": 22097,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23757,7 +23787,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 185,
+     "line": 168,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23790,7 +23820,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 1160,
+     "line": 1408,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23804,7 +23834,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:193"
+    "docs/MAC.md:210"
    ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
@@ -23845,7 +23875,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:383"
+    "docs/MAC.md:400"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -23905,7 +23935,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2659,
+     "line": 2735,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23938,7 +23968,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 1623,
+     "line": 1640,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23991,7 +24021,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:506"
+    "docs/MAC.md:523"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24045,13 +24075,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 760,
+     "line": 1145,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24061,9 +24091,8 @@
    "doc_mentions": [
     "docs/M4_QUICK_BENCH.md:47",
     "docs/M4_QUICK_BENCH.md:48",
-    "docs/MAC.md:193",
-    "docs/MAC.md:193",
-    "docs/MAC.md:665"
+    "docs/MAC.md:210",
+    "docs/MAC.md:682"
    ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
@@ -24084,13 +24113,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 394,
+     "line": 779,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24098,7 +24127,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:666"
+    "docs/MAC.md:683"
    ],
    "first_commit": "",
    "first_date": "",
@@ -24119,7 +24148,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 99,
+     "line": 108,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24152,7 +24181,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 66,
+     "line": 75,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24185,7 +24214,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 68,
+     "line": 77,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24218,7 +24247,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 67,
+     "line": 76,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24331,7 +24360,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:503"
+    "docs/MAC.md:520"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24372,7 +24401,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:507"
+    "docs/MAC.md:524"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24413,7 +24442,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:509"
+    "docs/MAC.md:526"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24454,7 +24483,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:499"
+    "docs/MAC.md:516"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24528,7 +24557,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:504"
+    "docs/MAC.md:521"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24549,7 +24578,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 3856,
+     "line": 3926,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24627,25 +24656,25 @@
     },
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 482,
+     "line": 601,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 505,
+     "line": 624,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 308,
+     "line": 771,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 909,
+     "line": 1157,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24744,13 +24773,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 242,
+     "line": 630,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 242,
+     "line": 630,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24783,13 +24812,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 211,
+     "line": 563,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24797,7 +24826,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:662"
+    "docs/MAC.md:679"
    ],
    "first_commit": "",
    "first_date": "",
@@ -24818,13 +24847,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1143,
+     "line": 1806,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1143,
+     "line": 1806,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24857,7 +24886,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 227,
+     "line": 615,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -24890,7 +24919,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 235,
+     "line": 623,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -24923,7 +24952,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 231,
+     "line": 619,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -24956,13 +24985,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8546,
+     "line": 8716,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24970,7 +24999,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:684"
+    "docs/MAC.md:701"
    ],
    "first_commit": "",
    "first_date": "",
@@ -24991,21 +25020,21 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8557,
+     "line": 8727,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "string",
    "default_state": null,
-   "code_default": "8192",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:687"
+    "docs/MAC.md:706"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25026,12 +25055,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8554,
+     "line": 8722,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -25067,16 +25096,16 @@
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:722"
+    "docs/MAC.md:741"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25103,15 +25132,15 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:728"
+    "docs/MAC.md:747"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25137,16 +25166,16 @@
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": null,
-   "code_default": "128",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:726"
+    "docs/MAC.md:745"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25179,7 +25208,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25187,7 +25216,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:697"
+    "docs/MAC.md:716"
    ],
    "first_commit": "d8b88499d1",
    "first_date": "2026-12-11",
@@ -25214,7 +25243,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25222,7 +25251,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:700"
+    "docs/MAC.md:719"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25249,7 +25278,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25257,7 +25286,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:699"
+    "docs/MAC.md:718"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25285,14 +25314,14 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "8",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:701"
+    "docs/MAC.md:720"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25324,8 +25353,8 @@
      "fn": "env_is_one"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25333,7 +25362,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:700"
+    "docs/MAC.md:719"
    ],
    "first_commit": "d8b88499d1",
    "first_date": "2026-12-11",
@@ -25387,7 +25416,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 194,
+     "line": 177,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -25407,7 +25436,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:498"
+    "docs/MAC.md:515"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -25428,7 +25457,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 202,
+     "line": 185,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25561,7 +25590,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:497"
+    "docs/MAC.md:514"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -25582,13 +25611,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 678,
+     "line": 1063,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": "on",
+   "parse": "flag",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25596,7 +25625,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:667"
+    "docs/MAC.md:684"
    ],
    "first_commit": "",
    "first_date": "",
@@ -25617,13 +25646,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8448,
+     "line": 8825,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "flag",
-   "default_state": "on",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25631,7 +25660,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:659"
+    "docs/MAC.md:676"
    ],
    "first_commit": "efea852afe",
    "first_date": "2026-12-11",
@@ -25685,7 +25714,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 48,
+     "line": 56,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25718,7 +25747,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 1169,
+     "line": 1417,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25792,7 +25821,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 93,
+     "line": 86,
      "backend": "metal",
      "fn": "env_is_one"
     }
@@ -25825,7 +25854,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/recurrent.cpp",
-     "line": 23,
+     "line": 100,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25969,7 +25998,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -25977,7 +26006,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:662"
+    "docs/MAC.md:679"
    ],
    "first_commit": "",
    "first_date": "",
@@ -26069,7 +26098,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:509"
+    "docs/MAC.md:526"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -26090,7 +26119,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 412,
+     "line": 413,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26143,7 +26172,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:495"
+    "docs/MAC.md:512"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -26184,8 +26213,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:307",
-    "docs/MAC.md:496"
+    "docs/MAC.md:324",
+    "docs/MAC.md:513"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -26220,7 +26249,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:500"
+    "docs/MAC.md:517"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -26430,13 +26459,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 3047,
+     "line": 3154,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "on",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26463,7 +26492,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 331,
+     "line": 805,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26496,13 +26525,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 400,
+     "line": 785,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26510,7 +26539,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:666"
+    "docs/MAC.md:683"
    ],
    "first_commit": "",
    "first_date": "",
@@ -26531,14 +26560,14 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 127,
+     "line": 132,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "default",
-   "code_default": "1 on apple10",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -26564,7 +26593,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10851,
+     "line": 11506,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26716,7 +26745,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26724,7 +26753,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:656"
+    "docs/MAC.md:673"
    ],
    "first_commit": "",
    "first_date": "",
@@ -26778,13 +26807,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10988,
+     "line": 11484,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": "on",
+   "parse": "flag",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26792,7 +26821,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:669"
+    "docs/MAC.md:686"
    ],
    "first_commit": "",
    "first_date": "",
@@ -26813,13 +26842,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16138,
+     "line": 16465,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26827,7 +26856,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:703"
+    "docs/MAC.md:722"
    ],
    "first_commit": "a4fc612c98",
    "first_date": "2026-12-10",
@@ -26887,7 +26916,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8341,
+     "line": 8734,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26901,7 +26930,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:194"
+    "docs/MAC.md:211"
    ],
    "first_commit": "a4fc612c98",
    "first_date": "2026-12-10",
@@ -26922,13 +26951,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8541,
+     "line": 8711,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26936,7 +26965,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:682"
+    "docs/MAC.md:699"
    ],
    "first_commit": "",
    "first_date": "",
@@ -26957,13 +26986,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8518,
+     "line": 8686,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26992,7 +27021,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8340,
+     "line": 8733,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27006,7 +27035,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:194"
+    "docs/MAC.md:211"
    ],
    "first_commit": "a4fc612c98",
    "first_date": "2026-12-10",
@@ -27183,13 +27212,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 18714,
+     "line": 20689,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -27197,7 +27226,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:671"
+    "docs/MAC.md:688"
    ],
    "first_commit": "",
    "first_date": "",
@@ -27234,13 +27263,13 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13949,
+     "line": 14053,
      "value": "\"1\" if stream else \"0\""
     }
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:501"
+    "docs/MAC.md:518"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -27327,7 +27356,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8335,
+     "line": 8703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27341,7 +27370,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1467"
+    "docs/DETAILS.md:1479"
    ],
    "first_commit": "54f52fc5c9",
    "first_date": "2026-12-10",
@@ -27374,12 +27403,12 @@
     },
     {
      "file": "engine/metal/src/poly/hw_topo.cpp",
-     "line": 296,
+     "line": 300,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -27388,7 +27417,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:673"
+    "docs/MAC.md:690"
    ],
    "first_commit": "",
    "first_date": "",
@@ -27435,7 +27464,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:509"
+    "docs/MAC.md:526"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -27456,7 +27485,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 20325,
+     "line": 22571,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27489,7 +27518,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8308,
+     "line": 8655,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27536,8 +27565,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:298",
-    "docs/MAC.md:505"
+    "docs/MAC.md:315",
+    "docs/MAC.md:522"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -27669,13 +27698,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8348,
+     "line": 8731,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -27683,7 +27712,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:657"
+    "docs/MAC.md:674"
    ],
    "first_commit": "",
    "first_date": "",
@@ -27725,8 +27754,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:134",
-    "docs/INTEL.md:636",
-    "docs/INTEL.md:647",
+    "docs/INTEL.md:663",
+    "docs/INTEL.md:674",
     "docs/INTEL_ARC.md:69",
     "docs/INTEL_ARC.md:152",
     "docs/INTEL_ARC.md:200",
@@ -27925,7 +27954,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1398",
+    "docs/DETAILS.md:1410",
     "docs/QUANTS.md:37",
     "docs/QUANTS.md:39",
     "docs/QUANTS.md:51",
@@ -28290,7 +28319,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:650"
+    "docs/INTEL.md:677"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -28368,7 +28397,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1692",
+    "docs/DETAILS.md:1704",
     "docs/MMVQ_IL_TABLE.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -28410,7 +28439,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1694",
+    "docs/DETAILS.md:1706",
     "docs/MMVQ_IL_TABLE.md:18",
     "docs/release-notes-0.2.7.md:23"
    ],
@@ -28447,7 +28476,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2067",
+    "docs/DETAILS.md:2079",
     "docs/MMVQ_IL_TABLE.md:40",
     "docs/MMVQ_IL_TABLE.md:42"
    ],
@@ -28554,7 +28583,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2069",
+    "docs/DETAILS.md:2081",
     "docs/MMVQ_IL_TABLE.md:19",
     "docs/release-notes-0.2.7.md:23"
    ],
@@ -28624,7 +28653,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1692",
+    "docs/DETAILS.md:1704",
     "docs/MMVQ_IL_TABLE.md:10"
    ],
    "first_commit": "4058aa782b",
@@ -28666,7 +28695,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:651"
+    "docs/INTEL.md:678"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -28953,7 +28982,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:650"
+    "docs/INTEL.md:677"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -29695,7 +29724,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1471"
+    "docs/DETAILS.md:1483"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -29934,7 +29963,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:745"
+    "docs/DETAILS.md:757"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -29969,7 +29998,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:746"
+    "docs/DETAILS.md:758"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -30005,7 +30034,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/M4_QUICK_BENCH.md:46",
-    "docs/MAC.md:193"
+    "docs/MAC.md:210"
    ],
    "first_commit": "93616d8a43",
    "first_date": "2026-12-11",
@@ -30199,7 +30228,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1461"
+    "docs/DETAILS.md:1473"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -30597,7 +30626,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1393"
+    "docs/DETAILS.md:1405"
    ],
    "first_commit": "461b94b43a",
    "first_date": "2026-11-19",
@@ -30752,7 +30781,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -31071,7 +31100,25 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 2215,
+     "line": 2099,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 2448,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 8762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 8913,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -31091,7 +31138,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1048",
+    "docs/DETAILS.md:1060",
     "docs/GLM.md:285"
    ],
    "first_commit": "bb3681d67e",
@@ -31320,7 +31367,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 510,
+     "line": 513,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -31425,7 +31472,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1590",
+    "docs/DETAILS.md:1602",
     "docs/release-notes-0.2.2.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -31531,7 +31578,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1590",
+    "docs/DETAILS.md:1602",
     "docs/release-notes-0.2.2.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -31681,12 +31728,12 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 10175
+     "line": 10255
     }
    ],
    "doc_mentions": [
-    "docs/DETAILS.md:1708",
-    "docs/DETAILS.md:1709"
+    "docs/DETAILS.md:1720",
+    "docs/DETAILS.md:1721"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -31970,7 +32017,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1464"
+    "docs/DETAILS.md:1476"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32209,10 +32256,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2042",
-    "docs/DETAILS.md:2050",
-    "docs/DETAILS.md:2051",
-    "docs/DETAILS.md:2053"
+    "docs/DETAILS.md:2054",
+    "docs/DETAILS.md:2062",
+    "docs/DETAILS.md:2063",
+    "docs/DETAILS.md:2065"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32394,7 +32441,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2054"
+    "docs/DETAILS.md:2066"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32429,7 +32476,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2053"
+    "docs/DETAILS.md:2065"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32747,7 +32794,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1534"
+    "docs/DETAILS.md:1546"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32782,7 +32829,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1535"
+    "docs/DETAILS.md:1547"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32850,8 +32897,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1394",
-    "docs/DETAILS.md:1962"
+    "docs/DETAILS.md:1406",
+    "docs/DETAILS.md:1974"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32886,9 +32933,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1452",
-    "docs/DETAILS.md:1687",
-    "docs/DETAILS.md:1977"
+    "docs/DETAILS.md:1464",
+    "docs/DETAILS.md:1699",
+    "docs/DETAILS.md:1989"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32940,7 +32987,7 @@
     "docs/AMD_HIP.md:436",
     "docs/AMD_HIP.md:645",
     "docs/AMD_HIP.md:655",
-    "docs/DETAILS.md:1394",
+    "docs/DETAILS.md:1406",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:3",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:58"
@@ -32978,7 +33025,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1394"
+    "docs/DETAILS.md:1406"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -33049,7 +33096,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1394"
+    "docs/DETAILS.md:1406"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -33333,7 +33380,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:697"
+    "docs/DETAILS.md:709"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -33401,8 +33448,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2073",
-    "docs/DETAILS.md:2078"
+    "docs/DETAILS.md:2085",
+    "docs/DETAILS.md:2090"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -33900,12 +33947,12 @@
     "docs/AMD_HIP.md:635",
     "docs/AMD_HIP.md:904",
     "docs/AMD_HIP.md:932",
-    "docs/DETAILS.md:1396",
-    "docs/DETAILS.md:1535",
-    "docs/DETAILS.md:1544",
-    "docs/DETAILS.md:1695",
-    "docs/DETAILS.md:1697",
-    "docs/DETAILS.md:1877",
+    "docs/DETAILS.md:1408",
+    "docs/DETAILS.md:1547",
+    "docs/DETAILS.md:1556",
+    "docs/DETAILS.md:1707",
+    "docs/DETAILS.md:1709",
+    "docs/DETAILS.md:1889",
     "docs/DGX_SPARK_LINUX.md:107",
     "docs/MULTI_GPU.md:358",
     "docs/OLDER_GPUS.md:242",
@@ -33983,8 +34030,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2073",
-    "docs/DETAILS.md:2079"
+    "docs/DETAILS.md:2085",
+    "docs/DETAILS.md:2091"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34167,7 +34214,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:312",
-    "docs/DETAILS.md:1544"
+    "docs/DETAILS.md:1556"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34202,8 +34249,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2073",
-    "docs/DETAILS.md:2077"
+    "docs/DETAILS.md:2085",
+    "docs/DETAILS.md:2089"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34238,9 +34285,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1536",
-    "docs/DETAILS.md:1539",
-    "docs/DETAILS.md:1543",
+    "docs/DETAILS.md:1548",
+    "docs/DETAILS.md:1551",
+    "docs/DETAILS.md:1555",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -34494,7 +34541,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1535"
+    "docs/DETAILS.md:1547"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34705,8 +34752,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2073",
-    "docs/DETAILS.md:2080"
+    "docs/DETAILS.md:2085",
+    "docs/DETAILS.md:2092"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34864,7 +34911,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1469"
+    "docs/DETAILS.md:1481"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34972,7 +35019,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1469"
+    "docs/DETAILS.md:1481"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -36520,8 +36567,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:273",
-    "docs/INTEL.md:639",
-    "docs/INTEL.md:756",
+    "docs/INTEL.md:666",
+    "docs/INTEL.md:783",
     "docs/release-notes-0.2.0.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -36624,7 +36671,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:359",
-    "docs/DETAILS.md:1929",
+    "docs/DETAILS.md:1941",
     "docs/DOCKER.md:132",
     "docs/TERMINAL_LAUNCH.md:75",
     "docs/bench-results/README.md:153",
@@ -37984,7 +38031,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1403"
+    "docs/DETAILS.md:1415"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -38133,7 +38180,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 582,
+     "line": 565,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38242,7 +38289,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2082"
+    "docs/DETAILS.md:2094"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -38302,7 +38349,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2082"
+    "docs/DETAILS.md:2094"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -38323,7 +38370,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5159,
+     "line": 6276,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38337,8 +38384,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:471",
-    "docs/MAC.md:200"
+    "docs/INTEL.md:472",
+    "docs/MAC.md:217"
    ],
    "first_commit": "3df2799490",
    "first_date": "2026-12-11",
@@ -38451,7 +38498,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 649,
+     "line": 632,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38520,7 +38567,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15433,
+     "line": 16191,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -38553,7 +38600,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8394,
+     "line": 8788,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38586,7 +38633,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8438,
+     "line": 8830,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38619,7 +38666,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8270,
+     "line": 8617,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38652,7 +38699,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8821,
+     "line": 9229,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38685,7 +38732,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 6750,
+     "line": 6993,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38718,7 +38765,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5147,
+     "line": 6256,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38752,19 +38799,19 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9696,
+     "line": 10139,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9726,
+     "line": 10174,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13669,
+     "line": 14409,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38802,7 +38849,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8384,
+     "line": 8778,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38836,7 +38883,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8360,
+     "line": 8754,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38883,7 +38930,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8370,
+     "line": 8764,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38922,7 +38969,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4686,
+     "line": 4832,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38982,7 +39029,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15372,
+     "line": 16130,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -39017,7 +39064,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1150,
+     "line": 1153,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39047,19 +39094,18 @@
   {
    "name": "STRATA_POLY_CHAIN_CASCADE",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 1202,
+     "line": 1451,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -39081,18 +39127,17 @@
   {
    "name": "STRATA_POLY_CHAIN_THRESH",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 1206,
+     "line": 1455,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "number",
+   "parse": "float",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -39120,7 +39165,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2953,
+     "line": 4255,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39131,15 +39176,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 921
+     "line": 960
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 933
+     "line": 972
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 953
+     "line": 992
     }
    ],
    "engine_defaults": [],
@@ -39166,7 +39211,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2956,
+     "line": 4258,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -39177,15 +39222,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 922
+     "line": 961
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 934
+     "line": 973
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 954
+     "line": 993
     }
    ],
    "engine_defaults": [],
@@ -39212,7 +39257,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2958,
+     "line": 4260,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -39223,15 +39268,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 924
+     "line": 963
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 936
+     "line": 975
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 956
+     "line": 995
     }
    ],
    "engine_defaults": [],
@@ -39258,7 +39303,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2957,
+     "line": 4259,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -39269,15 +39314,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 923
+     "line": 962
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 935
+     "line": 974
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 955
+     "line": 994
     }
    ],
    "engine_defaults": [],
@@ -39304,7 +39349,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2960,
+     "line": 4262,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -39315,15 +39360,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 925
+     "line": 964
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 937
+     "line": 976
     },
     {
      "file": "engine/src/poly/conversations_test.cpp",
-     "line": 957
+     "line": 996
     }
    ],
    "engine_defaults": [],
@@ -39543,14 +39588,13 @@
   {
    "name": "STRATA_POLY_DEFER_GR",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 6638,
-     "backend": "cuda-hip",
+     "line": 6813,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -39582,7 +39626,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 362,
+     "line": 372,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39615,13 +39659,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8560,
+     "line": 8954,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -39648,7 +39692,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 384,
+     "line": 394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39676,13 +39720,20 @@
   {
    "name": "STRATA_POLY_DF2_ATTN_TC",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4388,
+     "line": 4515,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2083,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39707,15 +39758,52 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_BATCH_TC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2088,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:548"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4 DFlash2: =0 the drafter's batched products without dpas (gemm_batch_tc off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_BF16_F32",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4395,
+     "line": 4522,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2096,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39742,13 +39830,20 @@
   {
    "name": "STRATA_POLY_DF2_BF16_TC",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4394,
+     "line": 4521,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2095,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39776,25 +39871,32 @@
    "name": "STRATA_POLY_DF2_CB_Q4",
    "backends": [
     "cuda-hip",
-    "metal"
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4287,
+     "line": 4414,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1607,
+     "line": 1590,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1480,
+     "line": 1559,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 1978,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39830,6 +39932,12 @@
      "line": 4815,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 1883,
+     "backend": "metal",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -39860,7 +39968,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1677,
+     "line": 1660,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39888,13 +39996,20 @@
   {
    "name": "STRATA_POLY_DF2_FORK",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4398,
+     "line": 4525,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2099,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39921,12 +40036,13 @@
   {
    "name": "STRATA_POLY_DF2_FUSED_TOPK",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4417,
+     "line": 4544,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -39941,6 +40057,12 @@
      "line": 885,
      "backend": "cuda-hip",
      "fn": "env_ft"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2118,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -39966,13 +40088,20 @@
   {
    "name": "STRATA_POLY_DF2_GEMM4",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4406,
+     "line": 4533,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2107,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39999,13 +40128,20 @@
   {
    "name": "STRATA_POLY_DF2_GEMM_TC",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4392,
+     "line": 4519,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2093,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40032,13 +40168,20 @@
   {
    "name": "STRATA_POLY_DF2_HEAD_IL",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 3874,
+     "line": 3961,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 1558,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40065,12 +40208,13 @@
   {
    "name": "STRATA_POLY_DF2_HEAD_MMA",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 3882,
+     "line": 3969,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40078,6 +40222,12 @@
      "file": "engine/src/poly/dmtp_poly.cu",
      "line": 2510,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 1566,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40104,13 +40254,20 @@
   {
    "name": "STRATA_POLY_DF2_HEAD_TIMING",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4626,
+     "line": 4753,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2327,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40137,13 +40294,20 @@
   {
    "name": "STRATA_POLY_DF2_KV_BF16",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4390,
+     "line": 4517,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2085,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40170,12 +40334,13 @@
   {
    "name": "STRATA_POLY_DF2_PDL",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4408,
+     "line": 4535,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40190,6 +40355,12 @@
      "line": 1040,
      "backend": "cuda-hip",
      "fn": "env_pdl"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2109,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -40216,19 +40387,32 @@
    "name": "STRATA_POLY_DF2_PRIO",
    "backends": [
     "cuda-hip",
-    "hip"
+    "hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4588,
+     "line": 4715,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4597,
+     "line": 4724,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2289,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2298,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40256,19 +40440,26 @@
    "name": "STRATA_POLY_DF2_QUANT",
    "backends": [
     "cuda-hip",
-    "metal"
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4273,
+     "line": 4400,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1470,
+     "line": 1549,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 1964,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40302,7 +40493,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1709,
+     "line": 1692,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40331,19 +40522,26 @@
    "name": "STRATA_POLY_DF2_TIMING",
    "backends": [
     "cuda-hip",
-    "metal"
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 4621,
+     "line": 4748,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1574,
+     "line": 1653,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/dflash2.cpp",
+     "line": 2322,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -40375,13 +40573,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 940,
+     "line": 939,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1637,
+     "line": 1620,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40416,7 +40614,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1399,
+     "line": 1382,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40449,7 +40647,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1540,
+     "line": 1523,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40482,13 +40680,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5048,
+     "line": 5211,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1588,
+     "line": 1571,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40521,7 +40719,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1476,
+     "line": 1459,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40561,13 +40759,13 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1390,
+     "line": 1373,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1414,
+     "line": 1423,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40607,7 +40805,7 @@
     },
     {
      "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1576,
+     "line": 1585,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40647,7 +40845,7 @@
     },
     {
      "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1603,
+     "line": 1612,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40680,7 +40878,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1394,
+     "line": 1377,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40720,7 +40918,7 @@
     },
     {
      "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1597,
+     "line": 1606,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40786,7 +40984,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1443,
+     "line": 1426,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40826,19 +41024,19 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5065,
+     "line": 5228,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1386,
+     "line": 1369,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1580,
+     "line": 1589,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40877,13 +41075,13 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5088,
+     "line": 5251,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5125,
+     "line": 6234,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -40894,11 +41092,11 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5700
+     "line": 6859
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5702
+     "line": 6861
     }
    ],
    "engine_defaults": [],
@@ -40925,7 +41123,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5136,
+     "line": 6245,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40959,13 +41157,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8251,
+     "line": 8598,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9763,
+     "line": 10211,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41000,7 +41198,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8446,
+     "line": 8838,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41066,7 +41264,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19839,
+     "line": 22068,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41132,13 +41330,19 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 760,
+     "line": 748,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 776,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -41165,7 +41369,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5930,
+     "line": 6222,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41195,7 +41399,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8420,
+     "line": 8814,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41223,13 +41427,14 @@
   {
    "name": "STRATA_POLY_GR_DOWN_MMA",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2826,
-     "backend": "cuda-hip",
+     "line": 2822,
+     "backend": "cuda",
      "fn": "getenv"
     },
     {
@@ -41274,19 +41479,19 @@
     },
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 4775,
+     "line": 5009,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 4858,
+     "line": 5092,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/qwen4.cpp",
-     "line": 672,
+     "line": 778,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41352,7 +41557,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 4886,
+     "line": 5122,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41418,7 +41623,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 63,
+     "line": 66,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -41484,7 +41689,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19859,
+     "line": 22088,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41559,7 +41764,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5126,
+     "line": 6235,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -41592,13 +41797,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 3730,
+     "line": 3789,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_lm_head_sm120.cu",
-     "line": 999,
+     "line": 1021,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -41631,7 +41836,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5145,
+     "line": 6254,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -41664,13 +41869,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 752,
+     "line": 735,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -41697,25 +41902,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5105,
+     "line": 5268,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5211,
+     "line": 5374,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9071,
+     "line": 9484,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14973,
+     "line": 15729,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -41752,7 +41957,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15027,
+     "line": 15783,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -41920,7 +42125,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5141,
+     "line": 6250,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41948,20 +42153,13 @@
   {
    "name": "STRATA_POLY_MTP_WINDOW",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5609,
+     "line": 6243,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 5609,
-     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -41996,13 +42194,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 7868,
+     "line": 8111,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_qsa_tc.cu",
-     "line": 3422,
+     "line": 3426,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42134,7 +42332,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 1142,
+     "line": 1355,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42167,7 +42365,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8416,
+     "line": 8810,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42200,7 +42398,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8330,
+     "line": 8677,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42235,7 +42433,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8443,
+     "line": 8835,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42268,7 +42466,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19851,
+     "line": 22080,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42442,7 +42640,7 @@
    "reads": [
     {
      "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 81,
+     "line": 88,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42475,7 +42673,7 @@
    "reads": [
     {
      "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 66,
+     "line": 73,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42574,13 +42772,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17244,
+     "line": 19400,
      "backend": "cuda-hip",
      "fn": "env_every"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17385,
+     "line": 19543,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -42613,7 +42811,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17244,
+     "line": 19400,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -42646,7 +42844,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 8052,
+     "line": 8451,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42679,21 +42877,21 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16139,
+     "line": 16466,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "16",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:704"
+    "docs/MAC.md:723"
    ],
    "first_commit": "",
    "first_date": "",
@@ -42714,7 +42912,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15688,
+     "line": 16465,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -42747,21 +42945,21 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16139,
+     "line": 16466,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "1024",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:705"
+    "docs/MAC.md:724"
    ],
    "first_commit": "",
    "first_date": "",
@@ -42782,7 +42980,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15687,
+     "line": 16464,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 18606,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -42815,7 +43019,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15686,
+     "line": 16463,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -42829,7 +43033,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1466"
+    "docs/DETAILS.md:1478"
    ],
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
@@ -42850,7 +43054,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15687,
+     "line": 16464,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 18604,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -42864,7 +43074,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1466"
+    "docs/DETAILS.md:1478"
    ],
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
@@ -42885,7 +43095,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8376,
+     "line": 8770,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -42924,7 +43134,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8457,
+     "line": 8849,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42938,8 +43148,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2129",
-    "docs/DETAILS.md:2148"
+    "docs/DETAILS.md:2141",
+    "docs/DETAILS.md:2160"
    ],
    "first_commit": null,
    "first_date": null,
@@ -42960,7 +43170,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9826,
+     "line": 10274,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42993,13 +43203,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8352,
+     "line": 8745,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3510,
+     "line": 3581,
      "backend": "cuda-hip",
      "fn": "env_sn"
     }
@@ -43032,7 +43242,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4729,
+     "line": 4875,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43066,13 +43276,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8522,
+     "line": 8690,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8531,
+     "line": 8699,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43086,7 +43296,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1465",
+    "docs/DETAILS.md:1477",
     "docs/MAC.md:705",
     "docs/models/inkling.md:426"
    ],
@@ -43109,7 +43319,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17441,
+     "line": 19599,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43142,13 +43352,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19186,
+     "line": 21375,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4621,
+     "line": 5241,
      "backend": "cuda-hip",
      "fn": "env_h"
     }
@@ -43181,7 +43391,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17444,
+     "line": 19602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43214,7 +43424,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5128,
+     "line": 6237,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43247,7 +43457,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8205,
+     "line": 8552,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43261,7 +43471,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:2114"
+    "docs/DETAILS.md:2126"
    ],
    "first_commit": null,
    "first_date": null,
@@ -43282,7 +43492,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 372,
+     "line": 382,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43316,13 +43526,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 768,
+     "line": 760,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 772,
+     "line": 764,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -43355,7 +43565,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 777,
+     "line": 769,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43388,7 +43598,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 776,
+     "line": 768,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43421,7 +43631,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 778,
+     "line": 770,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43454,13 +43664,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8404,
+     "line": 8798,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5108,
+     "line": 6204,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -43528,7 +43738,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7734,
+     "line": 8079,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -43563,7 +43773,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7732,
+     "line": 8077,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -43598,7 +43808,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7733,
+     "line": 8078,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -43633,7 +43843,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5154,
+     "line": 5317,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -43792,7 +44002,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1616",
+    "docs/DETAILS.md:1628",
     "docs/release-notes-0.2.2.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -43828,8 +44038,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1455",
-    "docs/DETAILS.md:1886"
+    "docs/DETAILS.md:1467",
+    "docs/DETAILS.md:1898"
    ],
    "first_commit": "edef565b90",
    "first_date": "2026-11-19",
@@ -43906,7 +44116,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1455"
+    "docs/DETAILS.md:1467"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -44066,7 +44276,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8161,
+     "line": 8508,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44155,8 +44365,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1397",
-    "docs/DETAILS.md:1709"
+    "docs/DETAILS.md:1409",
+    "docs/DETAILS.md:1721"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44283,7 +44493,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1519"
+    "docs/DETAILS.md:1531"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44318,7 +44528,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1519"
+    "docs/DETAILS.md:1531"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44366,11 +44576,11 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:296",
-    "docs/DETAILS.md:1390",
-    "docs/DETAILS.md:1391",
-    "docs/DETAILS.md:1392",
-    "docs/DETAILS.md:1469",
-    "docs/DETAILS.md:1958",
+    "docs/DETAILS.md:1402",
+    "docs/DETAILS.md:1403",
+    "docs/DETAILS.md:1404",
+    "docs/DETAILS.md:1481",
+    "docs/DETAILS.md:1970",
     "docs/OLDER_GPUS.md:275",
     "docs/OLDER_GPUS.md:283",
     "docs/OLDER_GPUS.md:420",
@@ -44425,7 +44635,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1392"
+    "docs/DETAILS.md:1404"
    ],
    "first_commit": "a620ffb619",
    "first_date": "2026-11-19",
@@ -44512,9 +44722,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1390",
-    "docs/DETAILS.md:1391",
-    "docs/DETAILS.md:1392"
+    "docs/DETAILS.md:1402",
+    "docs/DETAILS.md:1403",
+    "docs/DETAILS.md:1404"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44574,8 +44784,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1391",
-    "docs/DETAILS.md:1392"
+    "docs/DETAILS.md:1403",
+    "docs/DETAILS.md:1404"
    ],
    "first_commit": "16c3fa0cd1",
    "first_date": "2026-11-19",
@@ -44766,7 +44976,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1463",
+    "docs/DETAILS.md:1475",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:90",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:105",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:327"
@@ -44811,7 +45021,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:210",
-    "docs/INTEL.md:646"
+    "docs/INTEL.md:673"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -44871,7 +45081,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1496"
+    "docs/DETAILS.md:1508"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -45035,7 +45245,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:416",
-    "docs/DETAILS.md:1395",
+    "docs/DETAILS.md:1407",
     "docs/release-notes-0.2.0.md:61"
    ],
    "first_commit": "4058aa782b",
@@ -45113,7 +45323,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1521"
+    "docs/DETAILS.md:1533"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -45492,7 +45702,7 @@
     "docs/AMD_HIP_PERFORMANCE.md:15",
     "docs/AMD_HIP_PERFORMANCE.md:19",
     "docs/INTEL.md:242",
-    "docs/INTEL.md:644",
+    "docs/INTEL.md:671",
     "docs/INTEL_INT8_EXPERTS.md:15",
     "docs/INTEL_INT8_EXPERTS.md:16",
     "docs/INTEL_INT8_EXPERTS.md:18",
@@ -45791,7 +46001,7 @@
    "doc_mentions": [
     "docs/AMD_HIP_PERFORMANCE.md:21",
     "docs/DETAILS.md:417",
-    "docs/DETAILS.md:1399",
+    "docs/DETAILS.md:1411",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:89",
@@ -45833,7 +46043,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1513"
+    "docs/DETAILS.md:1525"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -45868,7 +46078,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1514"
+    "docs/DETAILS.md:1526"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -45936,7 +46146,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:645"
+    "docs/INTEL.md:672"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47174,8 +47384,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1493",
-    "docs/DETAILS.md:1966"
+    "docs/DETAILS.md:1505",
+    "docs/DETAILS.md:1978"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47384,9 +47594,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:609",
-    "docs/INTEL.md:656",
-    "docs/INTEL.md:752"
+    "docs/INTEL.md:636",
+    "docs/INTEL.md:683",
+    "docs/INTEL.md:779"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47639,7 +47849,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1470"
+    "docs/DETAILS.md:1482"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47680,7 +47890,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1460",
+    "docs/DETAILS.md:1472",
     "docs/bench-results/2026-10-09-community-rtx-5060-ti-e5-2680-v4/README.md:66"
    ],
    "first_commit": "4058aa782b",
@@ -47716,7 +47926,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533"
+    "docs/DETAILS.md:1545"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48827,7 +49037,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:652"
+    "docs/INTEL.md:679"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48887,7 +49097,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "e6efa2b169",
@@ -49426,8 +49636,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533",
-    "docs/DETAILS.md:2066"
+    "docs/DETAILS.md:1545",
+    "docs/DETAILS.md:2078"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -49507,7 +49717,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1877"
+    "docs/DETAILS.md:1889"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -49855,9 +50065,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1487",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1499",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1978",
     "docs/QSAROWS.md:1",
     "docs/QSAROWS.md:3",
     "docs/QSAROWS.md:51",
@@ -50003,8 +50213,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1491",
-    "docs/DETAILS.md:1966"
+    "docs/DETAILS.md:1503",
+    "docs/DETAILS.md:1978"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50058,7 +50268,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 4139,
+     "line": 4314,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50165,7 +50375,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1510"
+    "docs/DETAILS.md:1522"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50324,7 +50534,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 740,
+     "line": 723,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -50363,13 +50573,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 938,
+     "line": 937,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1065,
+     "line": 1059,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50411,7 +50621,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 929,
+     "line": 928,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50446,7 +50656,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 925,
+     "line": 924,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50481,7 +50691,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 786,
+     "line": 785,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -50516,7 +50726,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 601,
+     "line": 584,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50547,20 +50757,19 @@
   {
    "name": "STRATA_RADIX_PREFIX",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5750,
+     "line": 6319,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -50596,9 +50805,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:343",
-    "docs/DETAILS.md:1685",
-    "docs/DETAILS.md:1926",
-    "docs/DETAILS.md:1927",
+    "docs/DETAILS.md:1697",
+    "docs/DETAILS.md:1938",
+    "docs/DETAILS.md:1939",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -50840,9 +51049,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1023",
-    "docs/DETAILS.md:1032",
-    "docs/DETAILS.md:1033",
+    "docs/DETAILS.md:1035",
+    "docs/DETAILS.md:1044",
+    "docs/DETAILS.md:1045",
     "docs/UNSLOTH_Q4.md:39",
     "docs/bench-results/2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/README.md:64"
    ],
@@ -51013,7 +51222,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 604,
+     "line": 607,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51299,7 +51508,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 10150,
+     "line": 10230,
      "value": "6"
     }
    ],
@@ -51307,7 +51516,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:272",
     "docs/DETAILS.md:337",
-    "docs/DETAILS.md:1029",
+    "docs/DETAILS.md:1041",
     "docs/TROUBLESHOOTING.md:243",
     "docs/UNSLOTH_Q4.md:39",
     "docs/UNSLOTH_Q4.md:179",
@@ -51385,7 +51594,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:352",
-    "docs/DETAILS.md:1035",
+    "docs/DETAILS.md:1047",
     "docs/TROUBLESHOOTING.md:224",
     "docs/UNSLOTH_Q4.md:185",
     "docs/UNSLOTH_Q4.md:236"
@@ -51430,8 +51639,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1827",
-    "docs/DETAILS.md:2022",
+    "docs/DETAILS.md:1839",
+    "docs/DETAILS.md:2034",
     "docs/bench-results/2026-10-04-community-rtx-4080s-iq3s/README.md:262",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:105",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:110",
@@ -51758,9 +51967,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1473",
-    "docs/DETAILS.md:1710",
-    "docs/DETAILS.md:1963",
+    "docs/DETAILS.md:1485",
+    "docs/DETAILS.md:1722",
+    "docs/DETAILS.md:1975",
     "docs/release-notes-0.2.0.md:55",
     "docs/release-notes-0.2.7.md:7"
    ],
@@ -51849,7 +52058,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1473"
+    "docs/DETAILS.md:1485"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -51890,7 +52099,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1473"
+    "docs/DETAILS.md:1485"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52028,7 +52237,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5776,
+     "line": 6935,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -52066,7 +52275,7 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 11347,
+     "line": 11451,
      "value": "0"
     }
    ],
@@ -52074,10 +52283,10 @@
    "doc_mentions": [
     "docs/BACKENDS.md:1883",
     "docs/BACKENDS.md:1924",
-    "docs/DETAILS.md:1409",
-    "docs/DETAILS.md:1417",
     "docs/DETAILS.md:1421",
-    "docs/DETAILS.md:1960",
+    "docs/DETAILS.md:1429",
+    "docs/DETAILS.md:1433",
+    "docs/DETAILS.md:1972",
     "docs/DOCKER.md:134",
     "docs/FAQ.md:32",
     "docs/NVFP4.md:71",
@@ -52432,8 +52641,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1532",
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1544",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -52562,8 +52771,8 @@
     "docs/AMD_HIP.md:313",
     "docs/AMD_HIP.md:360",
     "docs/AMD_HIP.md:361",
-    "docs/DETAILS.md:1534",
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1546",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:15",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:62",
@@ -52765,7 +52974,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:199",
     "docs/release-notes-0.2.7.md:53"
@@ -52894,7 +53103,7 @@
     "docs/AMD_HIP.md:638",
     "docs/AMD_HIP.md:857",
     "docs/AMD_HIP.md:942",
-    "docs/DETAILS.md:1535",
+    "docs/DETAILS.md:1547",
     "docs/OLDER_GPUS.md:319",
     "docs/OLDER_GPUS.md:329",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:3"
@@ -52974,7 +53183,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1501"
+    "docs/DETAILS.md:1513"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53009,7 +53218,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1508"
+    "docs/DETAILS.md:1520"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53044,7 +53253,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1507"
+    "docs/DETAILS.md:1519"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53488,7 +53697,7 @@
     "docs/AMD_HIP.md:284",
     "docs/AMD_HIP.md:297",
     "docs/AMD_HIP.md:300",
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:118",
@@ -53586,12 +53795,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1489",
-    "docs/DETAILS.md:1677",
-    "docs/DETAILS.md:1678",
-    "docs/DETAILS.md:1679",
-    "docs/DETAILS.md:1680",
-    "docs/DETAILS.md:1966",
+    "docs/DETAILS.md:1501",
+    "docs/DETAILS.md:1689",
+    "docs/DETAILS.md:1690",
+    "docs/DETAILS.md:1691",
+    "docs/DETAILS.md:1692",
+    "docs/DETAILS.md:1978",
     "docs/DGX_SPARK_LINUX.md:111",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:165"
@@ -53696,7 +53905,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5099,
+     "line": 6195,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -53711,11 +53920,11 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5101
+     "line": 6197
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5103
+     "line": 6199
     }
    ],
    "engine_defaults": [],
@@ -54104,7 +54313,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1680"
+    "docs/DETAILS.md:1692"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54146,7 +54355,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1681",
+    "docs/DETAILS.md:1693",
     "docs/DGX_SPARK_LINUX.md:81",
     "docs/DGX_SPARK_LINUX.md:102",
     "docs/DGX_SPARK_LINUX.md:121",
@@ -54272,7 +54481,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:55"
    ],
    "first_commit": "534802c8dc",
@@ -54327,8 +54536,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/COMMUNITY_BENCHMARKS.md:230",
-    "docs/DETAILS.md:1678",
+    "docs/COMMUNITY_BENCHMARKS.md:231",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:49",
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:57",
@@ -54373,7 +54582,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1531"
+    "docs/DETAILS.md:1543"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54472,7 +54681,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/DGX_SPARK_LINUX.md:120",
     "docs/NVIDIA_V100.md:57"
    ],
@@ -54529,7 +54738,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1043"
+    "docs/DETAILS.md:1055"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54615,7 +54824,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5185,
+     "line": 6302,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54788,7 +54997,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:732",
+    "docs/DETAILS.md:744",
     "docs/DGX_SPARK_LINUX.md:112",
     "docs/DGX_SPARK_LINUX.md:136"
    ],
@@ -54858,9 +55067,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:706",
-    "docs/DETAILS.md:1980",
-    "docs/DETAILS.md:1981"
+    "docs/DETAILS.md:718",
+    "docs/DETAILS.md:1992",
+    "docs/DETAILS.md:1993"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54895,7 +55104,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:708"
+    "docs/DETAILS.md:720"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54996,8 +55205,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:707",
-    "docs/DETAILS.md:1980",
+    "docs/DETAILS.md:719",
+    "docs/DETAILS.md:1992",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
    ],
@@ -55034,7 +55243,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:708"
+    "docs/DETAILS.md:720"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55069,10 +55278,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:707",
-    "docs/DETAILS.md:725",
-    "docs/DETAILS.md:736",
-    "docs/DETAILS.md:1981",
+    "docs/DETAILS.md:719",
+    "docs/DETAILS.md:737",
+    "docs/DETAILS.md:748",
+    "docs/DETAILS.md:1993",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -55141,7 +55350,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:730"
+    "docs/DETAILS.md:742"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56543,8 +56752,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1406",
-    "docs/DETAILS.md:1982",
+    "docs/DETAILS.md:1418",
+    "docs/DETAILS.md:1994",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
@@ -56582,7 +56791,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1404"
+    "docs/DETAILS.md:1416"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56624,7 +56833,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1404",
+    "docs/DETAILS.md:1416",
     "docs/INTEL.md:45",
     "docs/UNSLOTH_Q4.md:235",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:7",
@@ -56667,8 +56876,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1451",
-    "docs/DETAILS.md:1974"
+    "docs/DETAILS.md:1463",
+    "docs/DETAILS.md:1986"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -57161,7 +57370,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1272,
+     "line": 1342,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57314,7 +57523,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:621"
+    "docs/INTEL.md:648"
    ],
    "first_commit": "f44ed40b8d",
    "first_date": "2026-11-22",
@@ -57349,7 +57558,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:620"
+    "docs/INTEL.md:647"
    ],
    "first_commit": "f44ed40b8d",
    "first_date": "2026-11-22",
@@ -57370,7 +57579,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 1062,
+     "line": 1077,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57405,7 +57614,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2683,
+     "line": 2698,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57561,6 +57770,36 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: static type dispatch in the tiled IQ gate/up dequantization; only read when STRATA_SYCL_DEQUANT_GU_SG is not 1 (sycl/src/kernels/cuda/iq_kernels.dp.cpp:6646). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_DF2_ATTN_PAIR",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/dflash2_kernels.cpp",
+     "line": 1098,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:547"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4 DFlash2: =0 the drafter's attention a work-group a query tile (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57848,7 +58087,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 761,
+     "line": 831,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57897,7 +58136,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:641"
+    "docs/INTEL.md:668"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -58038,7 +58277,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:160",
-    "docs/INTEL.md:657"
+    "docs/INTEL.md:684"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -58052,14 +58291,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_SYCL_GEMV_SG",
+   "name": "STRATA_SYCL_GEMV_PICK",
    "backends": [
     "sycl"
    ],
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 77,
+     "line": 191,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58073,7 +58312,37 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:522"
+    "docs/INTEL.md:545"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 gemv without the sub-group-per-output kernels for several rows / 256+ outputs (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GEMV_SG",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 78,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:542"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58465,7 +58734,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2664,
+     "line": 2679,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58500,7 +58769,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2668,
+     "line": 2683,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58535,7 +58804,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2499,
+     "line": 2514,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58570,19 +58839,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2516,
+     "line": 2531,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2532,
+     "line": 2547,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2543,
+     "line": 2558,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58596,7 +58865,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:521"
+    "docs/INTEL.md:541"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58617,7 +58886,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2719,
+     "line": 2734,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58631,7 +58900,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:520"
+    "docs/INTEL.md:540"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58652,7 +58921,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2565,
+     "line": 2580,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58687,7 +58956,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2491,
+     "line": 2506,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58715,6 +58984,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_MMVQ_SPLIT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 658,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:546"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 mmvq without splitting the columns over the grid (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_MOE_HALF",
    "backends": [
     "sycl"
@@ -58722,7 +59021,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2759,
+     "line": 2774,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58736,7 +59035,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:525"
+    "docs/INTEL.md:551"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58882,7 +59181,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:516"
+    "docs/INTEL.md:536"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58903,7 +59202,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 74,
+     "line": 77,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58917,7 +59216,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:517"
+    "docs/INTEL.md:537"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58938,7 +59237,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
-     "line": 425,
+     "line": 654,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58952,10 +59251,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:484",
     "docs/INTEL.md:485",
-    "docs/INTEL.md:503",
-    "docs/INTEL.md:523"
+    "docs/INTEL.md:486",
+    "docs/INTEL.md:523",
+    "docs/INTEL.md:549"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -58976,7 +59275,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
-     "line": 413,
+     "line": 642,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58990,7 +59289,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:515"
+    "docs/INTEL.md:535"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -59011,7 +59310,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 3114,
+     "line": 3156,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59025,7 +59324,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:518"
+    "docs/INTEL.md:538"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -59035,6 +59334,36 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Qwen4: =0 a prompt's HC norm writes its normalized rows instead of 1/rms (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_IDX_BATCH",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 848,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:544"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's indexer scores a block and token a sub-group (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59060,10 +59389,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:484",
     "docs/INTEL.md:485",
-    "docs/INTEL.md:503",
-    "docs/INTEL.md:524"
+    "docs/INTEL.md:486",
+    "docs/INTEL.md:523",
+    "docs/INTEL.md:550"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -59073,6 +59402,36 @@
    "status": "opt-in",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Qwen4: =1 a prompt's QSA attention on fp16 XMX products (other bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_SPLIT_VIEW",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4.cpp",
+     "line": 722,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:543"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's delta-net layers copy the qkv | z split again (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59156,7 +59515,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10881,
+     "line": 11500,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59170,7 +59529,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:519"
+    "docs/INTEL.md:539"
    ],
    "first_commit": "2908e93402",
    "first_date": "2026-12-11",
@@ -59257,7 +59616,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8168,
+     "line": 8515,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59618,7 +59977,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_test.cu",
-     "line": 2872,
+     "line": 2918,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60388,8 +60747,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533",
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1545",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -60425,7 +60784,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1533"
+    "docs/DETAILS.md:1545"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60468,7 +60827,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:322",
-    "docs/DETAILS.md:1476",
+    "docs/DETAILS.md:1488",
     "docs/TROUBLESHOOTING.md:216"
    ],
    "first_commit": "4058aa782b",
@@ -60818,9 +61177,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:207",
-    "docs/DETAILS.md:1518",
-    "docs/DETAILS.md:2058",
-    "docs/INTEL.md:621",
+    "docs/DETAILS.md:1530",
+    "docs/DETAILS.md:2070",
+    "docs/INTEL.md:648",
     "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/README.md:14",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:109"
    ],
@@ -60895,7 +61254,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5124,
+     "line": 6233,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -60909,7 +61268,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1183"
+    "docs/DETAILS.md:1195"
    ],
    "first_commit": "433db121e0",
    "first_date": "2026-12-07",
@@ -61039,7 +61398,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1678",
+    "docs/DETAILS.md:1690",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:78",
     "docs/RADEON_780M.md:87",
@@ -61085,7 +61444,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:445",
-    "docs/INTEL.md:637",
+    "docs/INTEL.md:664",
     "docs/INTEL_ARC.md:205"
    ],
    "first_commit": "e7391915eb",
@@ -61207,7 +61566,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:445",
-    "docs/INTEL.md:638",
+    "docs/INTEL.md:665",
     "docs/INTEL_ARC.md:196",
     "docs/STRIX_HALO.md:31"
    ],
@@ -61611,7 +61970,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1458"
+    "docs/DETAILS.md:1470"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62170,7 +62529,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:648"
+    "docs/INTEL.md:675"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62328,7 +62687,7 @@
     "docs/INTEL.md:212",
     "docs/INTEL.md:255",
     "docs/INTEL.md:265",
-    "docs/INTEL.md:635",
+    "docs/INTEL.md:662",
     "docs/INTEL_ARC.md:68",
     "docs/INTEL_ARC.md:158",
     "docs/INTEL_ARC.md:199",
@@ -62695,7 +63054,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1782,
+     "line": 1834,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62731,7 +63090,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2406,
+     "line": 2461,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62764,7 +63123,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2284,
+     "line": 2339,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62813,7 +63172,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1462"
+    "docs/DETAILS.md:1474"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62881,7 +63240,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1984",
+    "docs/DETAILS.md:1996",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -62903,7 +63262,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 189,
+     "line": 192,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62938,7 +63297,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 188,
+     "line": 191,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63097,7 +63456,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1801"
+    "docs/DETAILS.md:1813"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -63168,13 +63527,13 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2028,
+     "line": 2081,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6345,
+     "line": 6534,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63556,7 +63915,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1537"
+    "docs/DETAILS.md:1549"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -63569,6 +63928,5 @@
    "retire_after": "",
    "retired_in": ""
   }
- ],
- "count": 1543
+ ]
 }
