@@ -704,3 +704,27 @@ You can turn each feature off separately.
   long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
   limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
   the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
+
+### Optional INT8 prompt processing on Apple10
+
+Both modes are off by default. They require Metal 4 and Metal optimization. INT8 rounds
+weights and activations, so answers can change. Set either mode to `0` to turn it off.
+
+- `STRATA_METAL_DENSE_I8=row` uses one scale per row for dense projections. `1` also
+  selects `row`. Use `k256` for a separate scale per block of 256 input values.
+  The batch needs at least 128 rows. `STRATA_METAL_DENSE_I8_MIN_N` sets the minimum
+  output width and `STRATA_METAL_DENSE_I8_MIN_K` sets the minimum input width. Both
+  default to 1024. `STRATA_METAL_DENSE_I8_MAX_K` defaults to `0` (no extra limit).
+  Row mode supports input widths up to 131072.
+- `STRATA_METAL_DENSE_I8_XCACHE` defaults to `1`. Projections that share the same
+  input can reuse its INT8 copy. Set it to `0` to convert the input for each product.
+  The per-layer weight cache has its own switch, `STRATA_METAL_DQ_CACHE_I8`.
+- With `--moe-agg`, `STRATA_METAL_MOE_I8=row` (or `1`) uses per-row scales for the
+  gate, up and down projections of eligible experts. Use `gu` to keep the down
+  projection in FP16, or `k256` to use blocks of 256 for the down projection only.
+  Eligible INT8 batches take priority over automatic MPP routing.
+  `STRATA_METAL_MOE_I8_MIN_ROWS` defaults to 128 rows per expert. Positive values
+  below 64 count as 64. Zero disables the INT8 split.
+- For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
+  bypass the Apple10 check for their respective modes. Both default to `0`.
+  They still require a mode to be selected and Metal 4 matrix support.

@@ -87,17 +87,23 @@ def main() -> int:
     ):
         base_env.pop(k, None)
 
+    moe_i8_env = os.environ.get("STRATA_METAL_MOE_I8", "").strip().lower() not in ("", "0", "off", "false", "no")
+
     def has_moe_gather(text: str) -> bool:
-        return "poly_gather_half_v8" in text
+        return "poly_gather_half_v8" in text or (moe_i8_env and "poly_gather_i8_row" in text)
 
     def has_moe_gather_prof(prof_k: dict[str, int]) -> bool:
-        return prof_k.get("poly_gather_half_v8", 0) > 0
+        return prof_k.get("poly_gather_half_v8", 0) > 0 or (moe_i8_env and prof_k.get("poly_gather_i8_row", 0) > 0)
 
     def has_moe_dq(text: str) -> bool:
-        return "poly_dq_q8_0" in text
+        return "poly_dq_q8_0" in text or (
+            moe_i8_env and ("poly_dq_i8_row_moe_q8_0" in text or "poly_dq_i8_k256_moe_q8_0" in text)
+        )
 
     def has_moe_dq_prof(prof_k: dict[str, int]) -> bool:
-        return prof_k.get("poly_dq_q8_0", 0) > 0
+        return prof_k.get("poly_dq_q8_0", 0) > 0 or (
+            moe_i8_env and (prof_k.get("poly_dq_i8_row_moe_q8_0", 0) > 0 or prof_k.get("poly_dq_i8_k256_moe_q8_0", 0) > 0)
+        )
 
     toks_256 = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(256))
     toks_133 = ",".join(str((i * 5 + 1) % 240 + 1) for i in range(133))
@@ -138,7 +144,7 @@ def main() -> int:
     _, t_auto_agg, o_auto_agg, err_auto_agg = run_cli(
         qwen, toks_256, [], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
     )
-    assert has_moe_gather(err_auto_agg), ("default Metal did not execute poly_gather_half_v8", err_auto_agg)
+    assert has_moe_gather(err_auto_agg), ("default Metal did not execute an FP16 or INT8 gather", err_auto_agg)
     assert "poly_moe_gather_add_v4" in err_auto_agg, ("default Metal did not execute poly_moe_gather_add_v4", err_auto_agg)
     assert "poly_mm_idx_" not in err_auto_agg, ("default Metal unexpectedly executed poly_mm_idx_", err_auto_agg)
     assert o_auto_agg == o_def, (o_auto_agg, o_def)
@@ -147,7 +153,7 @@ def main() -> int:
     _, t_agg, o_agg, err_agg = run_cli(
         qwen, toks_256, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
     )
-    assert has_moe_gather(err_agg), ("--moe-agg did not execute poly_gather_half_v8", err_agg)
+    assert has_moe_gather(err_agg), ("--moe-agg did not execute an FP16 or INT8 gather", err_agg)
     assert "poly_moe_gather_add_v4" in err_agg, ("--moe-agg did not execute poly_moe_gather_add_v4", err_agg)
     assert "poly_mm_idx_" not in err_agg, ("--moe-agg unexpectedly executed poly_mm_idx_", err_agg)
     assert o_agg == o_def, (o_agg, o_def)
@@ -159,7 +165,7 @@ def main() -> int:
     _, t_64_agg, o_64_agg, err_64_agg = run_cli(
         qwen, toks_64, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
     )
-    assert has_moe_gather(err_64_agg), ("2-pack --moe-agg did not execute poly_gather_half_v8", err_64_agg)
+    assert has_moe_gather(err_64_agg), ("2-pack --moe-agg did not execute an FP16 or INT8 gather", err_64_agg)
     assert "poly_moe_gather_add_v4" in err_64_agg, ("2-pack --moe-agg did not execute poly_moe_gather_add_v4", err_64_agg)
     assert "poly_mm_idx_" not in err_64_agg, ("2-pack --moe-agg unexpectedly executed poly_mm_idx_", err_64_agg)
     assert o_64_agg == o_64_def, (o_64_agg, o_64_def)
@@ -219,7 +225,7 @@ def main() -> int:
         },
         with_draft=False,
     )
-    assert has_moe_gather(err_sme_f16), ("mixed SME2 did not execute GPU poly_gather_half_v8", err_sme_f16)
+    assert has_moe_gather(err_sme_f16), ("mixed SME2 did not execute GPU an FP16 or INT8 gather", err_sme_f16)
     assert "poly_mm_idx_" not in err_sme_f16, ("mixed SME2 unexpectedly executed poly_mm_idx_", err_sme_f16)
     assert o_sme_f16 == o_def, (o_sme_f16, o_def)
     assert_top1_close(t_sme_f16, t_def, "qwen_256_agg_sme_mixed_f16", tol=5e-3)
@@ -245,7 +251,7 @@ def main() -> int:
         },
         with_draft=False,
     )
-    assert "poly_gather_half_v8" not in err_sme_all, (
+    assert "poly_gather_half_v8" not in err_sme_all and "poly_gather_i8_row" not in err_sme_all, (
         "100% CPU SME2 should skip GPU MoE kernels", err_sme_all
     )
     assert "poly_moe_gather_add_v4" not in err_sme_all, ("100% CPU SME2 should skip GPU moe_gather_add", err_sme_all)
@@ -448,7 +454,12 @@ def main() -> int:
         {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
         with_draft=False, max_ctx=1024,
     )
-    assert "poly_dq_" not in err_512_agg0, ("default --moe-agg (DQ_MIN_ROWS=0) unexpectedly ran poly_dq_", err_512_agg0)
+    if moe_i8_env:
+        assert "poly_dq_q8_0" not in err_512_agg0, (
+            "default --moe-agg (DQ_MIN_ROWS=0) unexpectedly ran FP16 poly_dq_q8_0", err_512_agg0
+        )
+    else:
+        assert "poly_dq_" not in err_512_agg0, ("default --moe-agg (DQ_MIN_ROWS=0) unexpectedly ran poly_dq_", err_512_agg0)
     assert o_512_agg0 == o_512_def, (o_512_agg0, o_512_def)
     assert_top1_close(t_512_agg0, t_512_def, "qwen_512_agg_default")
     base_gather_add = kernel_calls(err_512_agg0, "poly_moe_gather_add_v4")
@@ -464,7 +475,7 @@ def main() -> int:
         },
         with_draft=False, max_ctx=1024,
     )
-    assert has_moe_dq(err_512_w3b), ("STRATA_METAL_MOE_DQ_MIN_ROWS=128 did not execute poly_dq_q8_0", err_512_w3b)
+    assert has_moe_dq(err_512_w3b), ("STRATA_METAL_MOE_DQ_MIN_ROWS=128 did not execute Q8_0 dequantization", err_512_w3b)
     w3b_gather_add = kernel_calls(err_512_w3b, "poly_moe_gather_add_v4")
     assert w3b_gather_add <= base_gather_add + 8, (
         "STRATA_METAL_MOE_DQ_MIN_ROWS fragmented sub-batches",
@@ -497,6 +508,9 @@ def main() -> int:
     for env_k, bad_vals in (
         ("STRATA_METAL_MOE_DQ_MIN_ROWS", ("-1", "abc")),
         ("STRATA_METAL_MOE_AGG_WINDOW", ("0", "3072", "5000", "65536", "bogus")),
+        ("STRATA_METAL_MOE_I8", ("bogus",)),
+        ("STRATA_METAL_MOE_I8_MIN_ROWS", ("-1", "abc", " 128", "+128")),
+        ("STRATA_METAL_MOE_I8_FORCE", ("maybe",)),
         ("STRATA_METAL_DQ_CACHE", ("maybe",)),
         ("STRATA_METAL_DQ_CACHE_I8", ("maybe",)),
         ("STRATA_METAL_DQ_CACHE_MIB", ("-1", "abc")),
@@ -518,7 +532,7 @@ def main() -> int:
     _, t_lfm_agg, o_lfm_agg, err_lfm_agg = run_cli(
         lfm, toks_160, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
     )
-    assert has_moe_gather(err_lfm_agg), ("lfm --moe-agg did not execute poly_gather_half_v8", err_lfm_agg)
+    assert has_moe_gather(err_lfm_agg), ("lfm --moe-agg did not execute an FP16 or INT8 gather", err_lfm_agg)
     assert "poly_moe_gather_add_v4" in err_lfm_agg, ("lfm --moe-agg did not execute poly_moe_gather_add_v4", err_lfm_agg)
     assert "poly_mm_idx_" not in err_lfm_agg, ("lfm --moe-agg unexpectedly executed poly_mm_idx_", err_lfm_agg)
     assert o_lfm_agg == o_lfm_def, (o_lfm_agg, o_lfm_def)
@@ -743,7 +757,7 @@ def main() -> int:
                 f"all_cached=1 ({mem_mode}) --moe-agg did not execute poly_moe_gather_add_v4", prof_ac_agg
             )
             assert has_moe_gather_prof(prof_ac_agg), (
-                f"all_cached=1 ({mem_mode}) --moe-agg did not execute poly_gather_half_v8", prof_ac_agg
+                f"all_cached=1 ({mem_mode}) --moe-agg did not execute an FP16 or INT8 gather", prof_ac_agg
             )
             assert o_ac_agg == o_ac_base, (mem_mode, o_ac_agg, o_ac_base)
             assert_top1_close(t_ac_agg, t_ac_base, f"qwen4_512_all_cached_{mem_mode}_agg", tol=2e-3)
@@ -766,7 +780,7 @@ def main() -> int:
         )
         assert prof_ac64_dq128.get("poly_moe_gather_add_v4", 0) > 0, prof_ac64_dq128
         assert has_moe_dq_prof(prof_ac64_dq128), (
-            "all_cached=1 b=64 MOE_DQ_MIN_ROWS=128 did not trigger MoE poly_dq_q8_0", prof_ac64_dq128
+            "all_cached=1 b=64 MOE_DQ_MIN_ROWS=128 did not trigger MoE Q8_0 dequantization", prof_ac64_dq128
         )
         assert o_ac64_dq128 == o_ac64_base, (o_ac64_dq128, o_ac64_base)
         assert_top1_close(t_ac64_dq128, t_ac64_base, "qwen4_512_b64_all_cached_moe_dq", tol=2e-3)
@@ -885,6 +899,8 @@ def main() -> int:
             env.update({
                 "STRATA_METAL_TEST_GPU_CORES": "64",
                 "STRATA_METAL_MOE_MPP": "0",
+                "STRATA_METAL_MOE_I8": "0",
+                "STRATA_METAL_DENSE_I8": "0",
                 "STRATA_METAL_PROF": "1",
                 "STRATA_METAL_PROF_JSON": str(prof_json),
             })
@@ -917,6 +933,8 @@ def main() -> int:
             env.update({
                 "STRATA_METAL_TEST_GPU_CORES": "64",
                 "STRATA_METAL_MOE_MPP": "0",
+                "STRATA_METAL_MOE_I8": "0",
+                "STRATA_METAL_DENSE_I8": "0",
             })
             env.update(extra_env)
             cmd = [

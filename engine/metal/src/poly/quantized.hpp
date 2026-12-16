@@ -7,6 +7,29 @@ struct MmvqIds;
 // Run all picks, but choose the K1 reduction width for one independent sequence.
 bool native_mmvq_ids(int type, const MmvqIds& a, int count, int ni, int no, void* stream, int picks_per_seq);
 }
+namespace strata::poly {
+/// Alias-safe epoch guard for reusing X_i8 + Xs inside dq_store across SameX dense INT8 prefill calls.
+/// Epoch 0 disables caching / never reuses. Active epoch is thread_local so concurrent threads never clobber
+/// each other and restoring epoch 0 never wipes a cached entry until invalidated or overwritten.
+uint64_t dense_i8_x_epoch() noexcept;
+void set_dense_i8_x_epoch(uint64_t epoch) noexcept;
+void invalidate_dense_i8_x_cache() noexcept;
+void invalidate_dense_i8_x_cache_if(uint64_t epoch) noexcept;
+/// Runtime ablation toggle for STRATA_METAL_DENSE_I8_XCACHE (default on when STRATA_METAL_DENSE_I8 is active).
+void set_dense_i8_x_cache_enabled(bool on) noexcept;
+/// RAII guard that sets the calling thread's dense INT8 X_i8 cache epoch and restores the previous epoch on exit.
+struct DenseI8EpochScope {
+    uint64_t prev = 0;
+    explicit DenseI8EpochScope(uint64_t ep) noexcept : prev(dense_i8_x_epoch()) {
+        set_dense_i8_x_epoch(ep);
+    }
+    ~DenseI8EpochScope() {
+        set_dense_i8_x_epoch(prev);
+    }
+    DenseI8EpochScope(const DenseI8EpochScope&) = delete;
+    DenseI8EpochScope& operator=(const DenseI8EpochScope&) = delete;
+};
+}
 namespace strata::poly::metal_detail {
 struct QArgs {
     const void* p[24]{};
@@ -39,6 +62,9 @@ void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,voi
 void allow_mm_rows(bool on);
 /// mm.metal's tile as "rows,outputs,values,simdgroups" (an instance mm.metal has); null: the default.  For benchmarks.
 void set_mm_tile(const char* tile);
+/// Test hook: mode -1 = env default, 0 = off, 1 = k256, 2 = row; force_non_a10 bypasses is_apple10() guard;
+/// min_n / min_k / max_k >= 0 override the shape gates (-1 keeps env default; max_k = 0 means unlimited).
+void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on.
@@ -48,11 +74,26 @@ bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DQ_CACHE_I8.
 void set_dq_cache_i8_enabled_for_test(int mode);
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
+/// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 void* dq_store_ensure(size_t bytes);
 size_t dq_store_max_bytes() noexcept;
 /// Read-only diagnostics for DqStore geometric power-of-2 capacity and retired-slab bytes.
 size_t dq_store_cap_bytes() noexcept;
 size_t dq_store_retired_bytes() noexcept;
+/// Thread-local RAII guard to keep Mmq::mul() on FP16 even when STRATA_METAL_DENSE_I8 is active
+/// (e.g., STRATA_METAL_MOE_I8=gu down-projection fallback for non-by_at / cold experts).
+struct ScopedSuppressDenseI8 {
+    bool prev = false;
+    explicit ScopedSuppressDenseI8(bool suppress = true) noexcept;
+    ~ScopedSuppressDenseI8() noexcept;
+    ScopedSuppressDenseI8(const ScopedSuppressDenseI8&) = delete;
+    ScopedSuppressDenseI8& operator=(const ScopedSuppressDenseI8&) = delete;
+};
+/// Whether SameX should assign epochs for INT8 reuse on this device.
+bool dense_i8_x_cache_active() noexcept;
+/// Test counters for dense INT8 X_i8 cache verification.
+uint64_t dense_i8_x_cache_hits() noexcept;
+uint64_t dense_i8_x_cache_misses() noexcept;
 /// Diagnostics for layer-local dense FP16 / INT8 dequant cache tests.
 struct DqCacheStats {
     uint64_t hits = 0;
