@@ -47,11 +47,14 @@ SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
 USE_RADIX_PREFIX=""
+STAGE_MIB_OVERRIDE=""
+STAGE_FIT_FLAG=""
+MOE_AGG_FLAG=""
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="0"
+USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-1}"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
@@ -73,11 +76,11 @@ usage() {
 内置模式 (--mode):
   multi            [默认] 32K 多路长上下文最佳参数（<48 GB 自动启用 BasinKV Paged+CoW+Q8_0+QSA + fp16 快照；>=48 GB 保持无损 --kv-whole --kv q8_0 + 2路并发 + 共享前缀持久化 + 对话缓存）
   linger           Linger 按内存自动分档模式（全档位默认真多路并发，推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 256 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
+                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 384 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
                      - 19–47 GB Mac (24/32/36 GB): 32K 2 路 BasinKV QSA（pool 512/768 MiB + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
                      - 48–95 GB Mac (48/64 GB): 64K 4 路 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
                      - >=96 GB Mac (96/128/256 GB): 128K 8 路旗舰 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 8192 MiB 对话缓存 + 8192 MiB 共享前缀 + decode_quantum=16 + 思考预算默认不限）
-  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
+  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 384 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
@@ -99,9 +102,12 @@ usage() {
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
-  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
+  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 传 1024，符合条件的 >=64 GB Apple10 由引擎提升到 4096）
   --radix-prefix             启用动态 Radix 前缀复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
   --no-radix-prefix          关闭动态 Radix 前缀复用（所有模式均可用）
+  --stage-mib <N>            固定专家暂存缓冲区大小（正整数 MiB，不可与 --stage-fit 同用）
+  --stage-fit / --no-stage-fit  启用或关闭专家暂存缓冲区自动定容（默认由引擎自动调优）
+  --moe-agg / --no-moe-agg      启用或关闭跨批次专家聚合（默认由引擎自动调优）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --no-basinkv               显式关闭 BasinKV（即使在 <48 GB 多路或 >=32K 上下文下也使用稠密 Q8_0 KV）
@@ -110,8 +116,8 @@ usage() {
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；默认关闭，仅占 0.41 MB）
-  --no-draft-vocab           关闭草稿词表（默认即关闭）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；文件存在时默认开启，仅占 0.41 MB）
+  --no-draft-vocab           关闭草稿词表（也可设置 USE_DRAFT_VOCAB=0）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
@@ -125,7 +131,8 @@ usage() {
 说明:
   * 脚本在所有模式下默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
-  * 本脚本不设置 STRATA_POLY_STAGE_RING（--stage-ring）与 STRATA_POLY_SME_PREFILL（M4 及更新芯片的 SME2 短提示路径，设为 auto 开启），二者按引擎自身默认，需要时在启动前自行设置。
+  * --stage-fit 和 --moe-agg 未指定时由引擎选择，可设 STRATA_METAL_AUTOTUNE=0 关闭自动调优。暂存环默认跟随 --metal-optimize，可用 -- --stage-ring 0 关闭。
+  * 仅 Apple M5 Ultra 在未设置时使用 STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4、STRATA_METAL_MOE_DQ_MIN_ROWS=640。INT8 计算默认关闭。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
@@ -180,6 +187,9 @@ while [ $# -gt 0 ]; do
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
     --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
     --no-radix-prefix) USE_RADIX_PREFIX="0"; shift;;
+    --stage-mib) need_val "$@"; STAGE_MIB_OVERRIDE="$2"; shift 2;;
+    --stage-fit|--no-stage-fit) STAGE_FIT_FLAG="$1"; shift;;
+    --moe-agg|--no-moe-agg) MOE_AGG_FLAG="$1"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; DISABLE_BASINKV="0"; shift;;
     --no-basinkv) DISABLE_BASINKV="1"; FORCE_BASINKV="0"; shift;;
@@ -221,6 +231,17 @@ if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   case "$PROMPT_BATCH_OVERRIDE" in
     *[!0-9]*|0) echo "错误: --prompt-batch 必须是正整数，收到 '$PROMPT_BATCH_OVERRIDE'" >&2; exit 2;;
   esac
+fi
+
+if [ -n "$STAGE_MIB_OVERRIDE" ]; then
+  if ! [[ "$STAGE_MIB_OVERRIDE" =~ ^[0-9]*[1-9][0-9]*$ ]]; then
+    echo "错误: --stage-mib 必须是正整数，收到 '$STAGE_MIB_OVERRIDE'" >&2
+    exit 2
+  fi
+  if [ "$STAGE_FIT_FLAG" = "--stage-fit" ]; then
+    echo "错误: --stage-mib 与 --stage-fit 互斥，不能同时指定" >&2
+    exit 2
+  fi
 fi
 
 if [ -n "$WINDOW_OVERRIDE" ]; then
@@ -348,18 +369,14 @@ elif [ "$RAM_GB" -ge 48 ] && [ "$FORCE_FAST" != "1" ]; then
   USE_PARTIAL_OPT="0"
 fi
 
-# Proportional unified-memory host floor matching metal_poly_setup.default_min_free_mib()
-if [ "$RAM_GB" -le 16 ]; then
-  MIN_FREE_MIB="1024"
-elif [ "$RAM_GB" -le 18 ]; then
-  MIN_FREE_MIB="1152"
-elif [ "$RAM_GB" -le 24 ]; then
-  MIN_FREE_MIB="1536"
-else
-  MIN_FREE_MIB="2560"
+# Match the engine's unified-memory floor for every sub-32 GiB tier.
+MIN_FREE_MIB="2560"
+if [ "$RAM_GB" -gt 0 ] && [ "$RAM_GB" -lt 32 ]; then
+  MIN_FREE_MIB=$(( RAM_GB * 1024 / 16 ))
+  if [ "$MIN_FREE_MIB" -lt 512 ]; then MIN_FREE_MIB="512"; fi
 fi
 
-# Remove <=24 GB small-Mac crutches on >=32 GB Macs while keeping <=24 GB protections intact
+# Keep 1024 as the engine's auto value. Eligible Apple10 Macs promote it to 4096.
 if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   PROMPT_BATCH="$PROMPT_BATCH_OVERRIDE"
 elif [ "$RAM_GB" -ge 32 ]; then
@@ -387,6 +404,11 @@ ARGS=(
   "$PLE_FLAG"
   "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
 )
+
+# Leave omitted switches to the engine, including STRATA_METAL_AUTOTUNE=0.
+if [ -n "$STAGE_MIB_OVERRIDE" ]; then ARGS+=("--stage-mib" "$STAGE_MIB_OVERRIDE"); fi
+if [ -n "$STAGE_FIT_FLAG" ]; then ARGS+=("$STAGE_FIT_FLAG"); fi
+if [ -n "$MOE_AGG_FLAG" ]; then ARGS+=("$MOE_AGG_FLAG"); fi
 
 if [ "$RAM_GB" -lt 32 ]; then
   ARGS+=("--defer-rank" "0")
@@ -567,7 +589,7 @@ append_basinkv_args() {
 
 default_basinkv_pool_mib() {
   if [ "$RAM_GB" -le 18 ]; then
-    echo "320"
+    echo "384"
   elif [ "$RAM_GB" -le 24 ]; then
     echo "512"
   elif [ "$RAM_GB" -le 48 ]; then
@@ -602,7 +624,7 @@ if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
   if [ "$DISABLE_BASINKV" = "1" ]; then
     ARGS+=("--kv" "q8_0")
   else
-    append_basinkv_args "256"
+    append_basinkv_args "$(default_basinkv_pool_mib)"
   fi
   ARGS+=("--batch-mtp" "auto")
   if [ "$USE_PARTIAL_OPT" = "1" ]; then
@@ -835,13 +857,27 @@ if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
   export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
 fi
 
+CHIP_BRAND="${POLYSTRATA_TEST_CHIP:-$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)}"
+if [ "$CHIP_BRAND" = "Apple M5 Ultra" ]; then
+  # Preserve explicit values (including zero). Thresholds alone do not enable INT8.
+  export STRATA_METAL_DENSE_I8_MIN_N="${STRATA_METAL_DENSE_I8_MIN_N-256}"
+  export STRATA_METAL_DENSE_I8_MIN_K="${STRATA_METAL_DENSE_I8_MIN_K-512}"
+  export STRATA_POLY_MTP_WINDOW="${STRATA_POLY_MTP_WINDOW-4}"
+  export STRATA_METAL_MOE_DQ_MIN_ROWS="${STRATA_METAL_MOE_DQ_MIN_ROWS-640}"
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}${STRATA_TRACE_EVENTS:+ STRATA_TRACE_EVENTS=$STRATA_TRACE_EVENTS}"
-  if [ -n "${STRATA_METAL_BASINKV_QSA_PREFILL:-}" ]; then
-    echo "ENV: STRATA_METAL_BASINKV_QSA_PREFILL=$STRATA_METAL_BASINKV_QSA_PREFILL"
-  fi
+  printf 'ENV:'
+  for name in STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED \
+              STRATA_METAL_STAGE_SORT STRATA_METAL_STAGERS STRATA_METAL_AUTOTUNE \
+              STRATA_METAL_DENSE_I8_MIN_N STRATA_METAL_DENSE_I8_MIN_K STRATA_POLY_MTP_WINDOW \
+              STRATA_METAL_MOE_DQ_MIN_ROWS STRATA_METAL_DENSE_I8 STRATA_METAL_MOE_I8 \
+              STRATA_TRACE_EVENTS STRATA_METAL_BASINKV_QSA_PREFILL; do
+    if [ -n "${!name-}" ]; then printf ' %s=%s' "$name" "${!name}"; fi
+  done
+  printf '\n'
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0

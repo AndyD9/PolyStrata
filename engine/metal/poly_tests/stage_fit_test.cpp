@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "poly_memory_defaults.hpp"
 #include "runtime.hpp"
 
 #include <algorithm>
@@ -239,12 +240,33 @@ void test_parse_metal_moe_agg_window_env() {
 }
 #endif
 
+void test_poly_default_conversation_min_free_mib() {
+    using strata::poly::poly_default_conversation_min_free_mib;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+
+    CHECK(poly_default_conversation_min_free_mib(0, true) == 2560);
+    CHECK(poly_default_conversation_min_free_mib(0, false) == 2560);
+    CHECK(poly_default_conversation_min_free_mib(4 * GiB, true) == 512);
+    CHECK(poly_default_conversation_min_free_mib(8 * GiB, true) == 512);
+    CHECK(poly_default_conversation_min_free_mib(16 * GiB, true) == 1024);
+    CHECK(poly_default_conversation_min_free_mib(18 * GiB, true) == 1152);
+    CHECK(poly_default_conversation_min_free_mib(24 * GiB, true) == 1536);
+    CHECK(poly_default_conversation_min_free_mib(32 * GiB - 1, true) == 2047);
+    CHECK(poly_default_conversation_min_free_mib(32 * GiB, true) == 2560);
+    CHECK(poly_default_conversation_min_free_mib(256 * GiB, true) == 2560);
+
+    for (uint64_t gb : {uint64_t(8), uint64_t(16), uint64_t(18), uint64_t(24), uint64_t(32), uint64_t(256)}) {
+        CHECK(poly_default_conversation_min_free_mib(gb * GiB, false) == 2560);
+    }
+}
+
 }   // namespace
 
 int main() {
     test_zero_and_bounds();
     test_ring_and_non_ring_formulas();
     test_per_layer_ring_plan();
+    test_poly_default_conversation_min_free_mib();
 #if defined(STRATA_GPU_METAL)
     test_parse_metal_bool_env();
     test_parse_metal_moe_agg_window_env();

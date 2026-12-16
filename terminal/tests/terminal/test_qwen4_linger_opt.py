@@ -902,6 +902,14 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         self.assertIn("--ple-mmap", seen)
         self.assertEqual(sorted(seen - parsed - {"--basinkv-pool-mib"}), [])
 
+    def test_run_qwen4_excludes_held_features(self):
+        launcher = RUN_QWEN4_SH.read_text(encoding="utf-8")
+        for held in ("STRATA_METAL_Q4_PREFILL_F16", "STRATA_METAL_QSA_DECODE_FAST",
+                     "STRATA_METAL_GDN_CHUNK", "STRATA_METAL_GDN_FUSE", "STRATA_METAL_Q4_GR_HALF",
+                     "STRATA_METAL_Q4_DEFER_GR", "STRATA_METAL_DMTP_MMA", "STRATA_METAL_DF2_",
+                     "--prefill-cold-min-weight", "STRATA_METAL_MTP_CHAIN"):
+            self.assertNotIn(held, launcher)
+
     @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_launcher_dry_run_modes_and_ram_scaling(self):
         self.assertTrue(RUN_QWEN4_SH.is_file(), f"missing launcher: {RUN_QWEN4_SH}")
@@ -910,11 +918,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
 
-            def dry_run_full(ram_gb: int, *extra: str, extra_env: dict | None = None) -> tuple[str, dict]:
-                env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
-                env.pop("STRATA_TRACE_EVENTS", None)
+            def dry_run_full(ram_gb: int, *extra: str, extra_env: dict | None = None, **overrides: str) -> tuple[str, dict]:
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
+                env.update(POLYSTRATA_TEST_RAM_GB=str(ram_gb), POLYSTRATA_BIN=str(Path(td) / "no-engine"))
                 if extra_env:
                     env.update(extra_env)
+                env.update(overrides)
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                      "--dry-run", *extra],
@@ -961,6 +971,10 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(args.count("--snap-dtype"), 1)
                 self.assertIn("--prefill-prefetch", args)
 
+            for mode in ("linger", "linger-batch2", "multi"):
+                args = dry_run(16, "--mode", mode)["args"]
+                self.assertEqual(P.flag_value(args, "--basinkv-pool-mib"), "384", mode)
+
             # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
             cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
             self.assertEqual(cfg_budget["effort_position"], "end")
@@ -968,7 +982,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 / 96 / 128 / 256 GB Macs,
             # matching metal_poly_setup.recommend_linger_tier() 1-to-1 and removing <=24 GB crutches on >=32 GB Macs
-            for ram_gb in (16, 18, 24, 32, 36, 48, 64, 96, 128, 256):
+            for ram_gb in (8, 16, 18, 24, 28, 32, 36, 48, 64, 96, 128, 256):
                 with self.subTest(linger_auto_ram_gb=ram_gb):
                     tier = P.recommend_linger_tier(ram_gb)
                     stdout, cfg = dry_run_full(ram_gb, "--mode", "linger")
@@ -1049,6 +1063,51 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
+            # Only explicit staging and aggregation choices should reach the engine.
+            toggles = {"--stage-fit", "--no-stage-fit", "--moe-agg", "--no-moe-agg"}
+            for mode in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
+                out, cfg = dry_run_full(16, "--mode", mode)
+                self.assertNotIn("STRATA_METAL_AUTOTUNE=", out)
+                self.assertTrue(toggles.isdisjoint(cfg["args"]), mode)
+                self.assertNotIn("--stage-mib", cfg["args"])
+            out, cfg = dry_run_full(16, STRATA_METAL_AUTOTUNE="0")
+            self.assertIn("STRATA_METAL_AUTOTUNE=0", out)
+            self.assertTrue(toggles.isdisjoint(cfg["args"]))
+            for flags in (("--stage-fit", "--moe-agg"), ("--no-stage-fit", "--no-moe-agg"),
+                          ("--no-stage-fit", "--moe-agg"), ("--stage-fit", "--no-moe-agg")):
+                _, cfg = dry_run_full(16, *flags, STRATA_METAL_AUTOTUNE="0")
+                self.assertEqual([a for a in cfg["args"] if a in toggles], list(flags))
+            args = dry_run(16, "--stage-fit", "--no-stage-fit", "--moe-agg", "--no-moe-agg", "--stage-mib", "192")["args"]
+            self.assertEqual([a for a in args if a in toggles], ["--no-stage-fit", "--no-moe-agg"])
+            self.assertEqual(P.flag_value(args, "--stage-mib"), "192")
+            for bad in (("--stage-fit", "--stage-mib", "128"), ("--stage-mib", "128", "--stage-fit"),
+                        ("--stage-mib", "0"), ("--stage-mib", "-1"), ("--stage-mib", "abc")):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(subprocess.CalledProcessError) as cm:
+                        dry_run(16, *bad)
+                    self.assertEqual(cm.exception.returncode, 2)
+                    self.assertIn("--stage-mib", cm.exception.stderr)
+
+            # The 1024 argument lets the engine promote eligible Apple10 Macs to 4096.
+            ultra = {"STRATA_METAL_DENSE_I8_MIN_N": "256", "STRATA_METAL_DENSE_I8_MIN_K": "512",
+                     "STRATA_POLY_MTP_WINDOW": "4", "STRATA_METAL_MOE_DQ_MIN_ROWS": "640"}
+            for chip in ("Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M6 Ultra"):
+                out, cfg = dry_run_full(64, POLYSTRATA_TEST_CHIP=chip)
+                self.assertEqual(P.flag_value(cfg["args"], "--prompt-batch"), "1024", chip)
+                self.assertNotIn("STRATA_METAL_DENSE_I8=", out)
+                self.assertNotIn("STRATA_METAL_MOE_I8=", out)
+                for key, value in ultra.items():
+                    if chip == "Apple M5 Ultra":
+                        self.assertIn(f"{key}={value}", out, chip)
+                    else:
+                        self.assertNotIn(f"{key}=", out, chip)
+            custom = {"STRATA_METAL_DENSE_I8_MIN_N": "0", "STRATA_METAL_DENSE_I8_MIN_K": "128",
+                      "STRATA_POLY_MTP_WINDOW": "6", "STRATA_METAL_MOE_DQ_MIN_ROWS": "0"}
+            out, cfg = dry_run_full(128, "--prompt-batch", "512", POLYSTRATA_TEST_CHIP="Apple M5 Ultra", **custom)
+            self.assertEqual(P.flag_value(cfg["args"], "--prompt-batch"), "512")
+            for key, value in custom.items():
+                self.assertIn(f"{key}={value}", out)
+
             # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
             # and --trace / --trace-events opt-in forwards --trace-events cleanly
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
@@ -1124,16 +1183,22 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
 
-            # --draft-vocab-file is opt-in: off by default, on with --draft-vocab, and --no-draft-vocab wins after it
+            # Use the bundled vocabulary by default. Explicit flags take priority over the environment.
             vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
             for ram_gb in (16, 48):
                 for mode in ("linger", "multi", "single"):
-                    self.assertNotIn("--draft-vocab-file", dry_run(ram_gb, "--mode", mode)["args"], (ram_gb, mode))
+                    default = dry_run(ram_gb, "--mode", mode)["args"]
+                    self.assertEqual(str(Path(P.flag_value(default, "--draft-vocab-file")).resolve()), vocab_bin)
+                    self.assertEqual(default.count("--draft-vocab-file"), 1)
                     on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
                     self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
                     self.assertEqual(on.count("--draft-vocab-file"), 1)
                     self.assertNotIn("--draft-vocab-file",
                                      dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
+            _, disabled = dry_run_full(16, USE_DRAFT_VOCAB="0")
+            self.assertNotIn("--draft-vocab-file", disabled["args"])
+            _, enabled = dry_run_full(16, "--draft-vocab", USE_DRAFT_VOCAB="0")
+            self.assertEqual(enabled["args"].count("--draft-vocab-file"), 1)
 
             # --api-monitor is opt-in (default off, sets cfg["api_monitor"] = True when passed, documented in --help)
             out_base, cfg_base_mon = dry_run_full(16, "--mode", "linger")
@@ -1207,7 +1272,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
 
-            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 320, conv 1024)
+            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 384, conv 1024)
             cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
             a_lb2 = cfg_lb2["args"]
             self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
@@ -1219,7 +1284,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-index"), "sphere")
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-kv-quant"), "wht_int4")
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-hot-quant"), "q8_0")
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "320")
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "384")
             self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
             self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
             self.assertEqual(P.flag_value(a_lb2, "--consensus-bias"), "0.8")
