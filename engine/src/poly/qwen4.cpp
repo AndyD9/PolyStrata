@@ -53,6 +53,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include "ple_warmer_os.hpp"
 
 namespace strata::poly {
 
@@ -82,26 +83,6 @@ constexpr int kConv = 4;
 constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr size_t kScoreFloats = size_t(16) << 20;
 constexpr size_t kQ8WorkRows = 2048;
-
-void drop_ple_mmap_pages(const uint8_t* p, size_t n) {
-#if defined(__APPLE__)
-    const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
-    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
-    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
-    if (p && b > a) {
-        (void) msync((void*) a, b - a, MS_INVALIDATE);
-        (void) madvise((void*) a, b - a, MADV_DONTNEED);
-    }
-#elif defined(__linux__)
-    const size_t pg = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096);
-    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
-    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
-    if (p && b > a) (void) madvise((void*) a, b - a, MADV_DONTNEED);
-#else
-    (void) p;
-    (void) n;
-#endif
-}
 
 }  // namespace
 
@@ -597,7 +578,7 @@ void Qwen4::load_geometry() {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
                     std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
-                    drop_ple_mmap_pages(table_bytes, payload);
+                    (void) drop_ple_mmap_pages(table_bytes, payload);
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
 #ifdef _WIN32
                     // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
@@ -3395,6 +3376,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
     if (n >= 4 && gather) gather->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
+    if (!ple_direct_ && ple_table_ && n > 0 && ple_n_heads_ > 0) {
+        const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+        const size_t rows_touched = saturating_mul_sz((size_t) n, (size_t) ple_n_heads_);
+        const size_t row_span = std::max(ple_row_bytes_, ple_os_page_bytes());
+        ple_warmer_.note_touched(saturating_mul_sz(rows_touched, row_span), total);
+    }
 
     if (direct_dst || !upload_gpu) {
         ple_inflight_ = false;
@@ -3887,41 +3874,52 @@ void Qwen4::on_loaded() {
 
 void Qwen4::start_ple_warmer() {
     if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
-        ple_warmer_.joinable())
+        ple_warmer_.active())
         return;
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
     const size_t avail = host_ram_available();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
+    const size_t conv_cache = conversation_cache_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
-    // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
-    if (!should_warm_ple_table(avail, total, pending_cold)) return;
-    ple_warm_stop_.store(false, std::memory_order_relaxed);
-    const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
-        constexpr size_t kChunk = size_t(4) << 20;
-#if defined(__APPLE__)
-        const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+    // holds the entire PLE table alongside pending cold routed experts, conversation cache, and >= 4 GiB headroom.
+    if (!should_warm_ple_table(avail, total, pending_cold, conv_cache)) return;
+    constexpr size_t kChunk = size_t(4) << 20;
+    const size_t pg = ple_os_page_bytes();
+#if defined(_WIN32)
+    // On Windows, release each warmed chunk from the active Working Set to the Standby List so
+    // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
+    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
 #else
-        constexpr size_t pg = 4096;
+    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
 #endif
-        volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__) || defined(__APPLE__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
-#endif
-            for (size_t i = 0; i < len; i += pg) sink ^= base[off + i];
-        }
-        (void) sink;
-    });
 }
 
 void Qwen4::stop_ple_warmer() {
-    ple_warm_stop_.store(true, std::memory_order_relaxed);
-    if (ple_warmer_.joinable()) ple_warmer_.join();
+    ple_warmer_.stop();
+}
+
+size_t Qwen4::drop_ple_pages(size_t target_bytes) {
+    if (target_bytes == 0 || !has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 ||
+        ple_row_bytes_ == 0) {
+        ple_warmer_.stop();
+        return 0;
+    }
+#if defined(STRATA_GPU_METAL)
+    if (d_ple_table_) {
+        ple_warmer_.stop();
+        return 0;
+    }
+#endif
+    const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    const bool force = (target_bytes == SIZE_MAX);
+    return ple_warmer_.drop_pages(ple_table_, total, force,
+                                  [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); });
+}
+
+size_t Qwen4::shrink_arch_host_ram(size_t target_bytes) {
+    return drop_ple_pages(target_bytes);
 }
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {

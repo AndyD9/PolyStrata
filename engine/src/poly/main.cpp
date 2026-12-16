@@ -6944,6 +6944,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0) {
+        o.conversation_cache_mib = cache.o.park_mib;
+    }
+
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
