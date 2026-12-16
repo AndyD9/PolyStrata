@@ -782,8 +782,8 @@ namespace {
 
 std::string disk_test_dir(const char* tag) {
     namespace fs = std::filesystem;
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    fs::path p = fs::temp_directory_path() / ("poly_conv_disk_" + std::string(tag) + "_" + std::to_string(now));
+    const std::string prefix = "poly_conv_disk_" + std::string(tag);
+    const fs::path p = unique_test_temp_dir(prefix.c_str());
     std::error_code ec;
     fs::remove_all(p, ec);
     fs::create_directories(p, ec);
@@ -8131,9 +8131,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     uint64_t digest() const { return h; }
                 };
                 using Writer = strata::poly::ConvDiskWriterT<R6Hasher>;
-                const auto tag = std::to_string(
-                    (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count());
-                const fs::path tmp = fs::temp_directory_path() / ("strata_poly_whi1670_r6_legacy_" + tag);
+                const fs::path tmp = unique_test_temp_dir("strata_poly_whi1670_r6_legacy");
                 std::error_code ec;
                 fs::remove_all(tmp, ec);
                 fs::create_directories(tmp, ec);
