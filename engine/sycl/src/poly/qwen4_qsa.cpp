@@ -841,10 +841,13 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
 }
 
 namespace {
-// q4_qsa_score_batch_force() (poly_tests/qsa_score_test.cpp): 1 or 0 whatever STRATA_SYCL_Q4_IDX_BATCH says, -1 follows it
+// q4_qsa_score_batch_force() (poly_tests/qsa_score_test.cpp): 1 or 0 whatever STRATA_SYCL_Q4_IDX_BATCH says and
+// however many rows, -1 follows the switch.  Below 8 rows (a verify window) the 8-token kernel leaves lanes idle and
+// is slower on an Arc B390 (2 rows over 8,192 blocks: 149 us against 47), so those keep a sub-group a block and token.
 int g_idx_batch_force = -1;
-bool idx_batch_on() {
+bool idx_batch_on(int rows) {
     if (g_idx_batch_force >= 0) return g_idx_batch_force != 0;
+    if (rows < 8) return false;
     static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_Q4_IDX_BATCH"); return !(e && e[0] == '0'); }();
     return on;
 }
@@ -856,7 +859,7 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
                   int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0 || max_blocks <= 0) return;
     const long long pos_l = (long long) pos;
-    if (idx_dim == 128 && idx_heads == 4 && rows > 1 && idx_batch_on()) {
+    if (idx_dim == 128 && idx_heads == 4 && rows > 1 && idx_batch_on(rows)) {
         // A prompt's scores (Qwen4: 4 heads of 128): a sub-group a block and 8 tokens, the 32 dots of the 8 tokens' 4
         // heads summed at once by warp_sums<32>() (31 exchanges in place of 160).  Each lane's part of a dot is the
         // kernel below's expression, each dot's sum warp_sum()'s additions, a token's heads added in the same order

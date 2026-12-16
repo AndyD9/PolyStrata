@@ -1,7 +1,8 @@
 // engine/sycl/poly_tests/qsa_score_test.cpp - q4_qsa_score() of a prompt batch: the batched kernel (a sub-group a block
 // and 8 tokens, warp_sums<32>()) gives the bits of a sub-group a block and token (STRATA_SYCL_Q4_IDX_BATCH=0), for
 // Qwen4's indexer (4 heads of 128), at batch sizes that fill 8 tokens or not, before and after the blocks run out.
-// Prints each kernel's time for a 1,024-token batch over 8,192 blocks (a 32K prompt's last batch).
+// Prints each kernel's time over 8,192 blocks (a 32K prompt's last batch) for 1,024 tokens and for a verify window's
+// 8, 5 and 2 (q4_qsa_score() takes the 8-token kernel from 8 rows).
 #include "poly/qwen4_kernels.hpp"
 
 #include <sycl/sycl.hpp>
@@ -53,19 +54,23 @@ int main() {
                             i / max_blocks, i % max_blocks, s0[i], s1[i]);
             }
         }
-    for (int batch : {0, 1, 0, 1}) {
-        q4_qsa_score_batch_force(batch);
-        std::vector<double> t;
-        for (int rep = 0; rep < 6; ++rep) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 10; ++i)
-                q4_qsa_score(dq, dp, ds, max_blocks, max_blocks, heads, dim, block, 31743, max_rows, nullptr, nullptr);
-            q.wait();
-            t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10);
+    for (int rows : {max_rows, 8, 5, 2})
+        for (int batch : {0, 1, 0, 1}) {
+            q4_qsa_score_batch_force(batch);
+            std::vector<double> t;
+            const int calls = rows == max_rows ? 10 : 200;
+            for (int rep = 0; rep < 6; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < calls; ++i)
+                    q4_qsa_score(dq, dp, ds, max_blocks, max_blocks, heads, dim, block, 31743, rows, nullptr, nullptr);
+                q.wait();
+                t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                            calls);
+            }
+            std::sort(t.begin() + 1, t.end());
+            std::printf("%s: %.1f us a call (%d tokens, 8,192 blocks)\n", batch ? "batched" : "a block and token", t[3],
+                        rows);
         }
-        std::sort(t.begin() + 1, t.end());
-        std::printf("%s: %.2f ms a call (1,024 tokens, 8,192 blocks)\n", batch ? "batched" : "a block and token", t[3]);
-    }
     q4_qsa_score_batch_force(-1);
     std::printf("%d of %d cases differ\n", bad, cases);
     sycl::free(dq, q); sycl::free(dp, q); sycl::free(ds, q);
