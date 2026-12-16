@@ -2788,6 +2788,7 @@ void DFlash2Drafter::tap_copy_rows(const float* src, int64_t src_stride, float* 
                           (size_t(rows - 1) * size_t(out_stride) + size_t(n_embd)) * 4u};
     const bool vec4 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u &&
                       (n_embd & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0;
+    a.n[1] = vec4 ? 1 : 0;
     const uint32_t gx = vec4 ? grid_div(n_embd >> 2, 256) : grid_div(n_embd, 256);
     run_df2("df2_tap_copy_rows", a, stream, {gx, uint32_t(rows), 1}, 256,
             {a.p, 2, true, nullptr, m, sz});
