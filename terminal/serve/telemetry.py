@@ -17,6 +17,7 @@ import collections
 import ctypes
 import os
 from strata_control import sysinfo
+from strata_control.childenv import windows_no_window_flags
 import re
 import struct
 import subprocess
@@ -620,7 +621,7 @@ def _dm_link_query():
           "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ')) }")
     try:
         done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=windows_no_window_flags())
     except (OSError, subprocess.SubprocessError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False

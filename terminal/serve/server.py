@@ -586,7 +586,13 @@ from serve import hy4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
-from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env  # noqa: E402
+from strata_control.childenv import (  # noqa: E402
+    arena_env,
+    limit_own_arenas,
+    merge_windows_no_window_kwargs,
+    quiet_crash_env,
+    windows_no_window_kwargs,
+)
 from strata_control import reader_room  # noqa: E402
 
 def _install_tls() -> None:
@@ -634,8 +640,7 @@ def popen(what: str, args: list, role: str = "engine", **kw):
     OSError.  On Windows the program gets no console window of its own (as serve/mcp.py's servers): a server started
     without a console (pythonw, a service, a launcher that hides it) would otherwise open one for the engine and one
     for the image encoder; their output goes through pipes and the log either way."""
-    if os.name == "nt":
-        kw.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    kw = merge_windows_no_window_kwargs(kw)
     try:
         return lifeline.popen(args, role, **kw)       # a child that cannot outlive this server (serve/lifeline.py)
     except OSError as e:
@@ -7492,7 +7497,7 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
         return None
     try:
         done = subprocess.run([str(probe), "--list-devices"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60, cwd=str(probe.parent), env=env,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              **windows_no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
@@ -9485,7 +9490,8 @@ class Service:
                 # #5987: its output is read (and passed on to this server's own output, as before) so that a refusal can
                 # carry the command's own reason
                 r = subprocess.run(cmd, shell=isinstance(cmd, str), timeout=self.before_load_timeout_s,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   **windows_no_window_kwargs())
                 hook_echo(r.stdout)
                 hook_echo(r.stderr, sys.stderr)
                 if r.returncode != 0:
@@ -16158,7 +16164,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 dirs = [str(exe.resolve().parent)] + [str(d) for d in (resolved.get("lib_dirs") or []) if Path(d).is_dir()]
                 env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
                 done = subprocess.run([str(exe), "--export-tokenizer", str(model_path), str(raw)],
-                                      capture_output=True, text=True, errors="replace", timeout=60, env=env)
+                                      capture_output=True, text=True, errors="replace", timeout=60, env=env,
+                                      **windows_no_window_kwargs())
                 if done.returncode == 0 and (raw / "tokenizer.hf.json").is_file() and (raw / "chat_template.jinja").is_file():
                     tok_mod.convert_files(raw / "tokenizer.hf.json", raw / "chat_template.jinja", tpath)
                     if (tpath / "vocab.json").exists():

@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from strata_control import vram_fit
-from strata_control.childenv import quiet_crash_env
+from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
 from strata_control import reader_room
 from strata_control import atomic as _atomic_mod
 from dataclasses import dataclass, field
@@ -931,9 +931,9 @@ class Runner:
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
-        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1, **kw)
+                             encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1,
+                             **windows_no_window_kwargs())
         self.children.append(p)
         return p
 
