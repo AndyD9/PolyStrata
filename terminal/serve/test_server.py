@@ -23,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service, SessionRefused, model_settings,
+                          PP_DONE_TAIL, Service, SessionRefused, _cli_pin_dir_from_args, configured_pin_dir, model_settings,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
@@ -1349,6 +1349,22 @@ class ToolCallRecoverySwitch(unittest.TestCase):
         for bad in ("false", 0, 1, None, "off"):
             with self.assertRaises(SystemExit):
                 tool_call_recovery_setting({"tool_call_recovery": bad})
+
+    def test_model_settings_preserves_tool_call_recovery_default_true(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertIs(model_settings({})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": True})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": False})["tool_call_recovery"], False)
+        for bad in ("yes", "false", 0, 1, None):
+            with self.assertRaises(ValueError):
+                model_settings({"tool_call_recovery": bad})
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+        svc.apply_settings(model_settings({"tool_call_recovery": False}))
+        self.assertIs(svc.tool_call_recovery, False)
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
 
     def test_a_fresh_service_reads_the_call_without_being_told(self):
         tok = ByteTokenizer()
@@ -8826,6 +8842,86 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         opted_in = {**base_cfg, "pin_dir": self.dir.name, "pin_cache_mib": 1024}
         self.assertEqual(engine_args(opted_in),
                          ["--model", "m.gguf", "--pin-dir", os.path.abspath(self.dir.name), "--pin-cache-mib", "1024"])
+
+    def test_pin_dir_cli_keeps_last_nonempty_value(self):
+        self.assertIsNone(_cli_pin_dir_from_args(None))
+        self.assertIsNone(_cli_pin_dir_from_args([]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir"]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir="]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", ""]))
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", " /a/pins "]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a/pins"]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir=/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a", "--pin-dir", "/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir"]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir="]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir", ""]), "/a")
+
+    def test_pin_dir_cli_arg_unification_prevents_split_brain(self):
+        with tempfile.TemporaryDirectory() as td:
+            cli_pins = os.path.join(td, "cli-pins")
+            cfg_pins = os.path.join(td, "cfg-pins")
+            cache_root = os.path.join(td, "cache")
+            cfg_file = Path(td) / "runtime.json"
+
+            # Config and engine agree on one absolute path, even with a trailing empty override.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", cli_pins],
+                ["--model", "m.gguf", f"--pin-dir={cli_pins}"],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir", ""],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir="],
+            ):
+                cfg_cli = {"exe": "strata-poly", "args": list(cli_args), "cache_dir": cache_root}
+                self.assertEqual(configured_pin_dir(cfg_cli), os.path.abspath(cli_pins))
+                self.assertEqual(model_settings(cfg_cli, {})["pin_dir"], cli_pins)
+                ea = engine_args(cfg_cli)
+                self.assertEqual(ea, ["--model", "m.gguf", "--pin-dir", os.path.abspath(cli_pins)])
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in ea), ea)
+
+            # Duplicate + equals + trailing dangling --pin-dir normalizes cleanly to a single two-token flag.
+            cfg_dup = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", "/first", "--pin-dir=/second", "--pin-dir"],
+            }
+            self.assertEqual(engine_args(cfg_dup), ["--model", "m.gguf", "--pin-dir", os.path.abspath("/second")])
+
+            # Resolve relative paths before launching the engine in its own working directory.
+            cfg_rel = {"exe": "strata-poly", "args": ["--model", "m.gguf", "--pin-dir", "rel-pins"]}
+            self.assertEqual(model_settings(cfg_rel)["pin_dir"], os.path.abspath("rel-pins"))
+            self.assertEqual(engine_args(cfg_rel), ["--model", "m.gguf", "--pin-dir", os.path.abspath("rel-pins")])
+
+            # Explicit cfg["pin_dir"] and over["pin_dir"] take precedence over CLI --pin-dir in args.
+            cfg_explicit = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", cli_pins],
+                "pin_dir": cfg_pins,
+            }
+            self.assertEqual(configured_pin_dir(cfg_explicit), os.path.abspath(cfg_pins))
+            self.assertEqual(model_settings(cfg_explicit, {})["pin_dir"], cfg_pins)
+            self.assertEqual(model_settings(cfg_explicit, {"pin_dir": "/over/pins"})["pin_dir"], "/over/pins")
+            self.assertEqual(engine_args(cfg_explicit), ["--model", "m.gguf", "--pin-dir", os.path.abspath(cfg_pins)])
+
+            # An engine with --pin-dir owns persistence for both RAM and disk pins.
+            for eng in (
+                SimpleNamespace(args=["--model", "m.gguf", "--pin-dir", cli_pins]),
+                SimpleNamespace(args=["--model", "m.gguf", f"--pin-dir={cli_pins}"]),
+                StrataEngine("strata-poly", ["--model", "m.gguf", "--pin-dir", cli_pins], lazy=True),
+                StrataEngine("strata-poly", ["--model", "m.gguf", f"--pin-dir={cli_pins}"], lazy=True),
+            ):
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc.config_path = str(cfg_file)
+                self.assertIsNone(svc.pin_dir)
+                self.assertIsNone(svc.cache_dir)
+                self.assertIsNone(svc._pin_file_path("meta"))
+                self.assertIsNone(svc._pin_file_path("meta", resident="disk"))
+                self.assertEqual(svc.default_pin_dir(), Path(cli_pins))
+                self.assertFalse(cfg_file.with_name(cfg_file.stem + ".pins").exists())
+
+            # Without --pin-dir anywhere, _pin_file_path() still falls back to <config_stem>.pins/<name>.bin.
+            eng_no_pin = SimpleNamespace(args=["--model", "m.gguf"])
+            svc_no_pin = Service(eng_no_pin, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            svc_no_pin.config_path = str(cfg_file)
+            self.assertEqual(svc_no_pin._pin_file_path("meta"), str(cfg_file.with_name("runtime.pins") / "meta.bin"))
 
     def test_warmup_preempted_by_interactive_request_and_retries_when_idle(self):
         slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)

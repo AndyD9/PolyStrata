@@ -22145,6 +22145,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BASINKV_QSA_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2136,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Qwen4 BasinKV QSA prefill is off by default. Set 1 to select past blocks and keep the sink, local context and current pack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"
@@ -22257,13 +22285,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13591,
+     "line": 13778,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -22276,9 +22304,9 @@
    "since": null,
    "last_commit": "5f58fadaf8",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "default",
    "owner": "poly/metal",
-   "note": "1: Qwen4 calls that are not recorded whole (--no-graphs, first tokens) ring the Metal doorbell in chunks of STRATA_METAL_BELL_CHUNK instead of one submit and wait per MoE layer; needs --defer-rank >= 0; off with BasinKV or a KV ring (engine/src/poly/engine.cpp)",
+   "note": "Qwen4 direct Metal doorbell chunking is on by default with --defer-rank >= 0 for eligible unrecorded calls, including BasinKV with UVA. Set 0 to disable.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39940,6 +39968,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GRAMMAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5930,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:683"
+   ],
+   "status": "rollback",
+   "owner": "",
+   "note": "Set to 0 to disable XGrammar in strata-poly on CUDA, HIP, Metal and SYCL. The command-line equivalent is --no-grammar.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_GRAPH_STATS",
    "backends": [
     "cuda-hip"
@@ -49206,6 +49264,35 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct on Linux/macOS (opt-in on Windows); =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RADIX_PREFIX",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--radix-prefix) dynamic Radix fork-point checkpointing, hot-node auto-prefix promotion, and multi-breakpoint extra_marks honoring in strata-poly (0/1/false/true/off/on/no/yes; CLI overrides env; default off).",
    "retire_after": "",
    "retired_in": ""
   },

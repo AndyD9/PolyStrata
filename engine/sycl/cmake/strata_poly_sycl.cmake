@@ -96,14 +96,21 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
                       Threads::Threads ${CMAKE_DL_LIBS})
 
 # named strata-poly, as the CUDA, HIP and Metal builds name it: the server knows the engine by that name
-add_executable(strata-poly ${_poly_src}/poly/main.cpp)
-target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine)
+if(NOT TARGET strata_poly_xgrammar)
+  add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
+endif()
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/grammar.cpp)
+target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine strata_poly_xgrammar)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)
 add_executable(poly_logits_dump ${_poly_src}/poly/logits_dump.cpp)
 target_link_libraries(poly_logits_dump PRIVATE strata_poly_sycl_engine)
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(poly_grammar_test ${_poly_src}/poly/grammar_test.cpp ${_poly_src}/poly/grammar.cpp)
+  target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
+  add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
+  set_tests_properties(poly_grammar_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)

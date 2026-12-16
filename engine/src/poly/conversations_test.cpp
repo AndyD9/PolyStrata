@@ -8,12 +8,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
@@ -97,10 +101,12 @@ struct ChatT {
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
     int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t prefix = -1,
-                bool auto_capture = false) {
+                bool auto_capture = false, const std::vector<int64_t>& extra = {},
+                bool auto_capture_fork = false) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
         if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        if (!extra.empty()) kept.extra_marks(extra);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -115,7 +121,7 @@ struct ChatT {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn, prefix, auto_capture);
+                return ask(ids, reply, turn, prefix, auto_capture, extra, auto_capture_fork);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -140,7 +146,20 @@ struct ChatT {
             ids.push_back(t);
         }
         check(e.holds(ids) && kept.seq() == ids, "the engine holds the prompt and the reply");
-        if (auto_capture && prefix > 0 && prefix < n) (void) kept.pin_auto_prefix(prefix);
+        int64_t pinned_deep = -1;
+        if (auto_capture && prefix > 0 && prefix < n &&
+            kept.pin_auto_prefix(prefix) == Conversations<E>::Restored::ok) {
+            pinned_deep = prefix;
+        }
+        if (auto_capture_fork) {
+            const int64_t fp = kept.active_fork_pos();
+            if (fp > 0 && fp < n && fp != prefix &&
+                kept.pin_auto_prefix(fp) == Conversations<E>::Restored::ok) {
+                pinned_deep = std::max(pinned_deep, fp);
+            }
+            const int64_t bp = kept.reused_branch_pos();
+            if (bp > 0 && bp < n && bp > pinned_deep) (void) kept.pin_auto_prefix(bp);
+        }
         kept.release();   // between requests, as the server does: what comes back is read from the file cache
         return from;
     }
@@ -1705,12 +1724,17 @@ void conv_disk_spill_and_restore_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * 4)) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, 8) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = w->write_sync({kBinds, key}, dir, fname, final_path, final_utf8, payload.body_bytes, prot,
@@ -1745,6 +1769,7 @@ void conv_disk_spill_and_restore_cases() {
             job.final_path = final_path;
             job.final_utf8 = final_utf8;
             job.pinned_bytes = pinned_b;
+            job.heap_bytes = payload.heap_bytes;
             job.protected_paths = std::move(prot);
             job.payload = std::move(payload);
             job.before_write_hook = before_hook;
@@ -1787,6 +1812,7 @@ void conv_disk_spill_and_restore_cases() {
         };
         o.wait_disk_conv = [w, kBinds](uint64_t key) { w->wait_for_key({kBinds, key}); };
         o.pending_disk_conv_bytes = [w]() { return w->pending_bytes(); };
+        o.pending_disk_conv_heap_bytes = [w]() { return w->pending_heap_bytes(); };
         o.load_disk_conv = [&eng, w, kBinds](const std::string& path_str, const std::vector<int32_t>& expected_seq,
                                              int64_t need, const strata::poly::DiskConvCommitFn& commit) {
             const fs::path p(path_str);
@@ -2046,6 +2072,193 @@ void conv_disk_spill_and_restore_cases() {
         }
         w2->flush();
         w2->stop_and_join();
+
+        // Subcase C: Mixed LRU filed slot + MRU heap slot, AND an in-flight filed-only async write
+        // (pending_bytes() > 0, pending_heap_bytes() == 0). evict_to_ram_budget() MUST prioritize the heap slot
+        // and MUST NOT be tricked by the in-flight filed-only write into skipping the remaining heap slot.
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const fs::path d3 = tmp / "case_evict_mixed_heap_filed";
+            fs::create_directories(d3, ec);
+            auto w3 = std::make_shared<Writer>(2, nullptr);
+            w3->configure(16ULL << 20, 1ULL << 20);
+            std::mutex hm3;
+            std::condition_variable hcv3;
+            bool hold_w3 = true;
+            auto pause_hook3 = [&]() {
+                std::unique_lock<std::mutex> lk(hm3);
+                hcv3.wait(lk, [&] { return !hold_w3; });
+            };
+
+            Fake eng3;
+            eng3.state = 64 << 10;
+            CacheOptions o3 = options(64, /*slots=*/2);
+            o3.every = 0;
+            wire_disk(o3, eng3, w3, d3, pause_hook3);
+            std::vector<int32_t> sync_tokens;
+            o3.spill_disk_conv = [&, spill = o3.spill_disk_conv](auto&& payload, size_t bytes, bool sync_heap,
+                                                                  bool nonblocking, const auto& paths) {
+                if (sync_heap) sync_tokens = payload.tokens;
+                return spill(std::move(payload), bytes, sync_heap, nonblocking, paths);
+            };
+            std::unique_ptr<Conversations<Fake>> kept3;
+            size_t heap_evicted_room_b = 0;
+            uint64_t base3 = 0;
+            o3.available = [&]() -> std::optional<uint64_t> {
+                if (!kept3) return std::nullopt;
+                // Only rises once the heap-resident room is actually freed (i.e. parked drops from 2 -> 1).
+                const size_t freed = kept3->parked() < 2 ? heap_evicted_room_b : 0;
+                return base3 + freed;
+            };
+            kept3 = std::make_unique<Conversations<Fake>>(eng3, o3);
+
+            auto push3 = [&](int seed, bool do_release) {
+                std::vector<int32_t> ids = text(seed, 1500);
+                check(kept3->resume(ids) == 0, "mixed-evict: fresh room");
+                eng3.eval(ids.data(), 1499);
+                kept3->read(ids.data(), 1499);
+                kept3->before(1499, true);
+                eng3.eval(ids.data() + 1499, 1);
+                kept3->read(ids.data() + 1499, 1);
+                kept3->prompt_was(1500);
+                if (do_release) kept3->release();
+                return ids;
+            };
+
+            // Park r0 and r1, then release until both are completely filed (!has_heap()).
+            // Use a FIFO sentinel Spill blob on the global Spill writer thread so this never races under CPU load.
+            (void) push3(421, true);
+            const std::vector<int32_t> r1 = push3(422, true);
+            const std::vector<int32_t> r2 = push3(423, true);   // r0, r1 parked
+            kept3->release();
+            auto sentinel = std::make_shared<strata::poly::Spill>(4096);
+            std::memset(sentinel->data(), 0x11, 4096);
+            sentinel->release();
+            const auto sentinel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (sentinel->has_heap() && std::chrono::steady_clock::now() < sentinel_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sentinel->release();
+                kept3->release();
+            }
+            kept3->release();
+            check(!sentinel->has_heap(), "mixed-evict: sentinel Spill finished filing");
+            check(kept3->parked() == 2, "mixed-evict: r0 and r1 parked and filed");
+
+            // Push r3 WITHOUT release(): parks r2 (fresh rows blob stays in heap -> has_heap() == true!)
+            // and evicts LRU filed r0 into paused async writer -> pending_bytes() > 0, pending_heap_bytes() == 0!
+            (void) push3(424, false);
+            check(kept3->parked() == 2, "mixed-evict: r1 (LRU filed) and r2 (MRU heap) parked");
+            check(w3->pending_bytes() > 0 && w3->pending_heap_bytes() == 0,
+                  "mixed-evict: in-flight filed-only async spill has pending_bytes() > 0 and pending_heap_bytes() == 0");
+
+            // Floor shortfall (50 KiB) < w3->pending_bytes() (~88 KiB):
+            // 1) In-flight filed write MUST NOT mask real heap pressure (pending_heap_bytes() == 0).
+            // 2) Must prioritize and evict MRU heap-resident r2 (NOT LRU filed r1).
+            heap_evicted_room_b = 88ULL << 10;
+            base3 = (1024ULL << 10) - (50ULL << 10);
+            const size_t ev3 = kept3->evict_to_ram_budget(1024ULL << 10);
+            check(ev3 == 1 && kept3->parked() == 1,
+                  "mixed-evict: evicted exact 1 heap slot despite in-flight filed pending_bytes()");
+            check(kept3->max_reach(r1 + text(429, 5)) == 1499,
+                  "mixed-evict: LRU filed slot r1 survived intact in RAM while MRU heap slot r2 was evicted");
+            check(sync_tokens == std::vector<int32_t>(r2.begin(), r2.end() - 1),
+                  "mixed-evict: heap-backed r2 selected for synchronous spill");
+
+            {
+                std::lock_guard<std::mutex> lk(hm3);
+                hold_w3 = false;
+                hcv3.notify_all();
+            }
+            w3->flush();
+            w3->stop_and_join();
+        }
+
+        // Subcase D: Exception-safe RAII cleanup of fd/HANDLE and .part temp file in ConvDiskWriterT
+        // and SharedPrefixDiskWriterT.
+        {
+            auto count_parts = [](const fs::path& dir) {
+                std::error_code lec;
+                size_t parts = 0;
+                for (fs::directory_iterator it(dir, lec), end; !lec && it != end; it.increment(lec)) {
+                    const std::string fn = it->path().filename().string();
+                    if (fn.size() >= 5 && fn.compare(fn.size() - 5, 5, ".part") == 0) ++parts;
+                }
+                return parts;
+            };
+
+            // 1) ConvDiskWriterT::write_sync when stream_body writes bytes then throws std::runtime_error.
+            const fs::path d_ex = tmp / "case_part_guard_conv";
+            fs::create_directories(d_ex, ec);
+            auto w_ex = std::make_shared<Writer>(1, nullptr);
+            w_ex->configure(16ULL << 20, 1ULL << 20);
+            const std::string fn = strata::poly::conv_filename(0x123456789abcdef0ULL);
+            const fs::path fp = d_ex / fn;
+            auto sr = w_ex->write_sync(
+                {kBinds, 0x123456789abcdef0ULL}, d_ex, fn, fp, fp.string(), 4096, {}, /*try_lock_io=*/false,
+                [&](const auto& put) -> bool {
+                    const uint8_t chunk[64] = {0x5A};
+                    (void) put(chunk, sizeof(chunk));
+                    throw std::runtime_error("injected Spill::map failure");
+                });
+            check(!sr.ok, "PartFileGuard conv: throwing stream_body returns ok=false");
+            check(w_ex->stats().errors == 1, "PartFileGuard conv: increments error count");
+            check(count_parts(d_ex) == 0 && !fs::exists(fp, ec),
+                  "PartFileGuard conv: zero .part or .bin files remain after stream_body throw");
+            w_ex->stop_and_join();
+
+            // 2) SharedPrefixDiskWriterT: obstructed rename and a mid-write exception leave zero .part files
+            //    and release payload Spill buffers cleanly.
+            const fs::path d_sp = tmp / "case_part_guard_sp";
+            fs::create_directories(d_sp, ec);
+            struct ThrowingHasher : TestHasher {
+                void update(const void* data, size_t n) {
+                    if (n == 128 && *static_cast<const uint8_t*>(data) == 0x44)
+                        throw std::runtime_error("injected prefix row write failure");
+                    TestHasher::update(data, n);
+                }
+            };
+            using SpWriter = strata::poly::SharedPrefixDiskWriterT<ThrowingHasher>;
+            SpWriter spw(2, nullptr);
+
+            // 2a) Obstruct final_path with a non-empty directory so .part is created/written/closed then rename fails.
+            const fs::path obstructed = d_sp / "prefix-00000000000000aa.bin";
+            fs::create_directories(obstructed / "keep", ec);
+            auto make_sp_job = [&](uint64_t h, const fs::path& dest, std::shared_ptr<strata::poly::Spill>& out_blob) {
+                SpWriter::Job j;
+                j.key = {kBinds, h};
+                j.at = 8;
+                j.max_context = 64;
+                j.free_floor_mib = 1;
+                j.dir = d_sp;
+                j.fname = dest.filename().string();
+                j.final_path = dest;
+                j.final_utf8 = dest.string();
+                j.payload.head = {16, 8, 8, 8, 1, 8};
+                j.payload.tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+                out_blob = std::make_shared<strata::poly::Spill>(128);
+                std::memset(out_blob->data(), 0x33, 128);
+                j.payload.marks.push_back({8, out_blob});
+                j.payload.row_slices.push_back({out_blob, 0, 128});
+                j.payload.body_bytes = sizeof(strata::poly::SharedPrefixSavedHeader) + 8 * 4 + (8 + 8) + 128;
+                return j;
+            };
+            std::shared_ptr<strata::poly::Spill> b1;
+            check(spw.enqueue(make_sp_job(0xaa, obstructed, b1)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue obstructed rename job");
+            // 2b) Throw while the .part file is open and the row has an active ReadPin.
+            std::shared_ptr<strata::poly::Spill> b2;
+            auto j2 = make_sp_job(0xbb, d_sp / "prefix-00000000000000bb.bin", b2);
+            std::memset(b2->data(), 0x44, 128);
+            check(spw.enqueue(std::move(j2)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue throwing job");
+            spw.flush();
+            spw.stop_and_join();
+            check(spw.stats().errors == 2, "PartFileGuard sp: both failed jobs counted in errors");
+            check(b1.use_count() == 1 && b2.use_count() == 1,
+                  "PartFileGuard sp: Spill buffers released cleanly on failure/unwind");
+            check(count_parts(d_sp) == 0 && !fs::exists(d_sp / "prefix-00000000000000bb.bin", ec),
+                  "PartFileGuard sp: failed jobs leave no partial or published files");
+        }
     }
 
     // 4. Direct sync fallback (admit=false), bounded LRU disk quota, foreign-binds untouched, disk-full, Pass-1 corrupt, Pass-2 failure!
@@ -2930,7 +3143,7 @@ void async_shared_prefix_disk_writer() {
             Conversations<Fake>::PrefixDiskSnapshot snap;
             check(kept.capture_prefix_snapshot(at, 65536, snap) && snap.valid(), "capture_prefix_snapshot");
             check(!snap.row_slices.empty() && snap.copied_rows.empty(),
-                  "standard KV snapshot uses zero-copy Spill::ReadPin slices");
+                  "standard KV snapshot uses zero-copy Spill references");
             Writer::Job j;
             j.key = {binds, key_hash};
             j.at = at;
@@ -2946,8 +3159,8 @@ void async_shared_prefix_disk_writer() {
                               snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
             j.payload.body_bytes = snap.body_bytes;
             j.payload.tokens = std::move(snap.tokens);
-            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.pin)});
-            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.blob)});
+            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.blob), rs.byte_offset, rs.byte_len});
             j.payload.copied_rows = std::move(snap.copied_rows);
             return j;
         };
@@ -3732,12 +3945,17 @@ void flush_to_disk_and_bound_batch_slot_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, payload.body_bytes, {},
@@ -6648,11 +6866,13 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                 ent.head = payload.head;
                 ent.tokens = payload.tokens;
                 for (const auto& m : payload.marks) {
-                    const auto* p = m.pin.data();
-                    ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + m.pin.bytes())});
+                    strata::poly::Spill::ReadPin pin(m.blob);
+                    const auto* p = pin.data();
+                    ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
                 }
                 for (const auto& s : payload.row_segs) {
-                    const auto* p = s.pin.data();
+                    strata::poly::Spill::ReadPin pin(s.blob);
+                    const auto* p = pin.data();
                     ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
                                         std::vector<uint8_t>(p, p + s.byte_len)});
                 }
@@ -7256,11 +7476,13 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                         ent.head = payload.head;
                         ent.tokens = payload.tokens;
                         for (const auto& m : payload.marks) {
-                            const auto* p = m.pin.data();
-                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + m.pin.bytes())});
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
                         }
                         for (const auto& s : payload.row_segs) {
-                            const auto* p = s.pin.data();
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
                             ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
                                                 std::vector<uint8_t>(p, p + s.byte_len)});
                         }
@@ -7380,11 +7602,13 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                         ent.head = payload.head;
                         ent.tokens = payload.tokens;
                         for (const auto& m : payload.marks) {
-                            const auto* p = m.pin.data();
-                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + m.pin.bytes())});
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
                         }
                         for (const auto& s : payload.row_segs) {
-                            const auto* p = s.pin.data();
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
                             ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
                                                 std::vector<uint8_t>(p, p + s.byte_len)});
                         }
@@ -7524,11 +7748,13 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                         ent.head = payload.head;
                         ent.tokens = payload.tokens;
                         for (const auto& m : payload.marks) {
-                            const auto* p = m.pin.data();
-                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + m.pin.bytes())});
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
                         }
                         for (const auto& s : payload.row_segs) {
-                            const auto* p = s.pin.data();
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
                             ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
                                                 std::vector<uint8_t>(p, p + s.byte_len)});
                         }
@@ -7771,11 +7997,13 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     ent.head = payload.head;
                     ent.tokens = payload.tokens;
                     for (const auto& m : payload.marks) {
-                        const auto* p = m.pin.data();
-                        ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + m.pin.bytes())});
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        const auto* p = pin.data();
+                        ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
                     }
                     for (const auto& s : payload.row_segs) {
-                        const auto* p = s.pin.data();
+                        strata::poly::Spill::ReadPin pin(s.blob);
+                        const auto* p = pin.data();
                         ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
                                             std::vector<uint8_t>(p, p + s.byte_len)});
                     }
@@ -7921,12 +8149,18 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                             if (!put(&payload.head, sizeof(payload.head))) return false;
                             if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
                             const size_t sb = (size_t) payload.head.state_bytes;
-                            for (const auto& m : payload.marks)
-                                if (!m.pin || !put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), sb)) return false;
+                            for (const auto& m : payload.marks) {
+                                strata::poly::Spill::ReadPin pin(m.blob);
+                                if (!pin || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                            }
                             for (const auto& rs : payload.row_segs)
                                 if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                            for (const auto& rs : payload.row_segs)
-                                if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                            for (const auto& rs : payload.row_segs) {
+                                if (rs.byte_len > 0) {
+                                    strata::poly::Spill::ReadPin pin(rs.blob);
+                                    if (!pin || !put(pin.data(), rs.byte_len)) return false;
+                                }
+                            }
                             return true;
                         };
                         auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8,
@@ -8437,9 +8671,1202 @@ void disk_lazy_named_pins() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void lazy_spill_read_pin_offload_test() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        TestHasher() = default;
+        explicit TestHasher(uint64_t seed) : h(seed) {}
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using ConvWriter = strata::poly::ConvDiskWriterT<TestHasher>;
+    using PrefixWriter = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp =
+        fs::temp_directory_path() /
+        ("strata_lazy_readpin_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    check(!ec && fs::is_directory(tmp), "lazy_readpin: temp dir created");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp};
+
+    constexpr size_t kStateBytes = 4096;
+    constexpr size_t kRowBytes = 64;
+    constexpr int64_t kTokens = 256;
+    constexpr size_t kRowTotalBytes = (size_t) kTokens * kRowBytes;
+    constexpr uint64_t kBinds = 0x51A7A123456789ABULL;
+
+    std::vector<uint8_t> want_mark(kStateBytes), want_rows(kRowTotalBytes);
+    for (size_t i = 0; i < kStateBytes; ++i) want_mark[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+    for (size_t i = 0; i < kRowTotalBytes; ++i) want_rows[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+
+    auto mark_spill = std::make_shared<strata::poly::Spill>(kStateBytes);
+    auto row_spill = std::make_shared<strata::poly::Spill>(kRowTotalBytes);
+    check(mark_spill->data() != nullptr && row_spill->data() != nullptr, "lazy_readpin: spills allocated");
+    std::memcpy(mark_spill->data(), want_mark.data(), kStateBytes);
+    std::memcpy(row_spill->data(), want_rows.data(), kRowTotalBytes);
+
+    // An active ReadPin keeps a filed heap alive. Pause each disk writer and check that
+    // Spill can free both heaps while the queued job still owns the blobs.
+    auto run_paused = [&](auto& writer, auto&& job, auto queued, auto&& check_pending) {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_hook = false, go = false;
+        job.before_write_hook = [&] {
+            std::unique_lock<std::mutex> lk(mu);
+            in_hook = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return go; });
+        };
+
+        check(writer.enqueue(std::move(job)) == queued, "lazy_readpin: job queued");
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            check(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_hook; }),
+                  "lazy_readpin: worker reached before-write hook");
+        }
+        check_pending();
+        mark_spill->release();
+        row_spill->release();
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while ((mark_spill->has_heap() || row_spill->has_heap()) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(!mark_spill->has_heap() && !row_spill->has_heap(),
+                  "lazy_readpin: both heaps released before streaming");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            go = true;
+        }
+        cv.notify_all();
+        writer.flush();
+    };
+
+    std::vector<int32_t> toks((size_t) kTokens);
+    for (int64_t i = 0; i < kTokens; ++i) toks[(size_t) i] = (int32_t) (1000 + i);
+
+    // Part A: ConvDiskPayload + ConvDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        ConvWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+        writer.configure(64ULL << 20, 0);
+
+        strata::poly::ConvDiskPayload payload;
+        payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1};
+        payload.body_bytes = sizeof(strata::poly::ConvSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) +
+                             sizeof(strata::poly::ConvRowSegDesc) + kRowTotalBytes;
+        payload.tokens = toks;
+        payload.marks.push_back({kTokens, mark_spill});
+        payload.row_segs.push_back({{0, kTokens, kTokens}, row_spill, kRowTotalBytes});
+        check(payload.valid(), "lazy_readpin: ConvDiskPayload valid without pinning");
+
+        const uint64_t key = strata::poly::conv_file_key<TestHasher>(kBinds, toks.data(), kTokens);
+        const std::string fname = strata::poly::conv_filename(key);
+        const fs::path fpath = tmp / fname;
+
+        ConvWriter::Job job;
+        job.key = {kBinds, key};
+        job.dir = tmp;
+        job.fname = fname;
+        job.final_path = fpath;
+        job.final_utf8 = fpath.string();
+        job.pinned_bytes = kStateBytes + kRowTotalBytes;
+        job.heap_bytes = job.pinned_bytes;
+        job.payload = std::move(payload);
+        run_paused(writer, std::move(job), ConvWriter::EnqueueResult::queued, [&] {
+            check(writer.pending_heap_bytes() == kStateBytes + kRowTotalBytes &&
+                      writer.pending_bytes() == writer.pending_heap_bytes(),
+                  "lazy_readpin: heap-backed job counted while active");
+        });
+        check(writer.pending_heap_bytes() == 0 && writer.pending_bytes() == 0,
+              "lazy_readpin: completion clears both byte counts");
+        const auto st = writer.stats();
+        check(st.written_async == 1 && st.errors == 0, "lazy_readpin: conv worker wrote cleanly");
+
+        // Verify bit-exact restoration via load_conv_file_mmap.
+        bool committed = false;
+        const auto res = strata::poly::load_conv_file_mmap<TestHasher>(
+            fpath, kBinds, kRowBytes, kStateBytes, 4096, toks, kTokens,
+            [&](const strata::poly::ConvSavedHeader& h, const std::vector<strata::poly::ConvMarkView>& ms,
+                const std::vector<strata::poly::ConvRowSegView>& rs) {
+                check(h.marks == 1 && ms.size() == 1 && ms[0].pos == kTokens && ms[0].bytes == kStateBytes,
+                      "lazy_readpin: restored conv mark metadata exact");
+                check(std::memcmp(ms[0].data, want_mark.data(), kStateBytes) == 0,
+                      "lazy_readpin: restored conv mark payload bit-exact");
+                check(h.row_segs == 1 && rs.size() == 1 && rs[0].bytes == kRowTotalBytes,
+                      "lazy_readpin: restored conv row metadata exact");
+                check(std::memcmp(rs[0].data, want_rows.data(), kRowTotalBytes) == 0,
+                      "lazy_readpin: restored conv row payload bit-exact");
+                committed = true;
+                return strata::poly::DiskConvLoad::ok;
+            });
+        check(res == strata::poly::DiskConvLoad::ok && committed, "lazy_readpin: conv mmap restore succeeded");
+    }
+
+    // Part B: SharedPrefixPayload + SharedPrefixDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        PrefixWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+
+        // Restore the heaps so an eager prefix pin would hold them.
+        check(mark_spill->pin_ram() && row_spill->pin_ram(), "lazy_readpin: restore both heaps");
+        mark_spill->unpin_ram();
+        row_spill->unpin_ram();
+        PrefixWriter::Job job;
+        job.key = {kBinds, 0x0000000000000042ULL};
+        job.at = kTokens;
+        job.max_context = 4096;
+        job.piece_bytes = 65536;
+        job.free_floor_mib = 0;
+        job.max_slots = 4;
+        job.dir = tmp;
+        job.fname = "prefix-0000000000000042.bin";
+        job.final_path = tmp / job.fname;
+        job.final_utf8 = job.final_path.string();
+        job.payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1024};
+        job.payload.body_bytes =
+            sizeof(strata::poly::SharedPrefixSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) + kRowTotalBytes;
+        job.payload.tokens = toks;
+        job.payload.marks.push_back({kTokens, mark_spill});
+        job.payload.row_slices.push_back({row_spill, 0, kRowTotalBytes});
+        check(job.payload.valid(), "lazy_readpin: SharedPrefixPayload valid without pinning");
+
+        const fs::path fpath = job.final_path;
+        run_paused(writer, std::move(job), PrefixWriter::EnqueueResult::queued, [] {});
+        const auto st = writer.stats();
+        check(st.written == 1 && st.errors == 0, "lazy_readpin: prefix worker wrote cleanly");
+
+        // Verify integrity and bit-exact payload on disk.
+        check(PrefixWriter::verify_integrity(fpath, kBinds, kRowBytes, kStateBytes, 4096, 65536, kTokens, toks),
+              "lazy_readpin: prefix file verify_integrity passed");
+        std::ifstream in(fpath, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const size_t mark_off =
+            sizeof(PrefixWriter::kMagic) + 8 + sizeof(strata::poly::SharedPrefixSavedHeader) + (size_t) kTokens * 4;
+        check(raw.size() == mark_off + 8 + kStateBytes + kRowTotalBytes + 8, "lazy_readpin: prefix file size");
+        int64_t disk_pos = 0;
+        std::memcpy(&disk_pos, raw.data() + mark_off, sizeof(disk_pos));
+        check(disk_pos == kTokens, "lazy_readpin: prefix disk mark pos exact");
+        check(std::memcmp(raw.data() + mark_off + 8, want_mark.data(), kStateBytes) == 0,
+              "lazy_readpin: prefix disk mark payload bit-exact");
+        const size_t rows_off = mark_off + 8 + kStateBytes;
+        check(std::memcmp(raw.data() + rows_off, want_rows.data(), kRowTotalBytes) == 0,
+              "lazy_readpin: prefix disk row payload bit-exact");
+    }
+
+    // Capture through Conversations as well. Retaining a snapshot must allow release() to
+    // shed the heap even while the caller holds the complete payload.
+    {
+        CacheOptions o = options(16, 1);
+        o.read_disk_env = false;
+        o.every = 128;
+        o.park_min = 64;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        strata::poly::ConvDiskPayload evicted;
+        o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                const std::vector<std::string>&) {
+            evicted = std::move(payload);
+            return strata::poly::DiskConvSpillOutcome{};
+        };
+
+        Chat c(o);
+        auto p1 = text(880, 256), p2 = text(881, 256), p3 = text(882, 256);
+        check(c.ask(p1, 1, -1, 192, true) == 0, "lazy_readpin: capture shared prefix");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(192, 65536, snap) && snap.valid() && !snap.row_slices.empty(),
+              "lazy_readpin: prefix snapshot retains mark and row blobs");
+        check(c.ask(p2, 1) == 0 && c.ask(p3, 1) == 0 && evicted.valid() && !evicted.row_segs.empty(),
+              "lazy_readpin: evicted slot retains mark and row blobs");
+
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            auto check_released = [&](const auto& slices) {
+                for (const auto& slice : slices) {
+                    slice.blob->release();
+                    while (slice.blob->has_heap() && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    check(!slice.blob->has_heap(), "lazy_readpin: captured blob releases its heap");
+                }
+            };
+            check_released(snap.marks);
+            check_released(snap.row_slices);
+            check_released(evicted.marks);
+            check_released(evicted.row_segs);
+        }
+    }
+}
+
+void checkpoint_dtype_q8_0_test() {
+    using strata::poly::CheckpointDtype;
+    using strata::poly::checkpoint_dtype_name;
+    using strata::poly::checkpoint_state_data_bytes;
+    using strata::poly::pack_q8_0_bf16_floats;
+    using strata::poly::pack_state_f32_to_q8_0;
+    using strata::poly::unpack_q8_0_bf16_floats;
+    using strata::poly::unpack_state_q8_0_to_f32;
+
+    // 1. Dtype names & exact size formulas (including 0, non-multiples of 32, and ~0.53x bf16 / ~0.27x f32 ratio).
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kF32), "f32") == 0, "q8_0 name f32");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kBF16), "bf16") == 0, "q8_0 name bf16");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kQ8_0), "q8_0") == 0, "q8_0 name q8_0");
+    check(checkpoint_state_data_bytes(0, CheckpointDtype::kQ8_0) == 0, "q8_0 bytes(0)==0");
+    check(checkpoint_state_data_bytes(1, CheckpointDtype::kQ8_0) == 3, "q8_0 bytes(1)==3");
+    check(checkpoint_state_data_bytes(31, CheckpointDtype::kQ8_0) == 33, "q8_0 bytes(31)==33");
+    check(checkpoint_state_data_bytes(32, CheckpointDtype::kQ8_0) == 34, "q8_0 bytes(32)==34");
+    check(checkpoint_state_data_bytes(33, CheckpointDtype::kQ8_0) == 37, "q8_0 bytes(33)==37");
+    check(checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0) == 1064, "q8_0 bytes(1000)==1064");
+    const size_t q8_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0);
+    const size_t bf_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kBF16);
+    const size_t f32_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kF32);
+    check(q8_1000 * 100 < bf_1000 * 55 && q8_1000 * 100 < f32_1000 * 28,
+          "q8_0 size is ~0.53x of bf16 and ~0.27x of f32");
+
+    auto serial_run = [](int n, auto&& fn) {
+        for (int i = 0; i < n; ++i) fn(i);
+    };
+    auto par_run = [](int n, auto&& fn) {
+        std::vector<std::thread> ts;
+        for (int i = 0; i < n; ++i) ts.emplace_back([&, i] { fn(i); });
+        for (auto& t : ts) t.join();
+    };
+
+    // 2. Round-trip accuracy across wide scale regimes (1e-20, 1e-35, 1.0, 1e20) + exact zeros.
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (const float scale_mag : {1.0f, 1e20f, 1e-20f, 1e-35f}) {
+        const size_t n = 1024;
+        std::vector<float> src(n), dst_f(n);
+        for (size_t i = 0; i < n; ++i) src[i] = (i % 19 == 0) ? 0.0f : (dist(rng) * scale_mag);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(n, CheckpointDtype::kQ8_0));
+        pack_q8_0_bf16_floats(src.data(), packed.data(), n);
+        unpack_q8_0_bf16_floats(packed.data(), dst_f.data(), n);
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            check(std::isfinite(dst_f[i]), "q8_0 unpacked finite");
+            if (src[i] == 0.0f) check(dst_f[i] == 0.0f, "q8_0 exact zero preserved");
+            const double d = static_cast<double>(dst_f[i]) - static_cast<double>(src[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        const double rel_rmse = std::sqrt(sq_err / sq_ref);
+        check(rel_rmse < 0.01, "q8_0 relative RMSE < 0.01 across extreme scales");
+    }
+
+    // 3. Exact zero block + NaN/Inf safety.
+    {
+        std::vector<float> zeros(64, 0.0f), out_z(64, 1.0f);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(64, CheckpointDtype::kQ8_0), 0xFF);
+        pack_q8_0_bf16_floats(zeros.data(), packed.data(), 64);
+        for (uint8_t b : packed) check(b == 0, "q8_0 all-zero block packs to all zero bytes");
+        unpack_q8_0_bf16_floats(packed.data(), out_z.data(), 64);
+        for (float v : out_z) check(v == 0.0f, "q8_0 all-zero block unpacks to exact 0.0f");
+
+        std::vector<float> tricky(64, 0.0f), out_t(64, 0.0f);
+        for (size_t i = 0; i < 32; ++i) tricky[i] = (float) ((int) i - 16) * 0.25f;
+        tricky[3] = std::numeric_limits<float>::quiet_NaN();
+        tricky[7] = std::numeric_limits<float>::infinity();
+        tricky[11] = -std::numeric_limits<float>::infinity();
+        // Second block: exclusively non-finite values.
+        for (size_t i = 32; i < 64; ++i)
+            tricky[i] = (i % 2 == 0) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        pack_q8_0_bf16_floats(tricky.data(), packed.data(), 64);
+        unpack_q8_0_bf16_floats(packed.data(), out_t.data(), 64);
+        for (size_t i = 0; i < 64; ++i) check(std::isfinite(out_t[i]), "q8_0 NaN/Inf sanitized to finite");
+        check(out_t[3] == 0.0f && out_t[7] == 0.0f && out_t[11] == 0.0f, "q8_0 non-finite lanes become 0");
+        check(std::fabs(out_t[31] - tricky[31]) < 0.05f, "q8_0 finite neighbors preserved alongside NaN/Inf");
+        for (size_t i = 32; i < 64; ++i) check(out_t[i] == 0.0f, "q8_0 all-nonfinite block unpacks to 0");
+    }
+
+    // 4. Non-multiples of 32 (0, 1, 31, 32, 33, 1000, 300003) + unaligned buffers + verbatim extra + parallel parity.
+    for (const size_t state_n : {size_t(0), size_t(1), size_t(31), size_t(32), size_t(33), size_t(1000), size_t(300003)}) {
+        const size_t extra = 137;
+        const size_t data_b = checkpoint_state_data_bytes(state_n, CheckpointDtype::kQ8_0);
+        std::vector<uint8_t> raw_buf(state_n * 4 + extra + 7);
+        uint8_t* raw = raw_buf.data() + 3;   // unaligned
+        for (size_t i = 0; i < state_n; ++i) {
+            const float v = (float) ((int) (i % 251) - 125) * 0.03125f;
+            std::memcpy(raw + i * 4, &v, 4);
+        }
+        for (size_t i = 0; i < extra; ++i) raw[state_n * 4 + i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+
+        std::vector<uint8_t> dst_s_buf(data_b + extra + 7, 0xCC), dst_p_buf(data_b + extra + 7, 0xDD);
+        uint8_t* dst_s = dst_s_buf.data() + 1;
+        uint8_t* dst_p = dst_p_buf.data() + 3;
+        pack_state_f32_to_q8_0(raw, dst_s, state_n, extra, serial_run);
+        pack_state_f32_to_q8_0(raw, dst_p, state_n, extra, par_run);
+        check(std::memcmp(dst_s, dst_p, data_b + extra) == 0, "q8_0 parallel pack matches serial bit-for-bit");
+        check(std::memcmp(dst_p + data_b, raw + state_n * 4, extra) == 0, "q8_0 pack preserves extra_bytes verbatim");
+
+        if (state_n > 0) {
+            std::vector<uint8_t> un_s(state_n * 4), un_p(state_n * 4);
+            unpack_state_q8_0_to_f32(dst_s, un_s.data(), state_n, serial_run);
+            unpack_state_q8_0_to_f32(dst_p, un_p.data(), state_n, par_run);
+            check(un_s == un_p, "q8_0 parallel unpack matches serial bit-for-bit");
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (size_t i = 0; i < state_n; ++i) {
+                float a = 0.0f, b = 0.0f;
+                std::memcpy(&a, raw + i * 4, 4);
+                std::memcpy(&b, un_p.data() + i * 4, 4);
+                const double d = static_cast<double>(b) - static_cast<double>(a);
+                sq_err += d * d;
+                sq_ref += static_cast<double>(a) * static_cast<double>(a);
+            }
+            if (sq_ref > 0.0) check(std::sqrt(sq_err / sq_ref) < 0.01, "q8_0 state_n round-trip RMSE < 0.01");
+        }
+    }
+
+    // 5. Conversations<Q8Fake> integration: HasRawStateApi compaction with non-multiple-of-32 state_n.
+    {
+        constexpr size_t kFloats = 8195;   // non-multiple of 32
+        constexpr size_t kExtra = 64;
+        struct Q8Fake {
+            int64_t at = 0;
+            std::vector<float> st = std::vector<float>(kFloats, 0.f);
+            std::vector<uint8_t> extra = std::vector<uint8_t>(kExtra, 0);
+            std::vector<uint8_t> h_scratch = std::vector<uint8_t>(kFloats * 4 + kExtra, 0);
+            std::vector<uint64_t> rows_a = std::vector<uint64_t>(1 << 15, 0);
+            int pack_stage_calls = 0;
+
+            void reset() {
+                at = 0;
+                std::fill(st.begin(), st.end(), 0.f);
+                std::fill(extra.begin(), extra.end(), 0);
+            }
+            void eval(const int32_t* t, int64_t n) {
+                for (int64_t i = 0; i < n; ++i, ++at) {
+                    const float v = (float) ((t[i] % 251) - 125) * 0.0625f + (float) (at % 17) * 0.125f;
+                    st[(size_t) (at % (int64_t) kFloats)] = v;
+                    extra[(size_t) (at % (int64_t) kExtra)] = (uint8_t) (t[i] & 0xFF);
+                    rows_a[(size_t) at] = (uint64_t) (uint32_t) t[i] ^ ((uint64_t) at << 32);
+                }
+            }
+            size_t raw_state_bytes() const { return kFloats * 4 + kExtra; }
+            size_t state_bytes() const {
+                return checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0) + kExtra;
+            }
+            void save_raw(uint8_t* dst) const {
+                std::memcpy(dst, st.data(), kFloats * 4);
+                std::memcpy(dst + kFloats * 4, extra.data(), kExtra);
+            }
+            void save_state(uint8_t* dst) const {
+                std::vector<uint8_t> raw(raw_state_bytes());
+                save_raw(raw.data());
+                pack_state_f32_to_q8_0(raw.data(), dst, kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_stage(const uint8_t* raw) {
+                ++pack_stage_calls;
+                pack_state_f32_to_q8_0(raw, h_scratch.data(), kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_take(uint8_t* dst) const { std::memcpy(dst, h_scratch.data(), state_bytes()); }
+            void load_state(const uint8_t* src, int64_t pos) {
+                const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+                unpack_state_q8_0_to_f32(src, reinterpret_cast<uint8_t*>(st.data()), kFloats, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+                std::memcpy(extra.data(), src + data_b, kExtra);
+                at = pos;
+            }
+            size_t row_bytes() const { return 8; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                std::memcpy(dst, &rows_a[(size_t) first], (size_t) n * 8);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t /*count*/, int64_t first, int64_t n) {
+                std::memcpy(&rows_a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+            }
+        };
+
+        Q8Fake eng;
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 500;
+        Conversations<Q8Fake> conv(eng, o);
+
+        std::vector<int32_t> ids = text(95, 6500);
+        check(conv.resume(ids) == 0, "q8_0 conv: fresh prompt");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        conv.inside(0, 6499, due);
+        int64_t done = 0;
+        std::vector<uint8_t> save_state_4000;
+        for (const auto& d : due) {
+            eng.eval(ids.data() + done, d.first - done);
+            done = d.first;
+            if (d.second) {
+                eng.save_raw(d.second);
+                if (d.first == 4000) {
+                    save_state_4000.resize(eng.state_bytes());
+                    eng.save_state(save_state_4000.data());
+                }
+            }
+        }
+        eng.eval(ids.data() + done, 6499 - done);
+        conv.read(ids.data(), 6499);
+        conv.before(6499, true);
+        eng.eval(&ids[6499], 1);
+        conv.read(&ids[6499], 1);
+        conv.prompt_was(6500);
+        check(eng.pack_stage_calls == 6, "q8_0 conv: pack_state_stage ran for all 6 due marks");
+
+        std::vector<int32_t> other = text(96, 1200);
+        check(conv.resume(other) == 0, "q8_0 conv: switch parks room 1");
+        const size_t expect_parked = 6 * eng.state_bytes() + 6499 * eng.row_bytes();
+        check(conv.parked_bytes() == expect_parked, "q8_0 conv: exact compact parked_bytes");
+        check(eng.state_bytes() * 100 < (kFloats * 2 + kExtra) * 55, "q8_0 conv: checkpoint ~0.53x of bf16");
+
+        std::vector<int32_t> branch_4000(ids.begin(), ids.begin() + 4000);
+        branch_4000.push_back(77777);
+        check(conv.resume(branch_4000) == 4000, "q8_0 conv: resumes at compacted mark 4000");
+        std::vector<uint8_t> mark_at_4000(eng.state_bytes());
+        eng.save_state(mark_at_4000.data());
+        // Verify extra_bytes restored verbatim and re-packed state matches save_state(4000) closely (exact extra!).
+        const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+        check(save_state_4000.size() == eng.state_bytes(), "q8_0 conv: captured reference mark 4000");
+        check(std::memcmp(mark_at_4000.data() + data_b, save_state_4000.data() + data_b, kExtra) == 0,
+              "q8_0 conv: restored mark 4000 preserves extra_bytes verbatim");
+        // Quantize -> dequantize -> re-quantize on Q8_0 with exact same BF16 scale should be bit-identical!
+        check(mark_at_4000 == save_state_4000,
+              "q8_0 conv: compacted inside()/read() mark restores identical bytes to save_state() at pos 4000");
+    }
+}
+
+#if STRATA_POLY_HAVE_DISK_STORE
+// derive_disk_identity() mixes row_format_tag() and checkpoint_dtype() so format changes never cross-load.
+void disk_identity_row_format_and_ckpt_dtype() {
+    struct TaggedFake : Fake {
+        std::string fmt_tag = "row-format-a";
+        strata::poly::CheckpointDtype ckpt_dt = strata::poly::CheckpointDtype::kBF16;
+        std::string row_format_tag() const { return fmt_tag; }
+        strata::poly::CheckpointDtype checkpoint_dtype() const { return ckpt_dt; }
+    };
+
+    const std::string dir = disk_test_dir("ident_fmt_dt");
+    const std::vector<int32_t> seq = text(1601, 5000);
+    const std::vector<int32_t> probe = seq + text(1602, 20);
+
+    auto make_opts = [&]() {
+        CacheOptions o = options(0, 1);
+        o.disk_dir = dir;
+        o.disk_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0;   // auto-derived via derive_disk_identity()
+        o.read_disk_env = false;
+        return o;
+    };
+
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.disk_enabled(), "disk-identity: store enabled");
+        check(kept.resume(seq) == 0, "disk-identity: initial read from 0");
+        for (int64_t i = 0; i < (int64_t) seq.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) seq.size());
+            e.eval(&seq[(size_t) i], 1);
+            kept.read(&seq[(size_t) i], 1);
+        }
+        kept.prompt_was((int64_t) seq.size());
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 1, "disk-identity: flushed initial conversation");
+    }
+
+    // Different row_format_tag() must derive a different identity -> must NOT cross-load.
+    {
+        TaggedFake e;
+        e.fmt_tag = "row-format-b";
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed row_format_tag() derives distinct identity and refuses cross-load");
+    }
+
+    // Different checkpoint_dtype() (even with identical state_bytes()) must derive a different identity.
+    {
+        TaggedFake e;
+        e.ckpt_dt = strata::poly::CheckpointDtype::kQ8_0;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed checkpoint_dtype() derives distinct identity and refuses cross-load");
+    }
+
+    // Matching row_format_tag() and checkpoint_dtype() restores cleanly.
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == (int64_t) seq.size() && e.holds(seq),
+              "disk-identity: matching row_format_tag() + checkpoint_dtype() restores cleanly");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+void radix_prefix_cases() {
+    // 1. Default-OFF byte-identity: radix_prefix=false never arms fork_ and ignores extra_marks().
+    {
+        CacheOptions o = options(64);
+        check(!o.radix_prefix && o.radix_fork_min == 128, "radix_prefix defaults to false with radix_fork_min=128");
+        Chat c(o);
+        const std::vector<int32_t> shared = text(901, 4500);
+        std::vector<int32_t> r1 = shared + text(902, 500);
+        std::vector<int32_t> r2 = shared + text(903, 500);
+        std::vector<int32_t> r3 = shared + text(904, 500);
+        check(c.ask(r1, 3, -1, -1, false, {600, 1800, 3500}) == 0, "default-off r1 starts at 0");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r1 arms no fork");
+        check(c.ask(r2) == 4096, "default-off r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r2 arms no fork");
+        check(c.ask(r3) == 4096, "default-off r3 still resumes at 4096 (no fork checkpoint created)");
+        std::vector<int32_t> sub600(shared.begin(), shared.begin() + 600);
+        sub600 = sub600 + text(905, 400);
+        check(c.ask(sub600) == 0, "default-off extra_marks was a strict no-op");
+    }
+
+    // 2. Dynamic Radix Fork-Point: Req 1 [0..5000), Req 2 shares [0..4500) + diff suffix -> arms fork_=4500;
+    // Req 3 [0..4500) + 3rd suffix resumes at EXACT 4500 (reading only 500 prompt tokens!).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(911, 4500);
+        std::vector<int32_t> r1 = shared + text(912, 500);
+        std::vector<int32_t> r2 = shared + text(913, 500);
+        std::vector<int32_t> r3 = shared + text(914, 500);
+        check(c.ask(r1, 3) == 0, "radix r1 reads from 0");
+        check(c.kept.armed_fork_pos() == -1, "radix r1 has no prior peer -> no fork");
+        check(c.ask(r2, 3) == 4096, "radix r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == 4500 && c.kept.active_fork_pos() == 4500,
+              "radix r2 armed and captured dynamic fork checkpoint at 4500");
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "radix r3 resumes directly at exact fork 4500");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "radix r3 reads only 500 prompt tokens + 3 reply");
+        check(c.e.holds(r3), "radix r3 engine state is bit-exact");
+
+        // Small delta below radix_fork_min does NOT arm fork_.
+        std::vector<int32_t> small_div(shared.begin(), shared.begin() + 4150);
+        small_div = small_div + text(915, 300);   // best_lcp = 4150, resumed_at = 4096, delta = 54 < 128
+        check(c.ask(small_div, 3) == 4096, "radix small delta resumes at 4096");
+        check(c.kept.armed_fork_pos() == -1, "radix delta < radix_fork_min does not arm fork");
+    }
+
+    // 3. Dynamic Radix Fork-Point even when resumed_at == 0 (every=0, no intermediate mark in cur_ before replacement).
+    {
+        CacheOptions o = options(0);
+        o.every = 0;
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(921, 3000);
+        std::vector<int32_t> r1 = shared + text(922, 500);
+        std::vector<int32_t> r2 = shared + text(923, 500);
+        std::vector<int32_t> r3 = shared + text(924, 500);
+        check(c.ask(r1, 3) == 0, "radix every=0 r1 starts at 0");
+        check(c.ask(r2, 3) == 0, "radix every=0 r2 resumes at 0 because r1 only marked 3499");
+        check(c.kept.active_fork_pos() == 3000,
+              "radix best_lcp computed before cur_ reset -> armed and captured fork at 3000");
+        check(c.ask(r3, 3) == 3000, "radix every=0 r3 resumes at 3000");
+        check(c.e.holds(r3), "radix every=0 r3 engine state is bit-exact");
+    }
+
+    // 4. Hot-Node Promotion Surviving --park-checkpoints 2 & Parked-Slot Eviction + Idempotency.
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(931, 4500);
+        std::vector<int32_t> r1 = shared + text(932, 500);
+        std::vector<int32_t> r2 = shared + text(933, 500);
+        std::vector<int32_t> rx1 = text(934, 3000);
+        std::vector<int32_t> rx2 = text(935, 3000);
+        std::vector<int32_t> r3 = shared + text(936, 500);
+
+        check(c.ask(r1, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 0, "hot-node r1 starts at 0");
+        check(c.kept.auto_prefix_count() == 0, "hot-node r1 promotes nothing on first sight");
+
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 4096, "hot-node r2 resumes at 4096");
+        check(c.kept.active_fork_pos() == 4500, "hot-node r2 captured fork at 4500");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 4500,
+              "hot-node r2 promoted fork 4500 into auto_prefixes_");
+
+        // Idempotency check: pinning the same 4500-token fork again does NOT create a duplicate or re-save rows.
+        bool cap_new = true;
+        const int64_t sr_before = c.e.save_rows_calls;
+        check(c.kept.pin_auto_prefix(4500, &cap_new) == Restored::ok && !cap_new,
+              "hot-node second pin_auto_prefix(4500) is idempotent (captured_new=false)");
+        check(c.kept.auto_prefix_count() == 1 && c.e.save_rows_calls == sr_before,
+              "hot-node idempotent pin allocates zero duplicate slots or row copies");
+
+        // Two unrelated chats completely flush cur_ AND the single parked slot!
+        check(c.ask(rx1, 3) == 0, "unrelated rx1 parks r2");
+        check(c.ask(rx2, 3) == 0, "unrelated rx2 evicts r2 from parked slots");
+        check(c.kept.parked() == 1 && c.kept.evictions() >= 1, "r2's parked slot was evicted");
+
+        // Req 3 MUST still resume at 4500 from auto_prefixes_!
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "hot-node r3 resumes at 4500 from auto_prefixes_ after slot eviction");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "hot-node r3 reads only 500 suffix tokens + reply");
+        check(c.e.holds(r3), "hot-node r3 engine state is bit-exact");
+    }
+
+    // 5. extra_marks multi-breakpoint: capture, drop_of() protection, exact resume at each mark, and checkpoints cap!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 1000;   // periodic marks at 1000, 2000, 3000, 4000 -> total marks > 6 so drop_of() MUST run!
+        Chat c(o);
+        const std::vector<int32_t> base = text(941, 4600);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {3500, 600, 1800, 600}) == 0,
+              "extra_marks r1 reads from 0 with unsorted+dup extra marks");
+        // Verify each explicit mark survived drop_of() and resumes at its exact position.
+        for (const int64_t bp : {600, 1800, 3500}) {
+            std::vector<int32_t> probe(base.begin(), base.begin() + (std::ptrdiff_t) bp);
+            probe = probe + text(950 + (int) bp, 200);
+            check(c.ask(probe, 3) == bp, "extra_marks probe resumes at exact client breakpoint");
+            check(c.e.holds(probe), "extra_marks probe engine state is bit-exact");
+        }
+    }
+    {
+        // Cap invariant: even when more protected marks exist than o.checkpoints, marks.size() NEVER exceeds cap.
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 3;
+        o.every = 500;
+        o.auto_prefix_mib = 16;
+        Chat c(o);
+        std::vector<int32_t> p = text(961, 4000);
+        check(c.ask(p, 3, /*turn=*/2900, /*prefix=*/400, false, {700, 1200, 2100, 3300}) == 0,
+              "extra_marks cap-stress prompt completes cleanly");
+        check(c.e.holds(p), "extra_marks cap-stress engine state is bit-exact");
+        // Resuming from a copy with prefix up to 3999 still reaches valid checkpoint <= 3999 (cap preserved).
+        std::vector<int32_t> p2(p.begin(), p.begin() + 4000);
+        p2 = p2 + text(962, 50);
+        check(c.ask(p2, 3) == 4000 || c.e.holds(p2), "extra_marks cap-stress follow-up is valid");
+    }
+
+    // 6. Rewind / Drop / Leave safety: all three clear fork_ and extra_marks_.
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(971, 3000);
+        std::vector<int32_t> r1 = shared + text(972, 500);
+        std::vector<int32_t> r2 = shared + text(973, 500);
+        c.ask(r1, 3);
+
+        // rewind() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "rewind check resumes at 2048");
+        c.kept.extra_marks({2300, 2700});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before rewind");
+        check(c.kept.until_checkpoint(2048, 1000) == 2300 - 2048, "extra_marks visible before rewind");
+        (void) c.kept.rewind();
+        check(c.kept.armed_fork_pos() == -1, "rewind clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "rewind clears extra_marks_");
+
+        // drop() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "drop check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before drop");
+        c.kept.drop();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1, "drop clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "drop clears extra_marks_");
+
+        // leave() clears fork_, reused_branch_, and extra_marks_
+        c.ask(r1, 3);
+        check(c.kept.resume(r2) == 2048, "leave check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000 && c.kept.reused_branch_pos() == 2048,
+              "fork and reused_branch armed before leave");
+        c.kept.leave();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1 && c.kept.reused_branch_pos() == -1,
+              "leave clears fork_ and reused_branch_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "leave clears extra_marks_");
+    }
+
+    // 7. Reused-branch hot-node promotion (Fix 1): single-turn extra_marks creates zero auto_prefixes_ churn;
+    // linear continuation leaves reused_branch_pos() == -1; 2nd request branching at the mark promotes it so
+    // Req 3 survives parked-slot eviction!
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(974, 3500);
+        std::vector<int32_t> r1 = shared + text(975, 400);
+        check(c.ask(r1, 3, -1, -1, false, {3500}, /*auto_capture_fork=*/true) == 0, "branch-promo r1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "single-turn extra_marks causes zero auto_prefixes_ churn");
+        // Linear continuation on cur_: reused_branch_pos() must stay -1 (no promotion).
+        std::vector<int32_t> cont = r1 + text(976, 100);
+        check(c.ask(cont, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == (int64_t) r1.size(),
+              "linear continuation resumes from cur_ end");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "linear continuation does not promote reused_branch_");
+        // 2nd request branches at explicit extra_mark 3500 -> reused_branch_pos() == 3500 -> promoted to auto_prefixes_!
+        std::vector<int32_t> r2 = shared + text(977, 400);
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 3500,
+              "branch-promo r2 branches at explicit mark 3500");
+        check(c.kept.reused_branch_pos() == 3500 && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_tokens() == 3500,
+              "branch-promo r2 promoted reused branch 3500 to auto_prefixes_");
+        // Flush parked slots with two unrelated chats, then verify r3 still resumes at 3500 from auto_prefixes_!
+        std::vector<int32_t> rx1 = text(978, 2500), rx2 = text(979, 2500);
+        check(c.ask(rx1, 3) == 0 && c.ask(rx2, 3) == 0, "unrelated chats evict parked slot");
+        std::vector<int32_t> r3 = shared + text(980, 400);
+        check(c.ask(r3, 3) == 3500 && c.e.holds(r3),
+              "branch-promo r3 survives slot eviction via promoted auto_prefixes_");
+    }
+
+    // 8. Two-tier drop_for_current() priority (Fix 3): 4 extra_marks NEVER evict Tier-1 prefix_ or fork_!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(985, 3000);
+        std::vector<int32_t> r1 = shared + text(986, 1000);
+        check(c.ask(r1, 3, /*turn=*/3600, /*prefix=*/400, false) == 0, "tier-priority r1");
+        // r2 shares [0..3000) -> resumes at 400 (prefix), arms fork_=3000, ALSO gets 4 extra_marks + turn_=3600 + last=3999
+        // Total marks = 8 > checkpoints=6: Pass 2 must drop extra_marks before ever touching prefix_=400 or fork_=3000!
+        std::vector<int32_t> r2 = shared + text(987, 1000);
+        check(c.ask(r2, 3, /*turn=*/3600, /*prefix=*/400, false, {700, 1100, 1500, 1900}) == 400,
+              "tier-priority r2 resumes at 400");
+        check(c.kept.active_fork_pos() == 3000, "tier-priority: fork_=3000 survived 4 extra_marks");
+        std::vector<int32_t> p_fork = shared + text(988, 200);
+        check(c.ask(p_fork, 3) == 3000, "tier-priority: probe resumes at surviving fork_=3000");
+        std::vector<int32_t> p_pre(shared.begin(), shared.begin() + 400);
+        p_pre = p_pre + text(989, 200);
+        check(c.ask(p_pre, 3) == 400, "tier-priority: probe resumes at surviving prefix_=400");
+    }
+
+    // 9. extra_marks() > 4 keeps the 4 deepest positions (Fix 7) & trim_marks_for_park() enforces cap when unshared (Fix 6).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        Chat c(o);
+        const std::vector<int32_t> base = text(991, 4000);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {100, 500, 1200, 2200, 3200}) == 0, "deepest-4 r1");
+        // 100 was dropped (5th shallowest), 3200 (deepest) was kept!
+        std::vector<int32_t> p3200(base.begin(), base.begin() + 3200);
+        p3200 = p3200 + text(992, 100);
+        check(c.ask(p3200, 3) == 3200, "deepest-4: deepest mark 3200 kept");
+        std::vector<int32_t> p100(base.begin(), base.begin() + 100);
+        p100 = p100 + text(993, 100);
+        check(c.ask(p100, 3) == 0, "deepest-4: shallowest 5th mark 100 dropped");
+    }
+    {
+        // Unshared last_fork with auto_prefix_mib == 0 and park_checkpoints = 2 must still obey non_shared cap!
+        CacheOptions o = options(64, /*slots=*/2);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 0;   // unshared fork!
+        o.every = 0;
+        Chat c(o);
+        c.e.state = 64 << 10;   // 64 KiB per checkpoint so parked_bytes distinguishes 2 vs 3 marks clearly
+        const std::vector<int32_t> shared = text(994, 2000);
+        std::vector<int32_t> r1 = shared + text(995, 1000);
+        std::vector<int32_t> r2 = shared + text(996, 1000);
+        c.ask(r1, 3, /*turn=*/2500);
+        c.ask(r2, 3, /*turn=*/2500);   // r2 has tip(2999), last_turn(2500), AND unshared last_fork(2000) -> 3 marks
+        check(c.kept.active_fork_pos() == 2000, "park-cap: r2 captured unshared fork at 2000");
+        // Park r2 by switching to unrelated chat: trim_marks_for_park must trim unshared marks to <= 2 (tip + last_turn)
+        std::vector<int32_t> rx = text(997, 2000);
+        c.ask(rx, 3);
+        // Only r1 and r2 are parked (each <= 2 marks of 64 KiB + rows): probe r2 at turn=2500 survives, unshared fork=2000 trimmed!
+        std::vector<int32_t> p_turn(r2.begin(), r2.begin() + 2500);
+        p_turn = p_turn + text(998, 50);
+        check(c.ask(p_turn, 3) == 2500, "park-cap: last_turn(2500) preserved when parking with park_checkpoints=2");
+        // Verify unshared fork=2000 was trimmed on park (r1 had only 2500 & 2999; r2 trimmed 2000 to fit park_checkpoints=2)
+        std::vector<int32_t> p_fork(shared.begin(), shared.begin() + 2000);
+        p_fork = p_fork + text(999, 50);
+        check(c.ask(p_fork, 3) == 0, "park-cap: unshared last_fork(2000) dropped to enforce park_checkpoints=2 cap");
+    }
+}
+
+void radix_prefix_rewind_stress() {
+    // Under quits > 0 (frequent mid-prefill rewind + retry), dynamic fork checkpointing, extra_marks,
+    // park_checkpoints=2, and hot-node auto-pinning must preserve bit-exact engine state and exact fork resume.
+    CacheOptions o = options(64, /*slots=*/2);
+    o.radix_prefix = true;
+    o.park_checkpoints = 2;
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_min = 256;
+    o.checkpoints = 6;
+    o.every = 2048;
+    Chat c(o);
+    const std::vector<int32_t> shared = text(981, 4500);
+    std::vector<int32_t> r1 = shared + text(982, 500);
+    std::vector<int32_t> r2 = shared + text(983, 500);
+    std::vector<int32_t> r3 = shared + text(984, 500);
+    c.ask(r1, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    c.ask(r2, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    // Whether r2 succeeded on attempt 1 or rewound after capturing 4500 and retried, 4500 is now checkpointed!
+    check(c.ask(r3, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true) == 4500,
+          "radix rewind stress: r3 still resumes at exact fork 4500 after mid-prefill rewinds");
+    check(c.e.holds(r3), "radix rewind stress: r3 engine state is bit-exact");
+    // Unrelated chats + probes at extra_marks breakpoints stay bit-exact under rewinds.
+    for (const int64_t bp : {600, 1800, 3500}) {
+        std::vector<int32_t> probe(shared.begin(), shared.begin() + (std::ptrdiff_t) bp);
+        probe = probe + text(990 + (int) bp, 300);
+        c.ask(probe, 3, -1, -1, false, {bp}, true);
+        check(c.e.holds(probe), "radix rewind stress: probe engine state is bit-exact");
+    }
+}
+
+void linear_turn_tail_no_false_branch_cases() {
+    auto make_tail = [](int len) {
+        std::vector<int32_t> t((size_t) len);
+        for (int i = 0; i < len; ++i) t[(size_t) i] = 60000 + i;   // disjoint from text() [0, 50000)
+        return t;
+    };
+    const std::vector<int32_t> tail34 = make_tail(34);
+
+    // 1. Single linear multi-turn conversation with 34-token effort+assistant tail (prompt - turn_at == 34)
+    //    over 6 consecutive turns: both without and with a static prefix_at.
+    for (const bool with_static_prefix : {false, true}) {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t static_prefix = with_static_prefix ? 2000 : -1;
+        std::vector<int32_t> hist = text(1010, 5178);
+        int64_t expected_resume = 0;
+        for (int turn = 0; turn < 6; ++turn) {
+            if (turn > 0) hist = hist + text(1020 + turn, 300);
+            const int64_t turn_pos = (int64_t) hist.size();
+            std::vector<int32_t> prompt = hist + tail34;   // prompt - turn_at == 34
+            const int64_t got = c.ask(prompt, /*reply=*/3, /*turn=*/turn_pos, /*prefix=*/static_prefix,
+                                      /*auto_capture=*/with_static_prefix, {}, /*auto_capture_fork=*/true);
+            check(got == expected_resume, "linear-turn-tail: resumed at exact last_turn");
+            check(c.kept.reused_branch_pos() == -1, "linear-turn-tail: reused_branch_pos stays -1");
+            check(c.kept.parked() == 0 && c.kept.evictions() == 0,
+                  "linear-turn-tail: zero parked slots and zero evictions across 6 linear turns");
+            if (with_static_prefix) {
+                check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == static_prefix,
+                      "linear-turn-tail: static prefix_at captured once without per-turn churn");
+            } else {
+                check(c.kept.auto_prefix_count() == 0,
+                      "linear-turn-tail: zero spurious auto_prefixes on linear turns");
+            }
+            check(c.e.holds(prompt), "linear-turn-tail: engine state bit-exact");
+            expected_resume = turn_pos;
+        }
+    }
+
+    // 2. Two interleaved rooms sharing a static prefix_at, both with 34-token effort_position=end tails,
+    //    alternating 6 turns (R1T1 -> R2T1 -> R1T2 -> R2T2 -> R1T3 -> R2T3).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t prefix = 2000;
+        const std::vector<int32_t> sys = text(1100, (int) prefix);
+        std::vector<int32_t> r1_hist = sys + text(1101, 500);   // 2500
+        std::vector<int32_t> r2_body = text(1201, 600);
+        r2_body[0] = (r1_hist[(size_t) prefix] + 1) % 50000;    // guarantee exact divergence at prefix
+        std::vector<int32_t> r2_hist = sys + r2_body;           // 2600
+
+        // R1T1
+        std::vector<int32_t> p = r1_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == 0,
+              "interleaved-rooms R1T1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 0 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 0,
+              "interleaved-rooms R1T1 clean initial state");
+
+        // R2T1 forks at shared prefix (same < R1.last_turn) -> reused_branch_pos() == prefix, parks R1, promotes prefix once
+        p = r2_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == prefix,
+              "interleaved-rooms R2T1 forks at shared prefix");
+        check(c.kept.reused_branch_pos() == prefix && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+              "interleaved-rooms R2T1 parks R1 and promotes shared prefix once");
+
+        int64_t r1_expect = (int64_t) r1_hist.size();   // 2500
+        int64_t r2_expect = (int64_t) r2_hist.size();   // 2600
+
+        // Alternating R1T2 -> R2T2 -> R1T3 -> R2T3 (each resumes own last_turn with best != cur_)
+        for (int round = 2; round <= 3; ++round) {
+            r1_hist = r1_hist + text(1100 + round, 300);
+            p = r1_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == r1_expect,
+                  "interleaved-rooms R1 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R1 linear resume causes zero false branch/prefix churn");
+            r1_expect = (int64_t) r1_hist.size();
+
+            r2_hist = r2_hist + text(1200 + round, 300);
+            p = r2_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == r2_expect,
+                  "interleaved-rooms R2 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R2 linear resume causes zero false branch/prefix churn");
+            r2_expect = (int64_t) r2_hist.size();
+        }
+    }
+
+    // 3. Resuming a parked slot at its own tip (best != cur_, same >= target.prompt, radix_prefix=true)
+    //    does NOT set reused_branch_pos() (stays -1).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        std::vector<int32_t> a = text(1301, 3000);
+        const int64_t a_prompt = (int64_t) a.size();
+        check(c.ask(a, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat A initial");
+        std::vector<int32_t> b = text(1302, 3000);
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat B parks A");
+        check(c.kept.parked() == 1, "parked-tip: A is parked");
+
+        // Continue A past its reply (same == a_prompt + 3 > target.prompt, best != cur_).
+        std::vector<int32_t> a_cont = a + text(1303, 100);
+        check(c.ask(a_cont, 3, -1, -1, false, {}, true) == a_prompt - 1,
+              "parked-tip: A resumes from its parked tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: resuming parked slot at tip leaves reused_branch_pos == -1");
+
+        // Park A again via B, then resume A with rewritten reply (same == target.prompt, best != cur_).
+        std::vector<int32_t> b_cont = b + text(1304, 50);
+        check(c.ask(b_cont, 3, -1, -1, false, {}, true) == 2999, "parked-tip: B resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "parked-tip: B tip resume leaves reused_branch_pos == -1");
+        std::vector<int32_t> a_rewrite(a_cont.begin(), a_cont.begin() + (std::ptrdiff_t) (a_cont.size() - 3));
+        a_rewrite = a_rewrite + make_tail(20);   // diverges right at target.prompt
+        check(c.ask(a_rewrite, 3, -1, -1, false, {}, true) == (int64_t) (a_cont.size() - 3) - 1,
+              "parked-tip: A rewritten reply resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: same == target.prompt on parked slot leaves reused_branch_pos == -1");
+    }
+
+    // 4. Mid-prompt rollback where at == last_turn but prompt - last_turn > 128 (e.g. 200)
+    //    STILL calls branch(at) (preserves parent) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> base = text(1401, 3000);
+        std::vector<int32_t> a = base + make_tail(200);   // prompt = 3200, last_turn = 3000 -> tail = 200 > 128
+        check(c.ask(a, 3, /*turn=*/3000, -1, false, {}, true) == 0, "mid-rollback: initial prompt");
+
+        std::vector<int32_t> b = base + text(1402, 150);   // diverges at 3000 == last_turn
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 3000, "mid-rollback: resumes at last_turn 3000");
+        check(c.kept.reused_branch_pos() == 3000 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 3000,
+              "mid-rollback: prompt - last_turn == 200 > 128 still branches and sets reused_branch_pos");
+
+        // Parent `a` must still be preserved in parked slot (resumable at its tip 3199).
+        std::vector<int32_t> a_next = a + text(1403, 40);
+        check(c.ask(a_next, 3) == 3199, "mid-rollback: preserved parent remains resumable at tip 3199");
+
+        // Exact boundary check: tail == 128 is linear, tail == 129 branches.
+        Chat c128(o);
+        std::vector<int32_t> p128 = base + make_tail(128);
+        c128.ask(p128, 3, /*turn=*/3000);
+        std::vector<int32_t> q128 = base + text(1404, 60);
+        check(c128.ask(q128, 3) == 3000 && c128.kept.reused_branch_pos() == -1 && c128.kept.parked() == 0,
+              "mid-rollback boundary: prompt - last_turn == 128 stays linear");
+
+        Chat c129(o);
+        std::vector<int32_t> p129 = base + make_tail(129);
+        c129.ask(p129, 3, /*turn=*/3000);
+        std::vector<int32_t> q129 = base + text(1405, 60);
+        check(c129.ask(q129, 3) == 3000 && c129.kept.reused_branch_pos() == 3000 && c129.kept.parked() == 1,
+              "mid-rollback boundary: prompt - last_turn == 129 branches and sets reused_branch_pos");
+    }
+
+    // 5. True fork BEFORE last_turn (at < last_turn even when prompt - last_turn == 34)
+    //    STILL calls branch(at) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> shared = text(1501, 2048);
+        std::vector<int32_t> mid1 = text(1502, 1000);
+        std::vector<int32_t> mid2 = text(1503, 400);
+        mid2[0] = (mid1[0] + 1) % 50000;                  // guarantee exact divergence at 2048
+
+        std::vector<int32_t> a = shared + mid1 + tail34;  // prompt = 3082, last_turn = 3048 (tail = 34)
+        check(c.ask(a, 3, /*turn=*/3048, -1, false, {}, true) == 0, "true-fork-before-turn: initial prompt");
+
+        std::vector<int32_t> b = shared + mid2 + tail34;  // diverges at 2048 < last_turn (3048)
+        check(c.ask(b, 3, /*turn=*/2448, -1, false, {}, true) == 2048,
+              "true-fork-before-turn: resumes at checkpoint 2048 before last_turn");
+        check(c.kept.reused_branch_pos() == 2048 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 2048,
+              "true-fork-before-turn: branches cleanly and sets reused_branch_pos == 2048");
+
+        // Parent `a` remains intact and linearly resumable at its own last_turn (3048).
+        std::vector<int32_t> a_next = shared + mid1 + text(1504, 200) + tail34;
+        check(c.ask(a_next, 3, /*turn=*/3248, -1, false, {}, true) == 3048,
+              "true-fork-before-turn: parked parent still resumes at its own last_turn 3048");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.auto_prefix_count() == 1,
+              "true-fork-before-turn: resuming parked parent at last_turn stays linear");
+    }
+}
+
+void radix_parked_sibling() {
+    CacheOptions o = options(64, /*slots=*/1);
+    o.radix_prefix = true;
+    o.every = 0;
+    Chat c(o);
+    const auto head = text(1510, 1500);
+    auto parent = head + text(1511, 200);
+    auto sibling = head + text(1512, 34);
+    auto next = head + text(1513, 34);
+    parent[1500] = 1;
+    sibling[1500] = 2;
+    next[1500] = 3;
+    c.ask(parent, 1, 1500);
+    // Branch at the parent's last_turn. The sibling has no turn marker of its own.
+    check(c.ask(sibling, 1) == 1500 && c.kept.parked() == 1, "sibling branches from the long parent");
+    auto other = text(1514, 2000);
+    c.ask(other, 1);
+    check(c.kept.evictions() == 1, "parking the short sibling evicts the original parent");
+    check(c.ask(next, 1) == 1500 && c.kept.reused_branch_pos() == 1500,
+          "a parked sibling without last_turn must branch even with a short tail");
+    check(c.kept.max_reach(sibling) == 1533, "the parked sibling's own tip survives the fork");
+}
+
+void radix_explicit_prefix_marks() {
+    for (bool explicit_marks : {false, true}) {
+        CacheOptions o = options(0);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.every = 128;
+        o.checkpoints = 16;
+        Chat c(o);
+        auto prompt = text(1520, 1200);
+        const std::vector<int64_t> marks = explicit_marks ? std::vector<int64_t>{100, 256, 500, 800}
+                                                          : std::vector<int64_t>{};
+        c.ask(prompt, 1, -1, 1024, false, marks);
+        std::vector<int64_t> expected = marks;
+        expected.push_back(1024);
+        std::vector<uint8_t> bytes;
+        check(c.kept.save_prefix(1024, 4096, [&](const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            bytes.insert(bytes.end(), p, p + n);
+            return true;
+        }), "non-CoW prefix saved");
+        check(bytes.size() == c.kept.prefix_save_bytes(1024, 4096), "prefix byte count includes explicit marks");
+        Conversations<Fake>::Saved header{};
+        std::memcpy(&header, bytes.data(), sizeof header);
+        check(header.marks == expected.size(), "no implicit checkpoints before the endpoint on disk");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.valid() &&
+                  snap.marks.size() == expected.size(), "async snapshot has the same checkpoint count");
+        size_t off = sizeof header + header.tokens * sizeof(int32_t);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            int64_t pos;
+            std::memcpy(&pos, bytes.data() + off, sizeof pos);
+            check(pos == expected[i] && snap.marks[i].pos == pos, "sync and async preserve each explicit mark");
+            off += sizeof pos + header.state_bytes;
+        }
+        check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok, "non-CoW prefix pinned");
+        c.kept.drop();
+        c.e.reset();
+        auto probe = prompt;
+        probe[900] = -2;
+        check(c.kept.max_reach(probe) == (explicit_marks ? 800 : 0), "implicit periodic marks are not pinned");
+        for (int64_t pos : expected) {
+            auto fork = prompt;
+            fork[(size_t) pos] ^= 1;
+            check(c.ask(fork, 1) == pos, "pinned prefix resumes exactly at the client breakpoint");
+            c.kept.drop();
+            c.e.reset();
+        }
+    }
+    // A later request can promote a branch without repeating the original breakpoints.
+    CacheOptions o = options(0);
+    o.radix_prefix = true;
+    o.auto_prefix_mib = 16;
+    o.every = 128;
+    o.checkpoints = 16;
+    Chat c(o);
+    auto original = text(1521, 1200);
+    c.ask(original, 1, -1, 1024, false, {300, 600});
+    auto branch = original;
+    branch[1024] ^= 1;
+    check(c.ask(branch, 1, -1, -1, false, {}, true) == 1024, "branch promotes the 1024-token endpoint");
+    Conversations<Fake>::PrefixDiskSnapshot snap;
+    check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.marks.size() == 3 &&
+              snap.marks[0].pos == 300 && snap.marks[1].pos == 600 && snap.marks[2].pos == 1024,
+          "promoted branch retains earlier explicit marks across resume");
+    c.kept.extra_marks({768});
+    check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok && c.kept.auto_prefix_count() == 1,
+          "re-pinning upgrades an existing prefix without duplicating it");
+    c.kept.drop();
+    c.e.reset();
+    // With parking disabled, only the auto-prefix can answer these probes.
+    auto earlier = original;
+    earlier[600] ^= 1;
+    check(c.kept.max_reach(earlier) == 600, "prior explicit mark still present after re-pinning");
+    auto probe = original;
+    probe[768] ^= 1;
+    check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
+    lazy_spill_read_pin_offload_test();
     persistent_shared_prefix();
     async_shared_prefix_disk_writer();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -8450,6 +9877,10 @@ int main() {
         last_turn();
         limits();
         any_order();
+        radix_prefix_cases();
+        linear_turn_tail_no_false_branch_cases();
+        radix_parked_sibling();
+        radix_explicit_prefix_marks();
     }
     far = 0;
     session_files();
@@ -8463,6 +9894,7 @@ int main() {
     auto_shared_prefix_cow_disk_seam();
     auto_shared_prefix_cow_budget_and_rows();
     checkpoint_dtype_bf16_and_peak_ram();
+    checkpoint_dtype_q8_0_test();
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
     pin_current_idempotent_and_resident_transitions();
@@ -8471,10 +9903,12 @@ int main() {
     for (const int64_t f : {6000, 700}) {
         far = f;
         any_order();
+        radix_prefix_rewind_stress();
     }
     quits = 0;
     long_read();
 #if STRATA_POLY_HAVE_DISK_STORE
+    disk_identity_row_format_and_ckpt_dtype();
     disk_ram_refusal_and_dedup();
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();

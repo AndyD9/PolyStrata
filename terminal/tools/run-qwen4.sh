@@ -29,6 +29,7 @@ fi
 TOKENIZER_DIR="${POLYSTRATA_TOKENIZER:-$PKG_DIR/tokenizer}"
 CACHE_DIR="$PKG_DIR/.cache"
 PREFIX_DIR=""
+PIN_DIR=""
 
 MODE="multi"
 MODEL_INPUT=""
@@ -45,6 +46,7 @@ REASONING_BUDGET_OVERRIDE=""
 SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
+USE_RADIX_PREFIX=""
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
@@ -54,6 +56,7 @@ USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
 USE_TRACE_EVENTS="0"
+USE_API_MONITOR="0"
 FORCE_BASINKV="0"
 DISABLE_BASINKV="0"
 BASINKV_ACTIVE="0"
@@ -89,6 +92,7 @@ usage() {
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
+  --pin-dir <DIR>            指定 RAM 和 SSD 前缀 pin 的持久化目录，也支持在 -- 后传入 --pin-dir=<DIR>
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，其余默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
@@ -96,6 +100,8 @@ usage() {
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
+  --radix-prefix             启用动态 Radix 前缀复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
+  --no-radix-prefix          关闭动态 Radix 前缀复用（所有模式均可用）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --no-basinkv               显式关闭 BasinKV（即使在 <48 GB 多路或 >=32K 上下文下也使用稠密 Q8_0 KV）
@@ -109,6 +115,7 @@ usage() {
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
+  --api-monitor              开启 API 请求监控面板 /api-monitor（在内存中保留最近 100 条请求的提示词与回答；默认关闭）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -132,7 +139,27 @@ need_val() {
   fi
 }
 
+# Accept both spellings before and after --. Only a non-empty value replaces an earlier path.
+PASSTHROUGH=0
 while [ $# -gt 0 ]; do
+  if [[ "$1" == --pin-dir || "$1" == --pin-dir=* ]]; then
+    if [ "$1" = "--pin-dir" ]; then
+      shift
+      if [ "$#" -eq 0 ]; then break; fi
+      pin_value="$1"
+    else
+      pin_value="${1#--pin-dir=}"
+    fi
+    if [ -n "${pin_value//[[:space:]]/}" ]; then
+      PIN_DIR="$pin_value"
+    fi
+    shift
+    continue
+  elif [ "$PASSTHROUGH" = "1" ]; then
+    EXTRA_ARGS+=("$1")
+    shift
+    continue
+  fi
   case "$1" in
     --model) need_val "$@"; MODEL_INPUT="$2"; shift 2;;
     --mode) need_val "$@"; MODE="$2"; shift 2;;
@@ -151,6 +178,8 @@ while [ $# -gt 0 ]; do
     --ple-direct) PLE_MODE_OVERRIDE="direct"; shift;;
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
+    --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
+    --no-radix-prefix) USE_RADIX_PREFIX="0"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; DISABLE_BASINKV="0"; shift;;
     --no-basinkv) DISABLE_BASINKV="1"; FORCE_BASINKV="0"; shift;;
@@ -164,12 +193,13 @@ while [ $# -gt 0 ]; do
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --trace|--trace-events) USE_TRACE_EVENTS="1"; shift;;
+    --api-monitor) USE_API_MONITOR="1"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
     --dry-run) DRY_RUN="1"; shift;;
     -h|--help) usage; exit 0;;
-    --) shift; EXTRA_ARGS+=("$@"); break;;
+    --) PASSTHROUGH=1; shift;;
     *) echo "错误: 未知参数 '$1'（运行 --help 查看用法）" >&2; exit 2;;
   esac
 done
@@ -240,6 +270,11 @@ fi
 
 if [ -z "$PREFIX_DIR" ]; then
   PREFIX_DIR="$CACHE_DIR/shared-prefix"
+fi
+
+if [ -n "$PIN_DIR" ]; then
+  # Resolve from the caller's directory before changing to TERMINAL_DIR.
+  PIN_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1].strip()))' "$PIN_DIR")"
 fi
 
 if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ -z "$API_KEY" ]; then
@@ -689,6 +724,16 @@ if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--swap-adaptive")
 fi
 
+if [ -z "$USE_RADIX_PREFIX" ]; then
+  case "$MODE" in
+    linger|linger-batch2|multi) USE_RADIX_PREFIX="1" ;;
+    *) USE_RADIX_PREFIX="0" ;;
+  esac
+fi
+if [ "$USE_RADIX_PREFIX" = "1" ]; then
+  ARGS+=("--radix-prefix")
+fi
+
 # Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
 if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
@@ -717,6 +762,9 @@ if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   )
 fi
 
+if [ -n "$PIN_DIR" ]; then
+  ARGS+=("--pin-dir" "$PIN_DIR")
+fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   ARGS+=("${EXTRA_ARGS[@]}")
 fi
@@ -726,12 +774,12 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$LOG_FILE" "$EFFORT_POSITION" \
+    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$USE_API_MONITOR" "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, pin_dir, api_monitor, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -756,8 +804,14 @@ if int(parallel) > 0:
 if int(sp_mib) > 0:
     cfg["shared_prefix_mib"] = int(sp_mib)
     cfg["shared_prefix_dir"] = sp_dir
+if int(api_monitor) > 0:
+    cfg["api_monitor"] = True
+if "--radix-prefix" in args:
+    cfg["radix_prefix"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
+if pin_dir:
+    cfg["pin_dir"] = pin_dir
 if mmproj_path:
     cfg["vision"] = {
         "exe": vision_exe,
@@ -773,6 +827,9 @@ PY
 export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
 export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
+if [ -n "${STRATA_METAL_BASINKV_QSA_PREFILL:-}" ]; then
+  export STRATA_METAL_BASINKV_QSA_PREFILL
+fi
 if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
   export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
   export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
@@ -781,13 +838,19 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}${STRATA_TRACE_EVENTS:+ STRATA_TRACE_EVENTS=$STRATA_TRACE_EVENTS}"
+  if [ -n "${STRATA_METAL_BASINKV_QSA_PREFILL:-}" ]; then
+    echo "ENV: STRATA_METAL_BASINKV_QSA_PREFILL=$STRATA_METAL_BASINKV_QSA_PREFILL"
+  fi
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
 fi
 
 mkdir -p "$CACHE_DIR"
+if [ -n "$PIN_DIR" ]; then
+  mkdir -p "$PIN_DIR"
+fi
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
 fi
