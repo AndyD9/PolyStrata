@@ -6800,6 +6800,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     // recording does: its norm kernel adds the same fma(block_out, 2 sigmoid(inject / hc), r) before it reads the row,
     // so r_ has the same bits and a whole r_ round trip a layer is saved.  STRATA_SYCL_Q4_DEFER_GR=0: write it here.
     if (!moe_left_ && n >= kStageRows && q4_sycl_defer_gr() && !loop_on() && !opt_.dump && il + 1 < hi_ &&
+        !halves_ && !in_co_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
         !blocks_[(size_t) (il + 1)].has_ple &&
         !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
           df2_tap_slot_[(size_t) il] >= 0)) {

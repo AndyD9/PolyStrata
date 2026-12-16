@@ -4152,6 +4152,7 @@ size_t Engine::release_card_kv() {
             if (!p) return;
             const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
             if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            untrack_dev_alloc(p);
             ck(cudaFree(p), "retiring a Metal attention cache");
         };
         const std::vector<Buf> old = bufs_;
@@ -18073,6 +18074,7 @@ void Engine::free_agg_buffers() noexcept {
         if (!p) return;
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
         if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+        untrack_dev_alloc(p);
         (void) cudaFree(p);
     };
     const auto free_host = [&](void* p) {
