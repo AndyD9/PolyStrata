@@ -930,6 +930,20 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             def dry_run(ram_gb: int, *extra: str) -> dict:
                 return dry_run_full(ram_gb, *extra)[1]
 
+            for mode in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
+                default = mode in ("linger", "linger-batch2", "multi")
+                for flags, enabled in (((), default), (("--radix-prefix",), True), (("--no-radix-prefix",), False),
+                                       (("--radix-prefix", "--no-radix-prefix"), False),
+                                       (("--no-radix-prefix", "--radix-prefix"), True)):
+                    with self.subTest(mode=mode, flags=flags):
+                        cfg = dry_run(16, "--mode", mode, *flags)
+                        self.assertEqual(cfg["args"].count("--radix-prefix"), int(enabled))
+                        self.assertNotIn("--no-radix-prefix", cfg["args"])
+                        if enabled:
+                            self.assertIs(cfg["radix_prefix"], True)
+                        else:
+                            self.assertNotIn("radix_prefix", cfg)
+
             for mode, exp_conv in (("linger", "512"), ("linger-batch2", "1024"), ("multi", "1024"), ("single", "1024")):
                 cfg = dry_run(16, "--mode", mode)
                 args = cfg["args"]

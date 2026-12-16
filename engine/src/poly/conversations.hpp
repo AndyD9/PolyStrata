@@ -129,6 +129,8 @@ struct CacheOptions {
     int64_t auto_prefix_mib = 0;   ///< host memory / spill budget for automatically captured shared prefixes; 0: off
     int auto_prefix_slots = 4;     ///< automatically captured shared prefixes at most
     int64_t auto_prefix_min = 256; ///< minimum prefix length in tokens to auto-pin
+    bool radix_prefix = false;     ///< opt-in dynamic Radix fork-point checkpointing, hot-node promotion, and extra_marks
+    int64_t radix_fork_min = 128;  ///< minimum additional matched tokens (best_lcp - resumed_at) to arm a fork-point checkpoint
     std::function<bool(size_t)> admit;                 ///< whether the host can spare this many bytes; unset: it can
     std::function<bool(size_t)> auto_prefix_admit;     ///< host RAM admission gate for auto-prefix capture; unset: admit
     std::function<std::optional<uint64_t>()> available;///< live free host RAM sampler; unset: disabled
@@ -228,9 +230,15 @@ public:
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
         prefix_ = -1;
+        reset_radix_request();
         ++clock_;
         drain_disk_convs_locked();
         prune_dead_cow_locked();
+        const int64_t best_lcp = o_.radix_prefix ? best_lcp_locked(ids) : 0;
+        const auto resumed = [&](int64_t pos) {
+            arm_radix_fork(best_lcp, pos, n);
+            return pos;
+        };
         std::vector<uint64_t> skip_disk_keys;
         std::vector<bool> skip_pin(pinned_.size(), false);
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
@@ -320,7 +328,7 @@ public:
                 }
                 const uint64_t disk_key = disk_convs_[best_disk].key;
                 const DiskConvLoad dr = restore_disk_conv(best_disk, best_disk_far);
-                if (dr == DiskConvLoad::ok) return best_disk_far;
+                if (dr == DiskConvLoad::ok) return resumed(best_disk_far);
                 if (dr == DiskConvLoad::cut) {
                     erase_disk_conv_by_key(disk_key);
                     slots_[cur_] = Slot{};
@@ -353,7 +361,7 @@ public:
                 auto_prefixes_[best_auto].stamp = clock_;
                 const uint64_t cid = auto_prefixes_[best_auto].cow_id;
                 const int64_t got = from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)", cid);
-                if (got > 0 || cid == 0) return got;
+                if (got > 0 || cid == 0) return resumed(got);
                 // The CoW mount failed: a disk-backed entry is read from its file in this same request, another
                 // one is dropped.
                 if (!auto_prefixes_[best_auto].disk_path.empty()) {
@@ -371,7 +379,7 @@ public:
                     const DiskMatch dm = disk_->best(ids.data(), ids.size());
                     if (dm.tokens > best_far) {
                         const int64_t got = restore_from_disk(dm);
-                        if (got > 0) return got;
+                        if (got > 0) return resumed(got);
                     }
                 }
 #endif
@@ -381,7 +389,7 @@ public:
                     if (dr == DiskConvLoad::ok) {
                         if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
                             auto_prefixes_[best_auto].stamp = clock_;
-                        return best_far;
+                        return resumed(best_far);
                     }
                     if (erase_corrupt && best_pin < pinned_.size()) {
                         pinned_.erase(pinned_.begin() + (std::ptrdiff_t) best_pin);
@@ -399,7 +407,7 @@ public:
                 pinned_[best_pin].stamp = clock_;
                 if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
                     auto_prefixes_[best_auto].stamp = clock_;
-                return from_pinned(pinned_[best_pin].slot, best_far);
+                return resumed(from_pinned(pinned_[best_pin].slot, best_far));
             }
             if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
             if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0) auto_prefixes_[best_auto].stamp = clock_;
@@ -408,7 +416,7 @@ public:
                 const DiskMatch dm = disk_->best(ids.data(), ids.size());
                 if (dm.tokens > at) {
                     const int64_t got = restore_from_disk(dm);
-                    if (got > 0) return got;
+                    if (got > 0) return resumed(got);
                     // The failed restore already cleared slots_[cur_] and reset
                     // the engine, so falling through would return a stale `at`
                     // on an empty engine. Read from the start instead; the
@@ -424,14 +432,21 @@ public:
                 slots_[cur_] = Slot{};
                 e_.reset();
             } else if (best != cur_ || at < len(cur())) {
+                constexpr int64_t kLinearTurnTailMax = 128;
+                const Slot& target = slots_[best];
+                const bool same_turn_tail = target.last_turn > 0 && at == target.last_turn &&
+                                            same >= target.last_turn && target.prompt >= target.last_turn &&
+                                            target.prompt - target.last_turn <= kLinearTurnTailMax;
+                const bool linear_continue = same >= target.prompt || same_turn_tail;
+                if (o_.radix_prefix && !linear_continue) reused_branch_ = at;
                 if (best != cur_) enter(best, at);
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
-                if (same >= cur().prompt || !branch(at)) cut(cur(), at);
+                if (linear_continue || !branch(at)) cut(cur(), at);
                 e_.load_state(state_at(cur(), at), at);
             }
             cur().stamp = clock_;
-            return at;
+            return resumed(at);
         }
     }
 
@@ -457,6 +472,41 @@ public:
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
     }
 
+    /// Explicit client cache breakpoints (up to 4) for the prompt resume() took up.
+    /// Strict no-op when radix_prefix is false or checkpoints < 1 so the default path stays byte-identical.
+    void extra_marks(const std::vector<int64_t>& marks) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        extra_marks_.clear();
+        if (!o_.radix_prefix || o_.checkpoints < 1) return;
+        for (int64_t p : marks)
+            if (p > 0) extra_marks_.push_back(p);
+        std::sort(extra_marks_.begin(), extra_marks_.end());
+        extra_marks_.erase(std::unique(extra_marks_.begin(), extra_marks_.end()), extra_marks_.end());
+        if (extra_marks_.size() > kMaxExtraMarks)
+            extra_marks_.erase(extra_marks_.begin(), extra_marks_.end() - kMaxExtraMarks);
+        // A resumed checkpoint can coincide with a newly requested breakpoint.
+        for (Checkpoint& m : cur().marks)
+            if (is_extra_mark(m.pos)) m.explicit_mark = true;
+    }
+
+    /// The dynamically armed Radix fork-point position once its checkpoint is captured on cur(), else -1.
+    int64_t active_fork_pos() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return (o_.radix_prefix && fork_ > 0 && has_mark(cur(), fork_)) ? fork_ : -1;
+    }
+
+    /// The checkpoint position reused/branched from `slots_` during resume() once confirmed on cur(), else -1.
+    int64_t reused_branch_pos() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return (o_.radix_prefix && reused_branch_ > 0 && has_mark(cur(), reused_branch_)) ? reused_branch_ : -1;
+    }
+
+    /// Diagnostic/test helper: the currently armed Radix fork-point position (-1 when none).
+    int64_t armed_fork_pos() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return fork_;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -464,6 +514,9 @@ public:
         if (o_.every > 0) want = std::min(want, (at / o_.every + 1) * o_.every - at);
         if (turn_ > at) want = std::min(want, turn_ - at);
         if (prefix_ > at) want = std::min(want, prefix_ - at);
+        if (fork_ > at) want = std::min(want, fork_ - at);
+        for (int64_t p : extra_marks_)
+            if (p > at) want = std::min(want, p - at);
         return want;
     }
 
@@ -472,12 +525,15 @@ public:
     /// logits that come with it.
     void before(int64_t at, bool last) {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.checkpoints < 1 || at < 1 ||
-            (!last && at != turn_ && at != prefix_ && (o_.every < 1 || at % o_.every != 0)))
+        if (o_.checkpoints < 1 || at < 1) return;
+        const bool is_extra = is_extra_mark(at);
+        if (!last && at != turn_ && at != prefix_ && at != fork_ && !is_extra &&
+            (o_.every < 1 || at % o_.every != 0))
             return;
-        if (const BlobPtr b = mark(at)) e_.save_state(b->data());
+        if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
         if (at == prefix_ && has_mark(cur(), at)) cur().last_prefix = at;
+        if (at == fork_ && has_mark(cur(), at)) cur().last_fork = at;
     }
 
     /// For an engine that reads past checkpoints in one go, of n tokens from `at`: the checkpoints due after the
@@ -503,17 +559,19 @@ public:
         };
         add_due(turn_);
         add_due(prefix_);
+        add_due(fork_);
+        for (int64_t p : extra_marks_) add_due(p);
         if (due.empty()) return;
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
         for (const int64_t p : due) {
             after_.push_back(p);
             while (after_.size() > (size_t) o_.checkpoints)
-                after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_, prefix_, o_.park_checkpoints > 0 ? turn_ : -1));
+                after_.erase(after_.begin() + (std::ptrdiff_t) drop_for_current(after_));
         }
         const size_t due_bytes = raw_state_bytes_of();
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
-            due_.push_back({p, stays ? blob(due_bytes) : nullptr});
+            due_.push_back({p, stays ? blob(due_bytes) : nullptr, is_extra_mark(p)});
             out.emplace_back(p - at, due_.back().state ? due_.back().state->data() : nullptr);
         }
     }
@@ -553,13 +611,14 @@ public:
                     BlobPtr compact = blob(e_.state_bytes());
                     if (compact) {
                         e_.pack_state_take(compact->data());
-                        s.marks.push_back({m.pos, std::move(compact)});
+                        s.marks.push_back({m.pos, std::move(compact), m.explicit_mark});
                     }
                 }
             }
         }
         if (turn_ > 0 && has_mark(s, turn_)) s.last_turn = turn_;
         if (prefix_ > 0 && has_mark(s, prefix_)) s.last_prefix = prefix_;
+        if (fork_ > 0 && has_mark(s, fork_)) s.last_fork = fork_;
         due_.clear();
     }
 
@@ -569,6 +628,7 @@ public:
     int64_t rewind() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         due_.clear();
+        reset_radix_request();
         Slot& s = cur();
         if (s.marks.empty()) {
             slots_[cur_] = Slot{};
@@ -590,6 +650,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         slots_[cur_] = Slot{};
         due_.clear();
+        reset_radix_request();
     }
 
     /// A change that makes every held sequence stale (a control-vector switch): forget all of them, not just the
@@ -600,6 +661,7 @@ public:
         pinned_.clear();
         due_.clear();
         after_.clear();
+        reset_radix_request();
     }
 
 
@@ -610,6 +672,7 @@ public:
         if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
         slots_[cur_] = Slot{};
         due_.clear();
+        reset_radix_request();
     }
     /// The engine holds `seq` now, with the state at its end: a prompt that goes on from there reads none of it.
     void adopt(std::vector<int32_t> seq) {
@@ -679,7 +742,7 @@ public:
         const uint64_t n = (uint64_t) at;
         return sizeof(Saved) + n * 4 + (uint64_t) marks.size() * (8 + e_.state_bytes()) + n * e_.row_bytes();
     }
-    /// Sibling of save() writing ONLY [0..at) of cur() (up to 2 intermediate marks < at plus the mark at `at`).
+    /// Save [0..at) with the endpoint checkpoint and up to four explicit client breakpoints.
     template<class Put>
     bool save_prefix(int64_t at, size_t piece, Put&& put) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -1177,6 +1240,15 @@ public:
             PinnedEntry& p = auto_prefixes_[i];
             if (len(p.slot) != at || !std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin())) continue;
             if (!p.disk_lazy && has_mark(p.slot, at)) {
+                // A later request can mark an existing periodic checkpoint explicitly. Upgrade
+                // the same host entry through normal budget admission instead of returning a stale hit.
+                if (o_.radix_prefix && !p.cow_id && !extra_marks_.empty() && has_mark(s, at) &&
+                    std::any_of(extra_marks_.begin(), extra_marks_.end(), [&](int64_t pos) {
+                        return pos < at && has_mark(s, pos) && !has_mark(p.slot, pos);
+                    })) {
+                    lazy_idx = i;
+                    break;
+                }
                 p.stamp = ++clock_;
                 if (existing_disk_path) *existing_disk_path = p.disk_path;
                 return Restored::ok;
@@ -1203,8 +1275,8 @@ public:
         if (auto_admit && !auto_admit(tail_bytes)) return Restored::memory;
 
         std::vector<const Blob*> cur_blobs;
-        for (const Checkpoint& m : s.marks)
-            if (m.pos <= at && m.state) cur_blobs.push_back(m.state.get());
+        const auto marks = prefix_marks(s, at);
+        for (const Checkpoint* m : marks) cur_blobs.push_back(m->state.get());
         for (const Rows& r : s.rows)
             if (r.first < at && r.blob) cur_blobs.push_back(r.blob.get());
         std::sort(cur_blobs.begin(), cur_blobs.end());
@@ -1227,8 +1299,7 @@ public:
         Slot in;
         in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
         in.prompt = at;
-        for (const Checkpoint& m : s.marks)
-            if (m.pos <= at && m.state) in.marks.push_back(m);
+        for (const Checkpoint* m : marks) in.marks.push_back(*m);
         for (const Rows& r : s.rows)
             if (r.first < at && r.blob) in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
         const size_t entry_bytes = slot_bytes(in);
@@ -1809,6 +1880,7 @@ private:
     struct Checkpoint {
         int64_t pos;
         BlobPtr state;
+        bool explicit_mark = false;   // carried into a later branch even if the client omits cache_control
     };
     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
     struct Rows {
@@ -1820,6 +1892,7 @@ private:
         int64_t prompt = 0;             // seq's first tokens that the client sent
         int64_t last_turn = -1;         // latest recorded turn_at() checkpoint position; -1: none
         int64_t last_prefix = -1;       // latest recorded prefix_at() checkpoint position; -1: none
+        int64_t last_fork = -1;         // latest recorded dynamic Radix fork checkpoint position; -1: none
         int64_t known_prefix = -1;      // latest caller-reported prefix_at() position (eviction metadata only); -1: none
         std::vector<Checkpoint> marks;  // by position
         std::vector<Rows> rows;         // back to back from row 0; a parked conversation has all of its rows
@@ -1969,13 +2042,26 @@ private:
         entry.disk_lazy = true;
     }
 
-    static std::vector<const Checkpoint*> prefix_marks(const Slot& s, int64_t at) {
-        std::vector<const Checkpoint*> all;
-        for (const Checkpoint& m : s.marks)
-            if (m.pos <= at && m.state) all.push_back(&m);
-        if (all.empty() || all.back()->pos != at) return {};
-        if (all.size() > 3) all.erase(all.begin(), all.end() - 3);
-        return all;
+    static constexpr size_t kMaxExtraMarks = 4;
+    bool is_extra_mark(int64_t pos) const {
+        return !extra_marks_.empty() && std::binary_search(extra_marks_.begin(), extra_marks_.end(), pos);
+    }
+
+    // A periodic checkpoint can be large. Save the endpoint and at most four explicit marks.
+    // Prefer this request's breakpoints over any inherited from a previous turn.
+    std::vector<const Checkpoint*> prefix_marks(const Slot& s, int64_t at) const {
+        std::vector<const Checkpoint*> marks;
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos > at) break;
+            if (m.state && (m.pos == at || m.explicit_mark)) marks.push_back(&m);
+        }
+        if (marks.empty() || marks.back()->pos != at) return {};
+        while (marks.size() > kMaxExtraMarks + 1) {
+            auto old = std::find_if(marks.begin(), marks.end() - 1,
+                                    [&](const Checkpoint* m) { return !is_extra_mark(m->pos); });
+            marks.erase(old);
+        }
+        return marks;
     }
 
     uint64_t slot_save_bytes(const Slot& s) const {
@@ -2448,6 +2534,37 @@ private:
         return (int64_t) n;
     }
 
+    void reset_radix_request() {
+        fork_ = -1;
+        reused_branch_ = -1;
+        extra_marks_.clear();
+    }
+
+    int64_t best_lcp_locked(const std::vector<int32_t>& ids) const {
+        const int64_t n = (int64_t) ids.size();
+        if (n <= 1) return 0;
+        int64_t best = 0;
+        for (const Slot& s : slots_)
+            if (!s.seq.empty()) best = std::max(best, common(s.seq, ids));
+        for (const PinnedEntry& p : pinned_)
+            if (!p.slot.seq.empty()) best = std::max(best, common(p.slot.seq, ids));
+        for (const PinnedEntry& p : auto_prefixes_) {
+            if (p.cow_id != 0 && !cow_has(p.cow_id) && p.disk_path.empty()) continue;
+            if (!p.slot.seq.empty()) best = std::max(best, common(p.slot.seq, ids));
+        }
+        for (const DiskConvEntry& d : disk_convs_)
+            if (!d.seq.empty()) best = std::max(best, common(d.seq, ids));
+        return std::min<int64_t>(best, n - 1);
+    }
+
+    void arm_radix_fork(int64_t best_lcp, int64_t resumed_at, int64_t n) {
+        const int64_t min_delta = std::max<int64_t>(o_.radix_fork_min, 1);
+        if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at &&
+            best_lcp - resumed_at >= min_delta && best_lcp < n - 1) {
+            fork_ = best_lcp;
+        }
+    }
+
     // How far into a prompt of n tokens slot i gets it, given that they start with `same` tokens alike.
     int64_t reach(size_t i, int64_t same, int64_t n, bool allow_exact = false) const {
         const Slot& s = slots_[i];
@@ -2573,16 +2690,16 @@ private:
 
     // A checkpoint of the current conversation at `at`, its state still to be written.  Null: there is one there,
     // or no memory for it.
-    BlobPtr mark(int64_t at) {
+    BlobPtr mark(int64_t at, bool explicit_mark) {
         Slot& s = cur();
         if (!s.marks.empty() && s.marks.back().pos == at) return nullptr;
         const BlobPtr b = blob(e_.state_bytes());
         if (!b) return nullptr;
-        s.marks.push_back({at, b});
+        s.marks.push_back({at, b, explicit_mark});
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1));
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_for_current(pos));
         }
         return b;
     }
@@ -2607,12 +2724,57 @@ private:
         return drop;
     }
 
+    static size_t drop_of(const std::vector<int64_t>& pos, const std::vector<int64_t>& tier1,
+                          const std::vector<int64_t>& tier2) {
+        const auto in_vec = [](const std::vector<int64_t>& v, int64_t p) {
+            for (int64_t q : v)
+                if (q > 0 && p == q) return true;
+            return false;
+        };
+        size_t drop = 0;
+        int64_t gap = INT64_MAX;
+        // Pass 1: drop unprotected intermediate checkpoint (neither Tier 1 nor Tier 2)
+        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (in_vec(tier1, pos[k]) || in_vec(tier2, pos[k])) continue;
+            const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
+            if (g < gap) gap = g, drop = k;
+        }
+        // Pass 2: if all intermediates are protected, drop a Tier-2 (extra_marks_) checkpoint before Tier 1
+        if (gap == INT64_MAX) {
+            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+                if (in_vec(tier1, pos[k])) continue;
+                const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
+                if (g < gap) gap = g, drop = k;
+            }
+        }
+        // Pass 3: final fallback across all intermediates so marks.size() <= o_.checkpoints is always preserved
+        if (gap == INT64_MAX) {
+            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+                const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
+                if (g < gap) gap = g, drop = k;
+            }
+        }
+        return drop;
+    }
+
+    size_t drop_for_current(const std::vector<int64_t>& pos) const {
+        if (!o_.radix_prefix) return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
+        std::vector<int64_t> tier1;
+        tier1.reserve(4);
+        if (prefix_ > 0) tier1.push_back(prefix_);
+        if (o_.park_checkpoints > 0 && turn_ > 0) tier1.push_back(turn_);
+        if (fork_ > 0) tier1.push_back(fork_);
+        if (reused_branch_ > 0) tier1.push_back(reused_branch_);
+        return drop_of(pos, tier1, extra_marks_);
+    }
+
     static void cut(Slot& s, int64_t at) {
         if (at >= len(s)) return;
         s.seq.resize((size_t) at);
         s.prompt = std::min(s.prompt, at);
         if (s.last_turn > at) s.last_turn = -1;
         if (s.last_prefix > at) s.last_prefix = -1;
+        if (s.last_fork > at) s.last_fork = -1;
         if (s.known_prefix > at) s.known_prefix = -1;
         while (!s.marks.empty() && s.marks.back().pos > at) s.marks.pop_back();
         while (!s.rows.empty() && s.rows.back().first >= at) s.rows.pop_back();
@@ -2626,8 +2788,8 @@ private:
     }
 
     // Trim non-shared intermediate marks of s before parking while always preserving tip, last_turn,
-    // last_prefix, and any pinned/auto-prefix shared blobs, dropping remaining intermediates with drop_of()'s
-    // smallest-gap rule.
+    // last_prefix, last_fork (when radix_prefix is enabled), and any pinned/auto-prefix shared blobs, dropping
+    // remaining intermediates with drop_of()'s smallest-gap rule.
     void trim_marks_for_park(Slot& s) const {
         if (o_.park_checkpoints < 2 || s.marks.size() <= 1) return;
         const auto non_shared_count = [&]() {
@@ -2636,24 +2798,36 @@ private:
                 if (m.state && !is_shared_prefix_blob(m.state.get())) ++cnt;
             return cnt;
         };
-        const auto is_protected = [&](size_t k) {
-            if (k + 1 >= s.marks.size()) return true;   // tip always stays
-            const Checkpoint& m = s.marks[k];
-            if (s.last_turn > 0 && m.pos == s.last_turn) return true;
-            if (s.last_prefix > 0 && m.pos == s.last_prefix) return true;
-            if (m.state && is_shared_prefix_blob(m.state.get())) return true;
-            return false;
-        };
-        while (non_shared_count() > (size_t) o_.park_checkpoints) {
-            size_t drop = s.marks.size();
-            int64_t gap = INT64_MAX;
-            for (size_t k = 0; k + 1 < s.marks.size(); ++k) {
-                if (is_protected(k)) continue;
-                const int64_t g = s.marks[k + 1].pos - (k ? s.marks[k - 1].pos : 0);
-                if (g < gap) gap = g, drop = k;
+        auto trim_pass = [&](bool protect_fork, bool protect_prefix) {
+            const auto is_protected = [&](size_t k) {
+                if (k + 1 >= s.marks.size()) return true;   // tip always stays
+                const Checkpoint& m = s.marks[k];
+                if (s.last_turn > 0 && m.pos == s.last_turn) return true;
+                if (protect_prefix && s.last_prefix > 0 && m.pos == s.last_prefix) return true;
+                if (protect_fork && o_.radix_prefix && s.last_fork > 0 && m.pos == s.last_fork) return true;
+                if (m.state && is_shared_prefix_blob(m.state.get())) return true;
+                return false;
+            };
+            while (non_shared_count() > (size_t) o_.park_checkpoints) {
+                size_t drop = s.marks.size();
+                int64_t gap = INT64_MAX;
+                for (size_t k = 0; k + 1 < s.marks.size(); ++k) {
+                    if (is_protected(k)) continue;
+                    const int64_t g = s.marks[k + 1].pos - (k ? s.marks[k - 1].pos : 0);
+                    if (g < gap) gap = g, drop = k;
+                }
+                if (drop == s.marks.size()) break;
+                s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop);
             }
-            if (drop == s.marks.size()) break;
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop);
+        };
+        // Pass 1: preserve tip, last_turn, last_prefix, last_fork (when radix_prefix), and all shared blobs.
+        trim_pass(/*protect_fork=*/true, /*protect_prefix=*/true);
+        // Pass 2: if non_shared_count() still exceeds park_checkpoints (e.g. auto_prefix_mib == 0), allow unshared
+        // last_fork, then unshared last_prefix, to be dropped by smallest-gap (always keeping tip, last_turn, shared).
+        if (o_.radix_prefix && non_shared_count() > (size_t) o_.park_checkpoints) {
+            trim_pass(/*protect_fork=*/false, /*protect_prefix=*/true);
+            if (non_shared_count() > (size_t) o_.park_checkpoints)
+                trim_pass(/*protect_fork=*/false, /*protect_prefix=*/false);
         }
     }
 
@@ -2791,6 +2965,14 @@ private:
         if (s.last_turn > 0) {
             for (size_t k = 0; k + 1 < n; ++k)
                 if (s.marks[k].pos == s.last_turn) { idxs.push_back(k); break; }
+        }
+        if (s.last_fork > 0 && idxs.size() < 3) {
+            for (size_t k = 0; k + 1 < n; ++k) {
+                if (s.marks[k].pos == s.last_fork) {
+                    if (std::find(idxs.begin(), idxs.end(), k) == idxs.end()) idxs.push_back(k);
+                    break;
+                }
+            }
         }
         for (size_t k = n - 1; k > 0 && idxs.size() < 3; --k) {
             const size_t idx = k - 1;
@@ -3452,6 +3634,7 @@ private:
         b.prompt = std::min(a.prompt, at);
         b.last_turn = -1;
         b.last_prefix = (a.last_prefix <= at) ? a.last_prefix : -1;
+        b.last_fork = (a.last_fork <= at) ? a.last_fork : -1;
         b.known_prefix = (a.known_prefix <= at) ? a.known_prefix : -1;
         for (const Checkpoint& m : src_marks)
             if (m.pos <= at) b.marks.push_back(m);
@@ -4318,6 +4501,9 @@ private:
     std::unique_ptr<PrefaultPool> prefault_;
 #endif
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
+    int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none
+    int64_t reused_branch_ = -1;    // slots_ checkpoint branched/reused by resume() for hot-node promotion; -1: none
+    std::vector<int64_t> extra_marks_;  // explicit client breakpoints from extra_marks(); empty when none
 };
 
 }  // namespace strata::poly

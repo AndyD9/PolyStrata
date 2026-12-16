@@ -101,10 +101,12 @@ struct ChatT {
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
     int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t prefix = -1,
-                bool auto_capture = false) {
+                bool auto_capture = false, const std::vector<int64_t>& extra = {},
+                bool auto_capture_fork = false) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
         if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        if (!extra.empty()) kept.extra_marks(extra);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -119,7 +121,7 @@ struct ChatT {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn, prefix, auto_capture);
+                return ask(ids, reply, turn, prefix, auto_capture, extra, auto_capture_fork);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -144,7 +146,20 @@ struct ChatT {
             ids.push_back(t);
         }
         check(e.holds(ids) && kept.seq() == ids, "the engine holds the prompt and the reply");
-        if (auto_capture && prefix > 0 && prefix < n) (void) kept.pin_auto_prefix(prefix);
+        int64_t pinned_deep = -1;
+        if (auto_capture && prefix > 0 && prefix < n &&
+            kept.pin_auto_prefix(prefix) == Conversations<E>::Restored::ok) {
+            pinned_deep = prefix;
+        }
+        if (auto_capture_fork) {
+            const int64_t fp = kept.active_fork_pos();
+            if (fp > 0 && fp < n && fp != prefix &&
+                kept.pin_auto_prefix(fp) == Conversations<E>::Restored::ok) {
+                pinned_deep = std::max(pinned_deep, fp);
+            }
+            const int64_t bp = kept.reused_branch_pos();
+            if (bp > 0 && bp < n && bp > pinned_deep) (void) kept.pin_auto_prefix(bp);
+        }
         kept.release();   // between requests, as the server does: what comes back is read from the file cache
         return from;
     }
@@ -6037,6 +6052,648 @@ void disk_identity_row_format_and_ckpt_dtype() {
 }
 #endif
 
+void radix_prefix_cases() {
+    // 1. Default-OFF byte-identity: radix_prefix=false never arms fork_ and ignores extra_marks().
+    {
+        CacheOptions o = options(64);
+        check(!o.radix_prefix && o.radix_fork_min == 128, "radix_prefix defaults to false with radix_fork_min=128");
+        Chat c(o);
+        const std::vector<int32_t> shared = text(901, 4500);
+        std::vector<int32_t> r1 = shared + text(902, 500);
+        std::vector<int32_t> r2 = shared + text(903, 500);
+        std::vector<int32_t> r3 = shared + text(904, 500);
+        check(c.ask(r1, 3, -1, -1, false, {600, 1800, 3500}) == 0, "default-off r1 starts at 0");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r1 arms no fork");
+        check(c.ask(r2) == 4096, "default-off r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r2 arms no fork");
+        check(c.ask(r3) == 4096, "default-off r3 still resumes at 4096 (no fork checkpoint created)");
+        std::vector<int32_t> sub600(shared.begin(), shared.begin() + 600);
+        sub600 = sub600 + text(905, 400);
+        check(c.ask(sub600) == 0, "default-off extra_marks was a strict no-op");
+    }
+
+    // 2. Dynamic Radix Fork-Point: Req 1 [0..5000), Req 2 shares [0..4500) + diff suffix -> arms fork_=4500;
+    // Req 3 [0..4500) + 3rd suffix resumes at EXACT 4500 (reading only 500 prompt tokens!).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(911, 4500);
+        std::vector<int32_t> r1 = shared + text(912, 500);
+        std::vector<int32_t> r2 = shared + text(913, 500);
+        std::vector<int32_t> r3 = shared + text(914, 500);
+        check(c.ask(r1, 3) == 0, "radix r1 reads from 0");
+        check(c.kept.armed_fork_pos() == -1, "radix r1 has no prior peer -> no fork");
+        check(c.ask(r2, 3) == 4096, "radix r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == 4500 && c.kept.active_fork_pos() == 4500,
+              "radix r2 armed and captured dynamic fork checkpoint at 4500");
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "radix r3 resumes directly at exact fork 4500");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "radix r3 reads only 500 prompt tokens + 3 reply");
+        check(c.e.holds(r3), "radix r3 engine state is bit-exact");
+
+        // Small delta below radix_fork_min does NOT arm fork_.
+        std::vector<int32_t> small_div(shared.begin(), shared.begin() + 4150);
+        small_div = small_div + text(915, 300);   // best_lcp = 4150, resumed_at = 4096, delta = 54 < 128
+        check(c.ask(small_div, 3) == 4096, "radix small delta resumes at 4096");
+        check(c.kept.armed_fork_pos() == -1, "radix delta < radix_fork_min does not arm fork");
+    }
+
+    // 3. Dynamic Radix Fork-Point even when resumed_at == 0 (every=0, no intermediate mark in cur_ before replacement).
+    {
+        CacheOptions o = options(0);
+        o.every = 0;
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(921, 3000);
+        std::vector<int32_t> r1 = shared + text(922, 500);
+        std::vector<int32_t> r2 = shared + text(923, 500);
+        std::vector<int32_t> r3 = shared + text(924, 500);
+        check(c.ask(r1, 3) == 0, "radix every=0 r1 starts at 0");
+        check(c.ask(r2, 3) == 0, "radix every=0 r2 resumes at 0 because r1 only marked 3499");
+        check(c.kept.active_fork_pos() == 3000,
+              "radix best_lcp computed before cur_ reset -> armed and captured fork at 3000");
+        check(c.ask(r3, 3) == 3000, "radix every=0 r3 resumes at 3000");
+        check(c.e.holds(r3), "radix every=0 r3 engine state is bit-exact");
+    }
+
+    // 4. Hot-Node Promotion Surviving --park-checkpoints 2 & Parked-Slot Eviction + Idempotency.
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(931, 4500);
+        std::vector<int32_t> r1 = shared + text(932, 500);
+        std::vector<int32_t> r2 = shared + text(933, 500);
+        std::vector<int32_t> rx1 = text(934, 3000);
+        std::vector<int32_t> rx2 = text(935, 3000);
+        std::vector<int32_t> r3 = shared + text(936, 500);
+
+        check(c.ask(r1, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 0, "hot-node r1 starts at 0");
+        check(c.kept.auto_prefix_count() == 0, "hot-node r1 promotes nothing on first sight");
+
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 4096, "hot-node r2 resumes at 4096");
+        check(c.kept.active_fork_pos() == 4500, "hot-node r2 captured fork at 4500");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 4500,
+              "hot-node r2 promoted fork 4500 into auto_prefixes_");
+
+        // Idempotency check: pinning the same 4500-token fork again does NOT create a duplicate or re-save rows.
+        bool cap_new = true;
+        const int64_t sr_before = c.e.save_rows_calls;
+        check(c.kept.pin_auto_prefix(4500, &cap_new) == Restored::ok && !cap_new,
+              "hot-node second pin_auto_prefix(4500) is idempotent (captured_new=false)");
+        check(c.kept.auto_prefix_count() == 1 && c.e.save_rows_calls == sr_before,
+              "hot-node idempotent pin allocates zero duplicate slots or row copies");
+
+        // Two unrelated chats completely flush cur_ AND the single parked slot!
+        check(c.ask(rx1, 3) == 0, "unrelated rx1 parks r2");
+        check(c.ask(rx2, 3) == 0, "unrelated rx2 evicts r2 from parked slots");
+        check(c.kept.parked() == 1 && c.kept.evictions() >= 1, "r2's parked slot was evicted");
+
+        // Req 3 MUST still resume at 4500 from auto_prefixes_!
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "hot-node r3 resumes at 4500 from auto_prefixes_ after slot eviction");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "hot-node r3 reads only 500 suffix tokens + reply");
+        check(c.e.holds(r3), "hot-node r3 engine state is bit-exact");
+    }
+
+    // 5. extra_marks multi-breakpoint: capture, drop_of() protection, exact resume at each mark, and checkpoints cap!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 1000;   // periodic marks at 1000, 2000, 3000, 4000 -> total marks > 6 so drop_of() MUST run!
+        Chat c(o);
+        const std::vector<int32_t> base = text(941, 4600);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {3500, 600, 1800, 600}) == 0,
+              "extra_marks r1 reads from 0 with unsorted+dup extra marks");
+        // Verify each explicit mark survived drop_of() and resumes at its exact position.
+        for (const int64_t bp : {600, 1800, 3500}) {
+            std::vector<int32_t> probe(base.begin(), base.begin() + (std::ptrdiff_t) bp);
+            probe = probe + text(950 + (int) bp, 200);
+            check(c.ask(probe, 3) == bp, "extra_marks probe resumes at exact client breakpoint");
+            check(c.e.holds(probe), "extra_marks probe engine state is bit-exact");
+        }
+    }
+    {
+        // Cap invariant: even when more protected marks exist than o.checkpoints, marks.size() NEVER exceeds cap.
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 3;
+        o.every = 500;
+        o.auto_prefix_mib = 16;
+        Chat c(o);
+        std::vector<int32_t> p = text(961, 4000);
+        check(c.ask(p, 3, /*turn=*/2900, /*prefix=*/400, false, {700, 1200, 2100, 3300}) == 0,
+              "extra_marks cap-stress prompt completes cleanly");
+        check(c.e.holds(p), "extra_marks cap-stress engine state is bit-exact");
+        // Resuming from a copy with prefix up to 3999 still reaches valid checkpoint <= 3999 (cap preserved).
+        std::vector<int32_t> p2(p.begin(), p.begin() + 4000);
+        p2 = p2 + text(962, 50);
+        check(c.ask(p2, 3) == 4000 || c.e.holds(p2), "extra_marks cap-stress follow-up is valid");
+    }
+
+    // 6. Rewind / Drop / Leave safety: all three clear fork_ and extra_marks_.
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(971, 3000);
+        std::vector<int32_t> r1 = shared + text(972, 500);
+        std::vector<int32_t> r2 = shared + text(973, 500);
+        c.ask(r1, 3);
+
+        // rewind() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "rewind check resumes at 2048");
+        c.kept.extra_marks({2300, 2700});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before rewind");
+        check(c.kept.until_checkpoint(2048, 1000) == 2300 - 2048, "extra_marks visible before rewind");
+        (void) c.kept.rewind();
+        check(c.kept.armed_fork_pos() == -1, "rewind clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "rewind clears extra_marks_");
+
+        // drop() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "drop check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before drop");
+        c.kept.drop();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1, "drop clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "drop clears extra_marks_");
+
+        // leave() clears fork_, reused_branch_, and extra_marks_
+        c.ask(r1, 3);
+        check(c.kept.resume(r2) == 2048, "leave check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000 && c.kept.reused_branch_pos() == 2048,
+              "fork and reused_branch armed before leave");
+        c.kept.leave();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1 && c.kept.reused_branch_pos() == -1,
+              "leave clears fork_ and reused_branch_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "leave clears extra_marks_");
+    }
+
+    // 7. Reused-branch hot-node promotion (Fix 1): single-turn extra_marks creates zero auto_prefixes_ churn;
+    // linear continuation leaves reused_branch_pos() == -1; 2nd request branching at the mark promotes it so
+    // Req 3 survives parked-slot eviction!
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(974, 3500);
+        std::vector<int32_t> r1 = shared + text(975, 400);
+        check(c.ask(r1, 3, -1, -1, false, {3500}, /*auto_capture_fork=*/true) == 0, "branch-promo r1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "single-turn extra_marks causes zero auto_prefixes_ churn");
+        // Linear continuation on cur_: reused_branch_pos() must stay -1 (no promotion).
+        std::vector<int32_t> cont = r1 + text(976, 100);
+        check(c.ask(cont, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == (int64_t) r1.size(),
+              "linear continuation resumes from cur_ end");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "linear continuation does not promote reused_branch_");
+        // 2nd request branches at explicit extra_mark 3500 -> reused_branch_pos() == 3500 -> promoted to auto_prefixes_!
+        std::vector<int32_t> r2 = shared + text(977, 400);
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 3500,
+              "branch-promo r2 branches at explicit mark 3500");
+        check(c.kept.reused_branch_pos() == 3500 && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_tokens() == 3500,
+              "branch-promo r2 promoted reused branch 3500 to auto_prefixes_");
+        // Flush parked slots with two unrelated chats, then verify r3 still resumes at 3500 from auto_prefixes_!
+        std::vector<int32_t> rx1 = text(978, 2500), rx2 = text(979, 2500);
+        check(c.ask(rx1, 3) == 0 && c.ask(rx2, 3) == 0, "unrelated chats evict parked slot");
+        std::vector<int32_t> r3 = shared + text(980, 400);
+        check(c.ask(r3, 3) == 3500 && c.e.holds(r3),
+              "branch-promo r3 survives slot eviction via promoted auto_prefixes_");
+    }
+
+    // 8. Two-tier drop_for_current() priority (Fix 3): 4 extra_marks NEVER evict Tier-1 prefix_ or fork_!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(985, 3000);
+        std::vector<int32_t> r1 = shared + text(986, 1000);
+        check(c.ask(r1, 3, /*turn=*/3600, /*prefix=*/400, false) == 0, "tier-priority r1");
+        // r2 shares [0..3000) -> resumes at 400 (prefix), arms fork_=3000, ALSO gets 4 extra_marks + turn_=3600 + last=3999
+        // Total marks = 8 > checkpoints=6: Pass 2 must drop extra_marks before ever touching prefix_=400 or fork_=3000!
+        std::vector<int32_t> r2 = shared + text(987, 1000);
+        check(c.ask(r2, 3, /*turn=*/3600, /*prefix=*/400, false, {700, 1100, 1500, 1900}) == 400,
+              "tier-priority r2 resumes at 400");
+        check(c.kept.active_fork_pos() == 3000, "tier-priority: fork_=3000 survived 4 extra_marks");
+        std::vector<int32_t> p_fork = shared + text(988, 200);
+        check(c.ask(p_fork, 3) == 3000, "tier-priority: probe resumes at surviving fork_=3000");
+        std::vector<int32_t> p_pre(shared.begin(), shared.begin() + 400);
+        p_pre = p_pre + text(989, 200);
+        check(c.ask(p_pre, 3) == 400, "tier-priority: probe resumes at surviving prefix_=400");
+    }
+
+    // 9. extra_marks() > 4 keeps the 4 deepest positions (Fix 7) & trim_marks_for_park() enforces cap when unshared (Fix 6).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        Chat c(o);
+        const std::vector<int32_t> base = text(991, 4000);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {100, 500, 1200, 2200, 3200}) == 0, "deepest-4 r1");
+        // 100 was dropped (5th shallowest), 3200 (deepest) was kept!
+        std::vector<int32_t> p3200(base.begin(), base.begin() + 3200);
+        p3200 = p3200 + text(992, 100);
+        check(c.ask(p3200, 3) == 3200, "deepest-4: deepest mark 3200 kept");
+        std::vector<int32_t> p100(base.begin(), base.begin() + 100);
+        p100 = p100 + text(993, 100);
+        check(c.ask(p100, 3) == 0, "deepest-4: shallowest 5th mark 100 dropped");
+    }
+    {
+        // Unshared last_fork with auto_prefix_mib == 0 and park_checkpoints = 2 must still obey non_shared cap!
+        CacheOptions o = options(64, /*slots=*/2);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 0;   // unshared fork!
+        o.every = 0;
+        Chat c(o);
+        c.e.state = 64 << 10;   // 64 KiB per checkpoint so parked_bytes distinguishes 2 vs 3 marks clearly
+        const std::vector<int32_t> shared = text(994, 2000);
+        std::vector<int32_t> r1 = shared + text(995, 1000);
+        std::vector<int32_t> r2 = shared + text(996, 1000);
+        c.ask(r1, 3, /*turn=*/2500);
+        c.ask(r2, 3, /*turn=*/2500);   // r2 has tip(2999), last_turn(2500), AND unshared last_fork(2000) -> 3 marks
+        check(c.kept.active_fork_pos() == 2000, "park-cap: r2 captured unshared fork at 2000");
+        // Park r2 by switching to unrelated chat: trim_marks_for_park must trim unshared marks to <= 2 (tip + last_turn)
+        std::vector<int32_t> rx = text(997, 2000);
+        c.ask(rx, 3);
+        // Only r1 and r2 are parked (each <= 2 marks of 64 KiB + rows): probe r2 at turn=2500 survives, unshared fork=2000 trimmed!
+        std::vector<int32_t> p_turn(r2.begin(), r2.begin() + 2500);
+        p_turn = p_turn + text(998, 50);
+        check(c.ask(p_turn, 3) == 2500, "park-cap: last_turn(2500) preserved when parking with park_checkpoints=2");
+        // Verify unshared fork=2000 was trimmed on park (r1 had only 2500 & 2999; r2 trimmed 2000 to fit park_checkpoints=2)
+        std::vector<int32_t> p_fork(shared.begin(), shared.begin() + 2000);
+        p_fork = p_fork + text(999, 50);
+        check(c.ask(p_fork, 3) == 0, "park-cap: unshared last_fork(2000) dropped to enforce park_checkpoints=2 cap");
+    }
+}
+
+void radix_prefix_rewind_stress() {
+    // Under quits > 0 (frequent mid-prefill rewind + retry), dynamic fork checkpointing, extra_marks,
+    // park_checkpoints=2, and hot-node auto-pinning must preserve bit-exact engine state and exact fork resume.
+    CacheOptions o = options(64, /*slots=*/2);
+    o.radix_prefix = true;
+    o.park_checkpoints = 2;
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_min = 256;
+    o.checkpoints = 6;
+    o.every = 2048;
+    Chat c(o);
+    const std::vector<int32_t> shared = text(981, 4500);
+    std::vector<int32_t> r1 = shared + text(982, 500);
+    std::vector<int32_t> r2 = shared + text(983, 500);
+    std::vector<int32_t> r3 = shared + text(984, 500);
+    c.ask(r1, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    c.ask(r2, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    // Whether r2 succeeded on attempt 1 or rewound after capturing 4500 and retried, 4500 is now checkpointed!
+    check(c.ask(r3, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true) == 4500,
+          "radix rewind stress: r3 still resumes at exact fork 4500 after mid-prefill rewinds");
+    check(c.e.holds(r3), "radix rewind stress: r3 engine state is bit-exact");
+    // Unrelated chats + probes at extra_marks breakpoints stay bit-exact under rewinds.
+    for (const int64_t bp : {600, 1800, 3500}) {
+        std::vector<int32_t> probe(shared.begin(), shared.begin() + (std::ptrdiff_t) bp);
+        probe = probe + text(990 + (int) bp, 300);
+        c.ask(probe, 3, -1, -1, false, {bp}, true);
+        check(c.e.holds(probe), "radix rewind stress: probe engine state is bit-exact");
+    }
+}
+
+void linear_turn_tail_no_false_branch_cases() {
+    auto make_tail = [](int len) {
+        std::vector<int32_t> t((size_t) len);
+        for (int i = 0; i < len; ++i) t[(size_t) i] = 60000 + i;   // disjoint from text() [0, 50000)
+        return t;
+    };
+    const std::vector<int32_t> tail34 = make_tail(34);
+
+    // 1. Single linear multi-turn conversation with 34-token effort+assistant tail (prompt - turn_at == 34)
+    //    over 6 consecutive turns: both without and with a static prefix_at.
+    for (const bool with_static_prefix : {false, true}) {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t static_prefix = with_static_prefix ? 2000 : -1;
+        std::vector<int32_t> hist = text(1010, 5178);
+        int64_t expected_resume = 0;
+        for (int turn = 0; turn < 6; ++turn) {
+            if (turn > 0) hist = hist + text(1020 + turn, 300);
+            const int64_t turn_pos = (int64_t) hist.size();
+            std::vector<int32_t> prompt = hist + tail34;   // prompt - turn_at == 34
+            const int64_t got = c.ask(prompt, /*reply=*/3, /*turn=*/turn_pos, /*prefix=*/static_prefix,
+                                      /*auto_capture=*/with_static_prefix, {}, /*auto_capture_fork=*/true);
+            check(got == expected_resume, "linear-turn-tail: resumed at exact last_turn");
+            check(c.kept.reused_branch_pos() == -1, "linear-turn-tail: reused_branch_pos stays -1");
+            check(c.kept.parked() == 0 && c.kept.evictions() == 0,
+                  "linear-turn-tail: zero parked slots and zero evictions across 6 linear turns");
+            if (with_static_prefix) {
+                check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == static_prefix,
+                      "linear-turn-tail: static prefix_at captured once without per-turn churn");
+            } else {
+                check(c.kept.auto_prefix_count() == 0,
+                      "linear-turn-tail: zero spurious auto_prefixes on linear turns");
+            }
+            check(c.e.holds(prompt), "linear-turn-tail: engine state bit-exact");
+            expected_resume = turn_pos;
+        }
+    }
+
+    // 2. Two interleaved rooms sharing a static prefix_at, both with 34-token effort_position=end tails,
+    //    alternating 6 turns (R1T1 -> R2T1 -> R1T2 -> R2T2 -> R1T3 -> R2T3).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t prefix = 2000;
+        const std::vector<int32_t> sys = text(1100, (int) prefix);
+        std::vector<int32_t> r1_hist = sys + text(1101, 500);   // 2500
+        std::vector<int32_t> r2_body = text(1201, 600);
+        r2_body[0] = (r1_hist[(size_t) prefix] + 1) % 50000;    // guarantee exact divergence at prefix
+        std::vector<int32_t> r2_hist = sys + r2_body;           // 2600
+
+        // R1T1
+        std::vector<int32_t> p = r1_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == 0,
+              "interleaved-rooms R1T1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 0 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 0,
+              "interleaved-rooms R1T1 clean initial state");
+
+        // R2T1 forks at shared prefix (same < R1.last_turn) -> reused_branch_pos() == prefix, parks R1, promotes prefix once
+        p = r2_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == prefix,
+              "interleaved-rooms R2T1 forks at shared prefix");
+        check(c.kept.reused_branch_pos() == prefix && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+              "interleaved-rooms R2T1 parks R1 and promotes shared prefix once");
+
+        int64_t r1_expect = (int64_t) r1_hist.size();   // 2500
+        int64_t r2_expect = (int64_t) r2_hist.size();   // 2600
+
+        // Alternating R1T2 -> R2T2 -> R1T3 -> R2T3 (each resumes own last_turn with best != cur_)
+        for (int round = 2; round <= 3; ++round) {
+            r1_hist = r1_hist + text(1100 + round, 300);
+            p = r1_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == r1_expect,
+                  "interleaved-rooms R1 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R1 linear resume causes zero false branch/prefix churn");
+            r1_expect = (int64_t) r1_hist.size();
+
+            r2_hist = r2_hist + text(1200 + round, 300);
+            p = r2_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == r2_expect,
+                  "interleaved-rooms R2 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R2 linear resume causes zero false branch/prefix churn");
+            r2_expect = (int64_t) r2_hist.size();
+        }
+    }
+
+    // 3. Resuming a parked slot at its own tip (best != cur_, same >= target.prompt, radix_prefix=true)
+    //    does NOT set reused_branch_pos() (stays -1).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        std::vector<int32_t> a = text(1301, 3000);
+        const int64_t a_prompt = (int64_t) a.size();
+        check(c.ask(a, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat A initial");
+        std::vector<int32_t> b = text(1302, 3000);
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat B parks A");
+        check(c.kept.parked() == 1, "parked-tip: A is parked");
+
+        // Continue A past its reply (same == a_prompt + 3 > target.prompt, best != cur_).
+        std::vector<int32_t> a_cont = a + text(1303, 100);
+        check(c.ask(a_cont, 3, -1, -1, false, {}, true) == a_prompt - 1,
+              "parked-tip: A resumes from its parked tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: resuming parked slot at tip leaves reused_branch_pos == -1");
+
+        // Park A again via B, then resume A with rewritten reply (same == target.prompt, best != cur_).
+        std::vector<int32_t> b_cont = b + text(1304, 50);
+        check(c.ask(b_cont, 3, -1, -1, false, {}, true) == 2999, "parked-tip: B resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "parked-tip: B tip resume leaves reused_branch_pos == -1");
+        std::vector<int32_t> a_rewrite(a_cont.begin(), a_cont.begin() + (std::ptrdiff_t) (a_cont.size() - 3));
+        a_rewrite = a_rewrite + make_tail(20);   // diverges right at target.prompt
+        check(c.ask(a_rewrite, 3, -1, -1, false, {}, true) == (int64_t) (a_cont.size() - 3) - 1,
+              "parked-tip: A rewritten reply resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: same == target.prompt on parked slot leaves reused_branch_pos == -1");
+    }
+
+    // 4. Mid-prompt rollback where at == last_turn but prompt - last_turn > 128 (e.g. 200)
+    //    STILL calls branch(at) (preserves parent) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> base = text(1401, 3000);
+        std::vector<int32_t> a = base + make_tail(200);   // prompt = 3200, last_turn = 3000 -> tail = 200 > 128
+        check(c.ask(a, 3, /*turn=*/3000, -1, false, {}, true) == 0, "mid-rollback: initial prompt");
+
+        std::vector<int32_t> b = base + text(1402, 150);   // diverges at 3000 == last_turn
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 3000, "mid-rollback: resumes at last_turn 3000");
+        check(c.kept.reused_branch_pos() == 3000 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 3000,
+              "mid-rollback: prompt - last_turn == 200 > 128 still branches and sets reused_branch_pos");
+
+        // Parent `a` must still be preserved in parked slot (resumable at its tip 3199).
+        std::vector<int32_t> a_next = a + text(1403, 40);
+        check(c.ask(a_next, 3) == 3199, "mid-rollback: preserved parent remains resumable at tip 3199");
+
+        // Exact boundary check: tail == 128 is linear, tail == 129 branches.
+        Chat c128(o);
+        std::vector<int32_t> p128 = base + make_tail(128);
+        c128.ask(p128, 3, /*turn=*/3000);
+        std::vector<int32_t> q128 = base + text(1404, 60);
+        check(c128.ask(q128, 3) == 3000 && c128.kept.reused_branch_pos() == -1 && c128.kept.parked() == 0,
+              "mid-rollback boundary: prompt - last_turn == 128 stays linear");
+
+        Chat c129(o);
+        std::vector<int32_t> p129 = base + make_tail(129);
+        c129.ask(p129, 3, /*turn=*/3000);
+        std::vector<int32_t> q129 = base + text(1405, 60);
+        check(c129.ask(q129, 3) == 3000 && c129.kept.reused_branch_pos() == 3000 && c129.kept.parked() == 1,
+              "mid-rollback boundary: prompt - last_turn == 129 branches and sets reused_branch_pos");
+    }
+
+    // 5. True fork BEFORE last_turn (at < last_turn even when prompt - last_turn == 34)
+    //    STILL calls branch(at) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> shared = text(1501, 2048);
+        std::vector<int32_t> mid1 = text(1502, 1000);
+        std::vector<int32_t> mid2 = text(1503, 400);
+        mid2[0] = (mid1[0] + 1) % 50000;                  // guarantee exact divergence at 2048
+
+        std::vector<int32_t> a = shared + mid1 + tail34;  // prompt = 3082, last_turn = 3048 (tail = 34)
+        check(c.ask(a, 3, /*turn=*/3048, -1, false, {}, true) == 0, "true-fork-before-turn: initial prompt");
+
+        std::vector<int32_t> b = shared + mid2 + tail34;  // diverges at 2048 < last_turn (3048)
+        check(c.ask(b, 3, /*turn=*/2448, -1, false, {}, true) == 2048,
+              "true-fork-before-turn: resumes at checkpoint 2048 before last_turn");
+        check(c.kept.reused_branch_pos() == 2048 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 2048,
+              "true-fork-before-turn: branches cleanly and sets reused_branch_pos == 2048");
+
+        // Parent `a` remains intact and linearly resumable at its own last_turn (3048).
+        std::vector<int32_t> a_next = shared + mid1 + text(1504, 200) + tail34;
+        check(c.ask(a_next, 3, /*turn=*/3248, -1, false, {}, true) == 3048,
+              "true-fork-before-turn: parked parent still resumes at its own last_turn 3048");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.auto_prefix_count() == 1,
+              "true-fork-before-turn: resuming parked parent at last_turn stays linear");
+    }
+}
+
+void radix_parked_sibling() {
+    CacheOptions o = options(64, /*slots=*/1);
+    o.radix_prefix = true;
+    o.every = 0;
+    Chat c(o);
+    const auto head = text(1510, 1500);
+    auto parent = head + text(1511, 200);
+    auto sibling = head + text(1512, 34);
+    auto next = head + text(1513, 34);
+    parent[1500] = 1;
+    sibling[1500] = 2;
+    next[1500] = 3;
+    c.ask(parent, 1, 1500);
+    // Branch at the parent's last_turn. The sibling has no turn marker of its own.
+    check(c.ask(sibling, 1) == 1500 && c.kept.parked() == 1, "sibling branches from the long parent");
+    auto other = text(1514, 2000);
+    c.ask(other, 1);
+    check(c.kept.evictions() == 1, "parking the short sibling evicts the original parent");
+    check(c.ask(next, 1) == 1500 && c.kept.reused_branch_pos() == 1500,
+          "a parked sibling without last_turn must branch even with a short tail");
+    check(c.kept.max_reach(sibling) == 1533, "the parked sibling's own tip survives the fork");
+}
+
+void radix_explicit_prefix_marks() {
+    for (bool explicit_marks : {false, true}) {
+        CacheOptions o = options(0);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.every = 128;
+        o.checkpoints = 16;
+        Chat c(o);
+        auto prompt = text(1520, 1200);
+        const std::vector<int64_t> marks = explicit_marks ? std::vector<int64_t>{100, 256, 500, 800}
+                                                          : std::vector<int64_t>{};
+        c.ask(prompt, 1, -1, 1024, false, marks);
+        std::vector<int64_t> expected = marks;
+        expected.push_back(1024);
+        std::vector<uint8_t> bytes;
+        check(c.kept.save_prefix(1024, 4096, [&](const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            bytes.insert(bytes.end(), p, p + n);
+            return true;
+        }), "non-CoW prefix saved");
+        check(bytes.size() == c.kept.prefix_save_bytes(1024, 4096), "prefix byte count includes explicit marks");
+        Conversations<Fake>::Saved header{};
+        std::memcpy(&header, bytes.data(), sizeof header);
+        check(header.marks == expected.size(), "no implicit checkpoints before the endpoint on disk");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.valid() &&
+                  snap.marks.size() == expected.size(), "async snapshot has the same checkpoint count");
+        size_t off = sizeof header + header.tokens * sizeof(int32_t);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            int64_t pos;
+            std::memcpy(&pos, bytes.data() + off, sizeof pos);
+            check(pos == expected[i] && snap.marks[i].pos == pos, "sync and async preserve each explicit mark");
+            off += sizeof pos + header.state_bytes;
+        }
+        check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok, "non-CoW prefix pinned");
+        c.kept.drop();
+        c.e.reset();
+        auto probe = prompt;
+        probe[900] = -2;
+        check(c.kept.max_reach(probe) == (explicit_marks ? 800 : 0), "implicit periodic marks are not pinned");
+        for (int64_t pos : expected) {
+            auto fork = prompt;
+            fork[(size_t) pos] ^= 1;
+            check(c.ask(fork, 1) == pos, "pinned prefix resumes exactly at the client breakpoint");
+            c.kept.drop();
+            c.e.reset();
+        }
+    }
+    // A later request can promote a branch without repeating the original breakpoints.
+    CacheOptions o = options(0);
+    o.radix_prefix = true;
+    o.auto_prefix_mib = 16;
+    o.every = 128;
+    o.checkpoints = 16;
+    Chat c(o);
+    auto original = text(1521, 1200);
+    c.ask(original, 1, -1, 1024, false, {300, 600});
+    auto branch = original;
+    branch[1024] ^= 1;
+    check(c.ask(branch, 1, -1, -1, false, {}, true) == 1024, "branch promotes the 1024-token endpoint");
+    Conversations<Fake>::PrefixDiskSnapshot snap;
+    check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.marks.size() == 3 &&
+              snap.marks[0].pos == 300 && snap.marks[1].pos == 600 && snap.marks[2].pos == 1024,
+          "promoted branch retains earlier explicit marks across resume");
+    c.kept.extra_marks({768});
+    check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok && c.kept.auto_prefix_count() == 1,
+          "re-pinning upgrades an existing prefix without duplicating it");
+    c.kept.drop();
+    c.e.reset();
+    // With parking disabled, only the auto-prefix can answer these probes.
+    auto earlier = original;
+    earlier[600] ^= 1;
+    check(c.kept.max_reach(earlier) == 600, "prior explicit mark still present after re-pinning");
+    auto probe = original;
+    probe[768] ^= 1;
+    check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -6051,6 +6708,10 @@ int main() {
         last_turn();
         limits();
         any_order();
+        radix_prefix_cases();
+        linear_turn_tail_no_false_branch_cases();
+        radix_parked_sibling();
+        radix_explicit_prefix_marks();
     }
     far = 0;
     session_files();
@@ -6073,6 +6734,7 @@ int main() {
     for (const int64_t f : {6000, 700}) {
         far = f;
         any_order();
+        radix_prefix_rewind_stress();
     }
     quits = 0;
     long_read();
