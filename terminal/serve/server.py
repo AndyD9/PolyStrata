@@ -733,7 +733,6 @@ def parse_strata_pin(req: dict) -> dict | None:
     if prefill_only is not None and not isinstance(prefill_only, bool):
         raise ValueError("strata_pin.prefill_only must be true or false")
     resident = spec.get("resident", "ram")
-    resident = spec.get("resident", "ram")
     if resident == "spill":
         resident = "disk"
     if resident not in ("ram", "disk", "cache"):
@@ -11781,9 +11780,13 @@ class Service:
                 if self._engine_generate_accepts("ephemeral"):
                     gen_kw["ephemeral"] = True
                 gen = self.engine.generate(prefix_ids, 0, {}, warm_cancel, **gen_kw)
+                was_preempted = False
                 try:
                     for _ in gen:
-                        if self.pin_preempt.is_set() or (cancel is not None and cancel.is_set()):
+                        if self.pin_preempt.is_set():
+                            was_preempted = True
+                            break
+                        if cancel is not None and cancel.is_set():
                             break
                 except ValueError as exc:
                     if "ephemeral_would_evict" in str(exc):
@@ -11791,13 +11794,14 @@ class Service:
                     raise
                 finally:
                     gen.close()
-                if (self.pin_preempt.is_set() or warm_cancel.preempt_seen) and not (cancel is not None and cancel.is_set()):
+                last = dict(getattr(self.engine, "last", None) or {})
+                finish = str(last.get("finish") or "")
+                if (was_preempted or warm_cancel.preempt_seen or self.pin_preempt.is_set() or finish == "cancel") and not (cancel is not None and cancel.is_set()):
                     print(f"[strata] strata_pin '{name}' (cache): preempted by interactive request; skipping retry",
                           flush=True)
                     return _skipped("preempted")
                 if cancel is not None and cancel.is_set():
                     raise QueueCancelled("the client disconnected during prefix prefill")
-                last = dict(getattr(self.engine, "last", None) or {})
                 reused = int(last.get("reused") or 0)
                 prompt_ms = float(last.get("prompt_ms") or ((time.perf_counter() - t0) * 1000.0))
                 return {

@@ -384,6 +384,51 @@ class EphemeralWarmupTests(unittest.TestCase):
         self.assertEqual(r2, [102, 102])
         self.assertEqual(r3, [103, 103])
 
+    def test_cache_pin_preempted_race_when_flag_clears_during_gen_close(self):
+        """Regression: if pin_preempt clears during gen.close() while last['finish']=='cancel'
+        (or pin_preempt was observed during iteration), pin_prefix must return skipped=True/'preempted'."""
+        tok = ByteTokenizer()
+
+        class _PreemptRaceEngine(server.MockEngine):
+            def __init__(self, svc_holder, mode):
+                super().__init__(tok, "ok", max_context=CTX)
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self._svc_holder = svc_holder
+                self._mode = mode
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None,
+                         prefill_only=False, ephemeral=False):
+                svc = self._svc_holder[0]
+                if self._mode == "cancel_finish":
+                    # Engine noticed STOP and exited with finish="cancel", then preempt cleared before pin_prefix checks.
+                    svc.pin_preempt.clear()
+                    self.last = {"finish": "cancel", "reused": 0, "prompt_ms": 4.0}
+                    return
+                    yield  # pragma: no cover - make this a generator
+                # Mode "preempt_cleared_on_close": pin_preempt is set while yielding, then cleared in gen.close().
+                try:
+                    svc.pin_preempt.set()
+                    yield 1
+                finally:
+                    svc.pin_preempt.clear()
+                    self.last = {"finish": "stop", "reused": 0, "prompt_ms": 4.0}
+
+        for mode in ("cancel_finish", "preempt_cleared_on_close"):
+            with self.subTest(mode=mode):
+                holder: list = []
+                eng = _PreemptRaceEngine(holder, mode)
+                svc, base = self._start_http(eng)
+                holder.append(svc)
+                st, body = self._post(base, {
+                    "model": "x",
+                    "max_tokens": 1,
+                    "messages": [{"role": "system", "content": "Layer-2 warm-up preempted mid-prefill."}],
+                    "strata_pin": {"name": "room-l2-race", "resident": "cache", "prefill_only": True},
+                })
+                self.assertEqual(st, 200, body)
+                self.assertIs(body["strata_pin"]["skipped"], True)
+                self.assertEqual(body["strata_pin"]["reason"], "preempted")
+
 
 if __name__ == "__main__":
     unittest.main()

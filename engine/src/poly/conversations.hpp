@@ -3652,6 +3652,7 @@ private:
             if (in.prompt <= 0) in.prompt = std::min(expected_prompt, need);
             in.stamp = clock_;
             slots_[cur_] = std::move(in);
+            cur_fresh_ = true;
             return DiskConvLoad::ok;
         };
 
@@ -4341,6 +4342,7 @@ private:
         const int64_t n = len(s);
         if (n < 1) return false;
         for (const PinnedEntry& p : pinned_) {
+            if (p.disk_lazy && (p.disk_path.empty() || !has_disk_pin_loader())) continue;
             if (len(p.slot) >= n && std::equal(s.seq.begin(), s.seq.end(), p.slot.seq.begin())) {
                 if (len(p.slot) == n || has_mark(p.slot, n) || len(p.slot) - n <= 1) return true;
             }
@@ -5422,6 +5424,7 @@ private:
             }
         }
         slots_[cur_] = std::move(in);
+        cur_fresh_ = true;
         say_disk("restored", dm.tokens, t0, slots_.size(), " (disk)");
         return dm.tokens;
     }

@@ -20414,13 +20414,21 @@ void Engine::run(const int32_t* tokens, int n) {
             if (p.active) try { e.defer_finish(p); } catch (...) {}
         }
     } defer_guard{*this, pending};
+    int visits = 0;
+    if (eval_abort_) {
+        for (int il = lo_; il < hi_; il = next_layer(il)) ++visits;
+    }
+    int v = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) {
-        if (eval_abort_ && il > lo_ && !(*eval_abort_)(il - lo_, hi_ - lo_)) {
+        if (eval_abort_ && v > 0 && !(*eval_abort_)(v, visits)) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "abort");
+            on_eval_abort();
             sync_st("abort");
+            reset_call_state();
             eval_aborted_ = true;
             return;
         }
+        ++v;
         Layer& L = layers_[(size_t) il];
         const bool early_bell = bell_ && bell_early_ring() && card && L.moe && !batched(L, n);
         if (early_bell) {

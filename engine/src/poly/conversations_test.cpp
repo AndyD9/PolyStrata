@@ -10354,6 +10354,23 @@ void cur_exact_pinned_not_parked() {
         check(c.kept.parked() == 2 && c.kept.evictions() == 0,
               "exact-pinned: extended dialog past pinned prefix is parked");
     }
+
+    // 3. An unloadable disk_lazy pin (no disk pin loader) must NOT suppress parking cur().
+    {
+        CacheOptions o = options(16, 2);
+        o.load_disk_pin = nullptr;
+        Chat c(o);
+        std::vector<int32_t> seq = text(716, 2500);
+        check(c.kept.register_disk_pin("unloadable-disk-pin", seq, "/nonexistent/pin.bin", 4096, 1, true),
+              "exact-pinned unloadable: registered disk_lazy pin without loader");
+        check(c.ask(seq, /*reply=*/3) == 0, "exact-pinned unloadable: read seq normally");
+        std::vector<int32_t> other = text(717, 2500);
+        check(c.ask(other, /*reply=*/3) == 0, "exact-pinned unloadable: switch away from seq");
+        check(c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "exact-pinned unloadable: unloadable disk_lazy pin did not suppress parking cur()");
+        check(c.kept.max_reach(seq + text(718, 4)) >= (int64_t) seq.size() - 4,
+              "exact-pinned unloadable: parked seq remains restorable");
+    }
 }
 
 void ephemeral_slot_drop_and_promotion() {
@@ -10693,6 +10710,123 @@ void can_park_cur_without_eviction_cases() {
 #endif
 }
 
+void disk_restored_ephemeral_drops_without_eviction() {
+    // 1. Legacy spill-to-disk restore_disk_conv() sets cur_fresh_=true so mark_cur_ephemeral(true)
+    //    prevents the restored warm-up from parking into RAM or evicting a real dialog on switch.
+    {
+        struct FakeDiskEntry {
+            strata::poly::ConvSavedHeader head{};
+            std::vector<int32_t> tokens;
+            std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+            std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+        };
+        std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+        uint64_t next_key = 0;
+
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/1);
+        o.park_min = 500;
+        o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+            const uint64_t key = ++next_key;
+            const std::string path = "fake_ephem_disk_" + std::to_string(key);
+            FakeDiskEntry ent;
+            ent.head = payload.head;
+            ent.tokens = payload.tokens;
+            for (const auto& m : payload.marks) {
+                strata::poly::Spill::ReadPin pin(m.blob);
+                ent.marks.push_back({m.pos, std::vector<uint8_t>(pin.data(), pin.data() + pin.bytes())});
+            }
+            for (const auto& s : payload.row_segs) {
+                strata::poly::Spill::ReadPin pin(s.blob);
+                ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                    std::vector<uint8_t>(pin.data(), pin.data() + pin.bytes())});
+            }
+            fake_disk.emplace(path, std::move(ent));
+            return {strata::poly::DiskConvSpillStatus::ready, key, path, {}};
+        };
+        o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t,
+                               const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+            auto it = fake_disk.find(path);
+            if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+            const FakeDiskEntry ent = it->second;
+            std::vector<strata::poly::ConvMarkView> mvs;
+            for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+            std::vector<strata::poly::ConvRowSegView> svs;
+            for (const auto& s : ent.segs)
+                svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                               std::get<3>(s).size()});
+            return commit(ent.head, mvs, svs);
+        };
+
+        Chat c(o);
+        std::vector<int32_t> conv_a = text(791, 2000);
+        std::vector<int32_t> real_b = text(792, 2000);
+        std::vector<int32_t> real_c = text(793, 2000);
+
+        check(c.ask(conv_a, /*reply=*/3) == 0, "disk-ephem legacy: read conv_a");
+        c.kept.leave();   // parks conv_a in the single RAM slot
+        check(c.ask(real_b, /*reply=*/3) == 0, "disk-ephem legacy: read real_b");
+        c.kept.leave();   // evicts conv_a -> spills conv_a to fake_disk, parks real_b in RAM
+        check(c.kept.disk_spills() == 1 && c.kept.parked() == 1,
+              "disk-ephem legacy: conv_a spilled to disk while real_b stays in RAM");
+
+        // Ephemeral warm-up restores conv_a from disk via restore_disk_conv()
+        std::vector<int32_t> warm_a = conv_a + text(794, 40);
+        check(c.ask(warm_a, /*reply=*/0) >= 1999, "disk-ephem legacy: restored conv_a from disk");
+        c.kept.mark_cur_ephemeral(true);
+        const size_t ev_before = c.kept.evictions();
+
+        // Switching to real_c must drop ephemeral warm_a without evicting real_b from RAM!
+        check(c.ask(real_c, /*reply=*/3) == 0, "disk-ephem legacy: switch to real_c");
+        check(c.kept.evictions() == ev_before && c.kept.parked() == 1,
+              "disk-ephem legacy: ephemeral disk-restored slot dropped without evicting real_b");
+        check(c.kept.max_reach(real_b + text(795, 8)) >= 1999,
+              "disk-ephem legacy: real_b stayed safely parked in RAM");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 2. BCS restore_from_disk() also sets cur_fresh_=true so mark_cur_ephemeral(true) drops cleanly on switch.
+    {
+        const std::string dir = disk_test_dir("disk_ephem_bcs");
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/1);
+        o.disk_dir = dir;
+        o.disk_mib = 32;
+        o.disk_queue_mib = 16;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        {
+            Chat c(o);
+            check(c.kept.disk_enabled(), "disk-ephem bcs: disk tier enabled");
+            std::vector<int32_t> conv_a = text(796, 4500);
+            std::vector<int32_t> real_b = text(797, 4500);
+            std::vector<int32_t> real_c = text(798, 2000);
+
+            check(c.ask(conv_a, /*reply=*/3) == 0, "disk-ephem bcs: read conv_a");
+            c.kept.leave();
+            check(c.ask(real_b, /*reply=*/3) == 0, "disk-ephem bcs: read real_b");
+            c.kept.leave();
+            c.kept.flush_disk();
+            check(c.kept.disk_stats().files >= 1 && c.kept.parked() == 1,
+                  "disk-ephem bcs: conv_a spilled to .bcs while real_b stays in RAM");
+
+            std::vector<int32_t> warm_a = conv_a + text(799, 40);
+            check(c.ask(warm_a, /*reply=*/0) >= 4096, "disk-ephem bcs: restored conv_a from .bcs");
+            c.kept.mark_cur_ephemeral(true);
+            const size_t ev_before = c.kept.evictions();
+
+            check(c.ask(real_c, /*reply=*/3) == 0, "disk-ephem bcs: switch to real_c");
+            check(c.kept.evictions() == ev_before && c.kept.parked() == 1,
+                  "disk-ephem bcs: ephemeral BCS-restored slot dropped without evicting real_b");
+            check(c.kept.max_reach(real_b + text(800, 8)) >= 4096,
+                  "disk-ephem bcs: real_b stayed safely parked in RAM");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+#endif
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -10755,6 +10889,7 @@ int main() {
     ephemeral_slot_drop_and_promotion();
     ephemeral_does_not_demote_reused_real_conversation();
     can_park_cur_without_eviction_cases();
+    disk_restored_ephemeral_drops_without_eviction();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

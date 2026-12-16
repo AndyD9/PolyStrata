@@ -98,6 +98,7 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void on_eval_abort() override;
     void kv_layout_changed() override;
     void kv_to_host(int64_t pos) override;
     void restore_whole_from_host(int64_t pos);

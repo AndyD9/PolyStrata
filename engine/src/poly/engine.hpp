@@ -989,6 +989,7 @@ protected:
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
+    virtual void on_eval_abort() {}
     /// kv_demoted_ changed: the rows of the VRAM arrays take the other layout, refilled from the pinned rows
     virtual void kv_layout_changed() {}
     /// demote_kv(), before the layout changes: the pinned rows get every cell of the attention arrays (the cache is whole in VRAM)

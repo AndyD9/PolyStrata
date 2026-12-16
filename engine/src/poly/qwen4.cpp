@@ -7663,7 +7663,14 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
     }
 }
 
+void Qwen4::on_eval_abort() {
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
+    prefetched_il_ = -1;
+}
+
 void Qwen4::on_reset() {
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
+    prefetched_il_ = -1;
     prompt_end_hint_ = -1;
     qsa_mc_clear();
     if (hostkv_on()) hk_clear_all();
