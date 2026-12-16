@@ -157,6 +157,10 @@ struct CacheOptions {
     std::function<DiskConvLoad(const std::string& path, const std::vector<int32_t>& expected_seq, int64_t need,
                                const DiskConvCommitFn& commit)>
         load_disk_conv;
+    /// Optional predicate identifying non-fatal engine load exceptions (e.g. paged-KV `KvFull`) that
+    /// `restore_from_disk()` may catch and treat as a recoverable miss so `resume()` falls back to a
+    /// shallower RAM prefix instead of aborting the request. Fatal GPU errors / `BasinKvBlockLost` must return false.
+    std::function<bool(const std::exception&)> recoverable_load_error;
     FILE* log = nullptr;       ///< where parking is reported; the server reads these lines
     // Opt-in async disk-tier parking (.bcs-style 4096-cell content-addressed blocks). Empty disk_dir = disabled.
     std::string disk_dir;                              ///< directory for async disk-tier parking; empty: off
@@ -243,6 +247,23 @@ public:
         std::vector<uint64_t> skip_disk_keys;
         std::vector<bool> skip_pin(pinned_.size(), false);
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        std::vector<uint64_t> skip_bcs_ids;
+        auto try_bcs_disk = [&](int64_t beat_tokens, bool* failed_after_reset = nullptr) -> int64_t {
+            if (failed_after_reset) *failed_after_reset = false;
+            if (!disk_ || !disk_->enabled()) return 0;
+            for (;;) {
+                const DiskMatch dm = disk_->best(ids.data(), ids.size());
+                if (dm.tokens <= beat_tokens) return 0;
+                if (std::find(skip_bcs_ids.begin(), skip_bcs_ids.end(), dm.entry_id) != skip_bcs_ids.end())
+                    return 0;
+                const int64_t got = restore_from_disk(dm);
+                if (got > 0) return got;
+                skip_bcs_ids.push_back(dm.entry_id);
+                if (failed_after_reset) *failed_after_reset = true;
+            }
+        };
+#endif
         for (;;) {
             size_t best = cur_;
             int64_t at = 0, same = 0;
@@ -315,6 +336,9 @@ public:
                 }
             }
             if (best_disk < disk_convs_.size() && best_disk_far > best_ram_or_auto) {
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (const int64_t got = try_bcs_disk(best_disk_far); got > 0) return resumed(got);
+#endif
                 if (disk_convs_[best_disk].pending) {
                     const uint64_t wait_key = disk_convs_[best_disk].key;
                     if (o_.wait_disk_conv) o_.wait_disk_conv(wait_key);
@@ -344,6 +368,9 @@ public:
                 continue;
             }
             if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (const int64_t got = try_bcs_disk(best_auto_far); got > 0) return resumed(got);
+#endif
                 if (auto_prefixes_[best_auto].disk_lazy) {
                     size_t idx = best_auto;
                     const DiskPrefixLoad hr = hydrate_disk_auto_prefix(idx);
@@ -376,13 +403,7 @@ public:
             }
             if (best_pin < pinned_.size() && best_far > at) {
 #if STRATA_POLY_HAVE_DISK_STORE
-                if (disk_ && disk_->enabled()) {
-                    const DiskMatch dm = disk_->best(ids.data(), ids.size());
-                    if (dm.tokens > best_far) {
-                        const int64_t got = restore_from_disk(dm);
-                        if (got > 0) return resumed(got);
-                    }
-                }
+                if (const int64_t got = try_bcs_disk(best_far); got > 0) return resumed(got);
 #endif
                 if (pinned_[best_pin].disk_lazy) {
                     bool erase_corrupt = false;
@@ -413,15 +434,14 @@ public:
             if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
             if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0) auto_prefixes_[best_auto].stamp = clock_;
 #if STRATA_POLY_HAVE_DISK_STORE
-            if (disk_ && disk_->enabled()) {
-                const DiskMatch dm = disk_->best(ids.data(), ids.size());
-                if (dm.tokens > at) {
-                    const int64_t got = restore_from_disk(dm);
-                    if (got > 0) return resumed(got);
+            {
+                bool bcs_reset = false;
+                if (const int64_t got = try_bcs_disk(at, &bcs_reset); got > 0) return resumed(got);
+                if (bcs_reset) {
                     // The failed restore already cleared slots_[cur_] and reset
                     // the engine, so falling through would return a stale `at`
                     // on an empty engine. Read from the start instead; the
-                    // pinned branch above is safe to fall through because
+                    // pinned/auto branches above are safe to fall through because
                     // from_pinned() rebuilds cur() from the pinned slot.
                     return 0;
                 }
@@ -455,6 +475,8 @@ public:
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
                 if (linear_continue || !branch(at, full_live)) cut(cur(), at);
+                cur().adopted_tail = false;
+                cur().turn_prompt_end = -1;
                 e_.load_state(state_at(cur(), at), at);
             }
             cur().expected_turn = -1;
@@ -474,6 +496,10 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         turn_ = at;
         cur().expected_turn = at > 0 ? at : -1;
+        if (at > len(cur())) {
+            cur().adopted_tail = false;
+            cur().turn_prompt_end = -1;
+        }
         if (at > 0 && at <= len(cur())) cur().known_turn = at;
         if (at > 0 && has_mark(cur(), at)) cur().last_turn = at;
     }
@@ -703,14 +729,116 @@ public:
         prefix_ = -1;
         reset_radix_request();
     }
-    /// The engine holds `seq` now, with the state at its end: a prompt that goes on from there reads none of it.
-    void adopt(std::vector<int32_t> seq) {
+    /// Monotonic lineage token for the conversation currently in the engine (0 when empty).
+    /// Passed through batch slot `copy_seq` hops so `adopt()` only inherits parked checkpoints/rows from
+    /// an exact-provenance predecessor and never mixes independent evaluations (e.g. `BCO`).
+    uint64_t current_lineage() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         Slot& s = cur();
-        s = Slot{};
-        s.seq = std::move(seq);
-        s.prompt = len(s);
-        s.stamp = ++clock_;
+        if (s.seq.empty()) return 0;
+        if (s.lineage_id == 0) s.lineage_id = ++next_lineage_;
+        return s.lineage_id;
+    }
+    /// Original pre-batch prompt length of the conversation currently in the engine (-1 when empty).
+    int64_t current_turn_prompt_end() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const Slot& s = cur();
+        if (s.seq.empty()) return -1;
+        if (s.turn_prompt_end > 0 && s.turn_prompt_end <= len(s)) return s.turn_prompt_end;
+        return s.prompt > 0 ? std::min(s.prompt, len(s)) : -1;
+    }
+
+    /// The engine holds `seq` now, with the state at its end: a prompt that goes on from there reads none of it.
+    /// When `origin_lineage` is non-zero (batch-slot promotion of a `copy_seq(0, slot)` copy via `from_slot()`),
+    /// zero-copy inherits checkpoints, saved rows, and turn/prefix metadata strictly from an exact-lineage parked
+    /// predecessor in `slots_` so promoting a mid-decode `--batch` slot back to solo neither drops its `turn_at`
+    /// checkpoint nor duplicates already-parked rows in RAM, while never mixing independent evaluations (`BCO`).
+    void adopt(std::vector<int32_t> seq, uint64_t origin_lineage = 0, int64_t origin_prompt = -1,
+               bool incomplete = false) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        Slot next;
+        next.seq = std::move(seq);
+        const int64_t n = len(next);
+        next.prompt = n;
+        next.stamp = ++clock_;
+        next.lineage_id = origin_lineage != 0 ? origin_lineage : ++next_lineage_;
+        next.incomplete = incomplete;
+        if (origin_prompt > 0 && origin_prompt <= n) next.turn_prompt_end = origin_prompt;
+        if (origin_lineage != 0) {
+            size_t best_p = slots_.size();
+            int64_t best_end = 0;
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i == cur_ || slots_[i].seq.empty()) continue;
+                const Slot& p = slots_[i];
+                if (p.lineage_id != origin_lineage) continue;
+                const int64_t p_end = deepest_pos(p);
+                if (p_end <= 0 || p_end > n || p.marks.empty() || p.marks.back().pos != p_end) continue;
+                if (saved(p) < p_end || !prefix_matches(p, next, p_end)) continue;
+                bool valid = true;
+                int64_t covered = 0;
+                for (const Rows& r : p.rows) {
+                    if (covered >= p_end) break;
+                    if (!r.blob || r.keep <= 0 || r.first != covered) {
+                        valid = false;
+                        break;
+                    }
+                    covered += std::min(r.keep, p_end - covered);
+                }
+                if (!valid || covered != p_end) continue;
+                for (const Checkpoint& m : p.marks) {
+                    if (m.pos <= 0 || m.pos > p_end || !m.state) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) continue;
+                if (p_end > best_end ||
+                    (p_end == best_end && best_p < slots_.size() &&
+                     (p.marks.size() > slots_[best_p].marks.size() ||
+                      (p.marks.size() == slots_[best_p].marks.size() && p.stamp > slots_[best_p].stamp)))) {
+                    best_p = i;
+                    best_end = p_end;
+                }
+            }
+            if (best_p < slots_.size()) {
+                const Slot& p = slots_[best_p];
+                if (o_.checkpoints > 0) {
+                    next.marks = p.marks;
+                    while (next.marks.size() > (size_t) o_.checkpoints) {
+                        std::vector<int64_t> pos;
+                        for (const Checkpoint& m : next.marks) pos.push_back(m.pos);
+                        next.marks.erase(next.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+                    }
+                }
+                for (const Rows& r : p.rows) {
+                    if (r.first >= best_end) break;
+                    next.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, best_end - r.first)});
+                }
+                if (p.last_turn > 0 && p.last_turn <= best_end && has_mark(next, p.last_turn))
+                    next.last_turn = p.last_turn;
+                const int64_t kt = known_turn_pos(p);
+                if (kt > 0 && kt <= best_end) next.known_turn = kt;
+                if (p.expected_turn > 0) next.expected_turn = p.expected_turn;
+                if (p.incomplete) next.incomplete = true;
+                if (p.last_prefix > 0 && p.last_prefix <= best_end && has_mark(next, p.last_prefix))
+                    next.last_prefix = p.last_prefix;
+                const int64_t kp = explicit_prefix_len(p);
+                if (kp > 0 && kp <= best_end) next.known_prefix = kp;
+                if (p.last_fork > 0 && p.last_fork <= best_end && has_mark(next, p.last_fork))
+                    next.last_fork = p.last_fork;
+                const int64_t p_prompt_end =
+                    (p.turn_prompt_end > 0 && p.turn_prompt_end <= best_end) ? p.turn_prompt_end
+                                                                              : std::min(best_end, p.prompt);
+                if (p_prompt_end > 0 && p_prompt_end <= n) next.turn_prompt_end = p_prompt_end;
+                // Only bypass the 64-token non-prefix_at turn guard when the exact-lineage predecessor
+                // was ALREADY a near-tip turn (<= 64 tokens past `kt`) before batch decoding grew it.
+                if (!next.incomplete && kt > 0 && (best_end - kt) <= 64) next.adopted_tail = true;
+                const size_t full_blocks = (size_t) (best_end / 4096);
+                const size_t copy_blocks = std::min(full_blocks, p.disk_blocks.size());
+                next.disk_blocks.assign(p.disk_blocks.begin(), p.disk_blocks.begin() + (std::ptrdiff_t) copy_blocks);
+            }
+        }
+        slots_[cur_] = std::move(next);
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
@@ -867,24 +995,23 @@ public:
             out.marks.push_back({m->pos, m->state});
         }
 
-        // Fast zero-copy path: retain existing immutable s.rows blobs if they contiguously cover [0..at).
+        // Fast zero-copy path: retain existing immutable s.rows blobs ONLY when each segment matches the
+        // exact serialized piece stride (`r.count == piece_m && r.keep == piece_m`), because plane-major KV
+        // layouts (e.g. Qwen4 separate K/V planes) depend on `r.count` and cannot be byte-sliced at `take < r.count`.
         // Spill::ReadPin is deferred to the background writer thread so cold blobs never fault on the main thread.
         int64_t covered = 0;
         out.row_slices.reserve(s.rows.size());
         for (const Rows& r : s.rows) {
             if (covered >= at) break;
-            if (!r.blob || r.keep <= 0 || r.first != covered) {
-                covered = -1;
-                break;
-            }
-            const int64_t take = std::min(r.keep, at - covered);
-            const size_t bytes = (size_t) take * row;
-            if (r.blob->bytes() < bytes) {
+            const int64_t piece_m = std::min(per, at - covered);
+            const size_t bytes = (size_t) piece_m * row;
+            if (!r.blob || r.first != covered || r.count != piece_m || r.keep != piece_m ||
+                r.blob->bytes() != bytes) {
                 covered = -1;
                 break;
             }
             out.row_slices.push_back({r.blob, 0, bytes});
-            covered += take;
+            covered += piece_m;
         }
         if (covered == at) return true;
 
@@ -1932,6 +2059,9 @@ private:
         int64_t known_prefix = -1;      // latest caller-reported prefix_at() position (eviction metadata only); -1: none
         bool explicit_prefix_reported = false;  // true only when this request itself called prefix_at() (not inherited via branch())
         bool incomplete = false;        // true when prompt prefill was cancelled/rewound before completion
+        bool adopted_tail = false;      // true when exact-lineage promoted from a near-tip parked predecessor
+        int64_t turn_prompt_end = -1;   // pre-batch prompt boundary for effort_position="end" header verification; -1: use prompt
+        uint64_t lineage_id = 0;        // monotonic provenance token for safe batch-slot adopt() inheritance
         std::vector<Checkpoint> marks;  // by position
         std::vector<Rows> rows;         // back to back from row 0; a parked conversation has all of its rows
         std::vector<std::pair<uint64_t, uint64_t>> disk_blocks;  // (prefix_key, content_key) of whole 4096-cell blocks on disk
@@ -2753,6 +2883,12 @@ private:
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
+        if (gap == INT64_MAX && pos.size() >= 3) {
+            const int64_t penult = pos[pos.size() - 2];
+            const bool penult_protected =
+                (protect > 0 && penult == protect) || (protect2 > 0 && penult == protect2);
+            if (!penult_protected) return pos.size() - 2;
+        }
         if (gap == INT64_MAX) {
             for (size_t k = 0; k + 2 < pos.size(); ++k) {
                 const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
@@ -2777,6 +2913,11 @@ private:
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
+        // Pass 1b: spare protected Tier-1/Tier-2 checkpoints over an unprotected penultimate mark (e.g. `--prompt-cache 2`)
+        if (gap == INT64_MAX && pos.size() >= 3) {
+            const int64_t penult = pos[pos.size() - 2];
+            if (!in_vec(tier1, penult) && !in_vec(tier2, penult)) return pos.size() - 2;
+        }
         // Pass 2: if all intermediates are protected, drop a Tier-2 (extra_marks_) checkpoint before Tier 1
         if (gap == INT64_MAX) {
             for (size_t k = 0; k + 2 < pos.size(); ++k) {
@@ -2784,6 +2925,9 @@ private:
                 const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
                 if (g < gap) gap = g, drop = k;
             }
+        }
+        if (gap == INT64_MAX && pos.size() >= 3 && !in_vec(tier1, pos[pos.size() - 2])) {
+            return pos.size() - 2;
         }
         // Pass 3: final fallback across all intermediates so marks.size() <= o_.checkpoints is always preserved
         if (gap == INT64_MAX) {
@@ -2815,6 +2959,7 @@ private:
         if (s.last_prefix > at) s.last_prefix = -1;
         if (s.last_fork > at) s.last_fork = -1;
         if (s.known_prefix > at) s.known_prefix = -1;
+        if (s.turn_prompt_end > at) s.turn_prompt_end = -1;
         while (!s.marks.empty() && s.marks.back().pos > at) s.marks.pop_back();
         while (!s.rows.empty() && s.rows.back().first >= at) s.rows.pop_back();
         if (!s.rows.empty()) s.rows.back().keep = std::min(s.rows.back().keep, at - s.rows.back().first);
@@ -3580,8 +3725,10 @@ private:
     //     header in `newer_seq`, OR
     //  2) Unambiguous `effort_position="end"` continuation (`server.py:2548`): `old` opens at `old_turn` with
     //     a short trailing reasoning-effort system turn `[op, system, ..., op, assistant, ...]` (`<= 96` prompt
-    //     tokens past `old_turn`, with a UNIQUE second `op` within 16 tokens of `old.prompt`) whose reply role
-    //     token matches `newer_seq[old_turn + 1]` and differs from `old.seq[old_turn + 1]`.
+    //     tokens past `old_turn`, with a UNIQUE second `op` within 16 tokens of the original pre-batch prompt end
+    //     `hdr_prompt_end`) whose reply role token matches `newer_seq[old_turn + 1]` and differs from
+    //     `old.seq[old_turn + 1]`. Under `--batch` promotion (`adopt()`), `old.turn_prompt_end` preserves the exact
+    //     pre-batch prompt boundary so generated tokens appended to `old.prompt` never widen or break the header check.
     static bool turn_header_matches(const Slot& old, const std::vector<int32_t>& newer_seq,
                                     int64_t old_turn, int64_t old_end, int64_t new_end) {
         if (old_turn <= 0 || old_turn + 2 > old_end || old_turn + 2 > new_end) return false;
@@ -3590,19 +3737,22 @@ private:
             return std::memcmp(old.seq.data(), newer_seq.data(), (size_t) n * sizeof(int32_t)) == 0;
         };
         if (seq_prefix_matches(old_turn + 2)) return true;
-        if (old.prompt > old_turn && old.prompt <= len(old) && seq_prefix_matches(old_turn + 1)) {
-            const int64_t old_prompt_end = std::min(old_end, old.prompt);
-            if (old_prompt_end - old_turn <= 96) {
+        const int64_t hdr_prompt_end =
+            (old.turn_prompt_end > old_turn && old.turn_prompt_end <= old_end)
+                ? old.turn_prompt_end
+                : std::min(old_end, old.prompt);
+        if (hdr_prompt_end > old_turn && hdr_prompt_end <= len(old) && seq_prefix_matches(old_turn + 1)) {
+            if (hdr_prompt_end - old_turn <= 96) {
                 const int32_t old_op = old.seq[(size_t) old_turn];
                 int64_t second_op = -1;
                 int op_count = 0;
-                for (int64_t p = old_turn + 1; p < old_prompt_end; ++p) {
+                for (int64_t p = old_turn + 1; p < hdr_prompt_end; ++p) {
                     if (old.seq[(size_t) p] == old_op) {
                         second_op = p;
                         if (++op_count > 1) break;
                     }
                 }
-                if (op_count == 1 && (old_prompt_end - second_op) <= 16 && second_op + 1 < old_end &&
+                if (op_count == 1 && (hdr_prompt_end - second_op) <= 16 && second_op + 1 < old_end &&
                     old.seq[(size_t) (second_op + 1)] == newer_seq[(size_t) (old_turn + 1)] &&
                     old.seq[(size_t) (second_op + 1)] != old.seq[(size_t) (old_turn + 1)]) {
                     return true;
@@ -3657,7 +3807,7 @@ private:
              explicit_prefix_len(old) > 0 && explicit_prefix_len(newer) > 0);
         const bool turn_safe =
             (old_turn > pfx_floor) &&
-            (both_explicit_pfx || (old_turn > 0 && (old_end - old_turn) <= 64));
+            (both_explicit_pfx || (old_turn > 0 && ((old_end - old_turn) <= 64 || old.adopted_tail)));
         if (turn_safe && new_turn > old_turn && turn_header_matches(old, newer.seq, old_turn, old_end, new_end)) {
             return true;
         }
@@ -4217,6 +4367,9 @@ private:
         b.known_prefix = -1;
         b.explicit_prefix_reported = false;
         b.incomplete = false;
+        b.adopted_tail = false;
+        b.turn_prompt_end = -1;
+        b.lineage_id = ++next_lineage_;
         for (const Checkpoint& m : src_marks)
             if (m.pos <= at) b.marks.push_back(m);
         if (a.last_prefix > 0 && a.last_prefix <= at && has_mark(b, a.last_prefix)) b.last_prefix = a.last_prefix;
@@ -5094,16 +5247,26 @@ private:
 
         DiskRestoreResult res;
         std::string err;
+        std::string load_err;
         const bool ok = disk_->load_streamed(
             dm, res,
             [&](int64_t from, int64_t count, int64_t first, int64_t n, const uint8_t* data) -> bool {
-                e_.load_rows(data, from, count, first, n);
-                return true;
+                try {
+                    e_.load_rows(data, from, count, first, n);
+                    return true;
+                } catch (const std::exception& e) {
+                    if (o_.recoverable_load_error && o_.recoverable_load_error(e)) {
+                        load_err = e.what();
+                        return false;
+                    }
+                    throw;
+                }
             },
             err);
         if (!ok || res.match_state.size() != e_.state_bytes()) {
             e_.reset();
-            if (o_.log && !err.empty()) std::fprintf(o_.log, "strata-poly: %s\n", err.c_str());
+            const std::string& msg = !load_err.empty() ? load_err : err;
+            if (o_.log && !msg.empty()) std::fprintf(o_.log, "strata-poly: %s\n", msg.c_str());
             return 0;
         }
         e_.load_state(res.match_state.data(), dm.tokens);
@@ -5153,6 +5316,7 @@ private:
     std::vector<DiskConvEntry> disk_convs_;    // Dehydrated disk-backed parked conversations (metadata only in RAM)
     size_t cur_ = 0;
     uint64_t clock_ = 0;
+    uint64_t next_lineage_ = 0;
     size_t evictions_ = 0;
     size_t disk_spills_ = 0;
     size_t disk_restores_ = 0;

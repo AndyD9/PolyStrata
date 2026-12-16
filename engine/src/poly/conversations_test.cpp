@@ -8428,6 +8428,410 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
             }
         }
     }
+
+    // 7. Real-hardware WIN-136 Qwen4-35B-A3B (`--batch 2` + `effort_position="end"` + BasinKV + `.bcs`) regressions:
+    //    (7a) Promoting a mid-decode `--batch 2` slot via `adopt(..., /*inherit_parked=*/true)` inherits `turn_at`,
+    //         `prefix_at`, and saved rows zero-copy so the promoted slot immediately drops its pre-batch predecessor
+    //         (`parked == 1`, zero SSD spills) and Turn 2..5 restore directly from `turn_at` across both
+    //         `prefix_at > 0` and `prefix_at == -1` (even when batch decode adds > 80 tokens past `second_op`).
+    //         Also verifies the checkpoint-poor fallback (`adopt(..., false)` with > 80 batch-generated tokens in
+    //         `old.prompt`) is STILL recognized as same-session by `turn_header_matches()` when Turn 2 parks.
+    //    (7b) With `--shared-prefix-mib > 0` (`auto_prefixes_` capturing `1253` tokens) AND `.bcs` disk tier,
+    //         resuming a Tier-4-spilled conversation MUST prefer the deeper `.bcs` SSD snapshot (`2770` tokens)
+    //         over the shallower RAM `auto_prefixes_` (`1253` tokens), while still preferring RAM `auto_prefixes_`
+    //         when `.bcs` has no strictly deeper match.
+    {
+        constexpr int32_t kImStart = 248045;
+        constexpr int32_t kAssistant = 74455;
+        constexpr int32_t kSystem = 8678;
+        constexpr int32_t kNl = 198;
+        constexpr int32_t kThink = 248068;
+
+        auto make_effort_tail = [&](int seed, int effort_len) {
+            std::vector<int32_t> tail = {kImStart, kSystem, kNl};
+            const std::vector<int32_t> eff = text(seed, effort_len);
+            tail.insert(tail.end(), eff.begin(), eff.end());
+            tail.insert(tail.end(), {kImStart, kAssistant, kNl, kThink});
+            return tail;
+        };
+
+        // (7a-1) `adopt(seq, origin_lineage, origin_prompt)` over 5 consecutive `--batch 2` + `effort_position="end"`
+        // turns, tested with BOTH `prefix_at = 1253` (mode 0), `prefix_at = -1` + 85 batch tokens (mode 1), and
+        // `--prompt-cache 2` (`o.checkpoints = 2`, mode 2, Astra Medium #7) + generated `<|im_start|>` inside reply!
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool with_pfx = (mode == 0);
+            const int batch_gen = (mode == 1) ? 85 : 22;
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = (mode == 2) ? 2 : 8;
+            o.park_checkpoints = 2;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = with_pfx ? 16 : 0;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> history = text(1701 + mode * 100, 1253) + text(1702 + mode * 100, 1517);
+            int64_t prev_turn = -1;
+            for (int turn = 1; turn <= 5; ++turn) {
+                const int64_t t_pos = (int64_t) history.size();
+                std::vector<int32_t> prompt = history + make_effort_tail(1710 + mode * 100 + turn, 10);
+                const int64_t pfx = with_pfx ? 1253 : -1;
+
+                // Solo prefill + 2 generated tokens, then BGEN records lineage + parks pre-batch snapshot
+                std::vector<int32_t> leg1 = prompt;
+                const int64_t r1 = chat.ask(leg1, /*reply=*/2, /*turn=*/t_pos, /*prefix=*/pfx, /*auto_capture=*/with_pfx);
+                if (turn > 1) {
+                    check(r1 == prev_turn,
+                          "WHI-1670-7a: Turn 2..5 resumed directly at previous turn_at from RAM");
+                }
+                const uint64_t lin = chat.kept.current_lineage();
+                const int64_t orig_prompt = chat.kept.current_turn_prompt_end();
+                check(lin != 0 && orig_prompt == (int64_t) prompt.size(),
+                      "WHI-1670-7a: captured non-zero lineage and pre-batch prompt end");
+                chat.kept.leave();
+                check(chat.kept.parked() == 1,
+                      "WHI-1670-7a: pre-batch park kept exactly 1 RAM snapshot");
+
+                // Batch slot decodes `batch_gen` tokens (even quoting kImStart inside reply!), then `from_slot()`
+                // copies to seq 0 + `adopt(promoted, lin, orig_prompt)`
+                std::vector<int32_t> batch_toks = text(1730 + mode * 100 + turn, batch_gen);
+                if (batch_toks.size() > 5) batch_toks[4] = kImStart;   // Astra Medium #5: generated opener inside reply
+                std::vector<int32_t> promoted = prompt + batch_toks;
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, lin, orig_prompt);
+
+                // Continuation `GEN` (+1 token in prompt, then 40 more generated tokens)
+                std::vector<int32_t> leg2 = promoted + text(1750 + mode * 100 + turn, 1);
+                const int64_t save_rows_before = chat.e.save_rows_calls;
+                const int64_t r2 = chat.ask(leg2, /*reply=*/40, /*turn=*/t_pos, /*prefix=*/pfx);
+                check(r2 == (int64_t) promoted.size(),
+                      "WHI-1670-7a: promoted continuation reused entire adopted batch sequence");
+                chat.kept.leave();
+                check(chat.kept.parked() == 1,
+                      "WHI-1670-7a: promoted snapshot inherited turn_at and eagerly dropped pre-batch snapshot");
+                check(chat.e.save_rows_calls == save_rows_before + 1,
+                      "WHI-1670-7a: promoted park reused inherited rows and saved only incremental tail rows");
+                check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "WHI-1670-7a: zero SSD spills across 5 batch-promoted Qwen4 turns");
+
+                // Next turn strips both trailing effort turn and thinking at `t_pos`
+                history.insert(history.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> ans_and_next_user = text(1770 + mode * 100 + turn, 480);
+                history.insert(history.end(), ans_and_next_user.begin(), ans_and_next_user.end());
+                prev_turn = t_pos;
+            }
+        }
+
+        // (7a-2) Fallback when pre-batch slot was evicted or BCO-adopted with `origin_prompt` (no inherited marks)
+        // AND 100 batch-generated tokens in `old.prompt`: `turn_prompt_end` keeps exact `<= 96 / <= 16` verification so
+        // Turn 2 STILL eagerly drops BOTH T1 slots (`parked == 1`, zero SSD spills)!
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 8;
+            o.park_checkpoints = 2;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> h1 = text(1801, 1253) + text(1802, 1517);   // 2770
+            const std::vector<int32_t> p1 = h1 + make_effort_tail(1803, 10);       // 2787, turn=2770
+            std::vector<int32_t> r1 = p1;
+            chat.ask(r1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253);
+            const int64_t orig_prompt = chat.kept.current_turn_prompt_end();
+            chat.kept.leave();   // S_2786 parked with turn=2770
+
+            // Simulate checkpoint-poor batch promotion (`origin_lineage = 0`, `origin_prompt = 2787`, +100 batch tokens)
+            const std::vector<int32_t> promoted = p1 + text(1804, 100);
+            chat.e.reset();
+            chat.e.eval(promoted.data(), (int64_t) promoted.size());
+            chat.kept.adopt(promoted, /*origin_lineage=*/0, /*origin_prompt=*/orig_prompt);
+            std::vector<int32_t> r1b = promoted + text(1805, 1);
+            chat.ask(r1b, /*reply=*/30, /*turn=*/2770, /*prefix=*/1253);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "WHI-1670-7a(fallback): Pass B1 kept pre-batch turn fallback alongside checkpoint-poor adopt");
+
+            // Turn 2 strips effort + thinking at 2770 -> MUST restore 2770 AND eagerly drop BOTH T1 slots!
+            std::vector<int32_t> h2 = h1;
+            h2.insert(h2.end(), {kImStart, kAssistant, kNl});
+            const std::vector<int32_t> t2_body = text(1806, 500);
+            h2.insert(h2.end(), t2_body.begin(), t2_body.end());
+            const int64_t t2_turn = (int64_t) h2.size();
+            std::vector<int32_t> r2 = h2 + make_effort_tail(1807, 10);
+            check(chat.ask(r2, /*reply=*/10, /*turn=*/t2_turn, /*prefix=*/1253) == 2770,
+                  "WHI-1670-7a(fallback): Turn 2 restored 2770 from rescued pre-batch fallback");
+            chat.kept.leave();
+            check(chat.kept.parked() == 1 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "WHI-1670-7a(fallback): Turn 2 eagerly dropped BOTH T1 slots despite 100-token batch prompt");
+        }
+
+        // (7c) Astra High #1 + High #2 + Medium #5 + Medium #8 regressions:
+        //   - High #1: `capture_prefix_snapshot(1253)` on a slot holding a larger 2786-row inherited blob MUST
+        //     reject the unsafe byte-slice fast path (`row_slices.empty()`) and serialize exact rows via `copied_rows`.
+        //   - High #2: `BCO` (`origin_lineage == 0`) with identical tokens NEVER inherits parked `marks`/`rows`.
+        //   - Medium #5: Non-effort `H + [op, assistant] + 8 + [op, user] + 90` NEVER falsely evicts sibling `H + [op, user]`.
+        //   - Medium #8: Yielded `adopt(..., incomplete=true)` preserves incomplete protection so it NEVER eagerly
+        //     drops a completed shorter snapshot when parked before `turn_at()`.
+        {
+            // High #1 + High #2
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_min = 256;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> h1 = text(1821, 1253) + text(1822, 1517);
+                const std::vector<int32_t> p1 = h1 + make_effort_tail(1823, 10);
+                std::vector<int32_t> r1 = p1;
+                chat.ask(r1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253);
+                const uint64_t lin = chat.kept.current_lineage();
+                chat.kept.leave();
+
+                // High #2: BCO (`origin_lineage = 0`) MUST NOT inherit parked marks/rows
+                const std::vector<int32_t> promoted = p1 + text(1824, 15);
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, /*origin_lineage=*/0);
+                const int64_t save_rows_bco = chat.e.save_rows_calls;
+                std::vector<int32_t> r_bco = promoted + text(1825, 1);
+                chat.ask(r_bco, /*reply=*/5, /*turn=*/2770, /*prefix=*/1253);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2 && chat.e.save_rows_calls == save_rows_bco + 1,
+                      "WHI-1670-7c(High#2): BCO (origin_lineage=0) did not inherit parked marks or mix KV rows");
+
+                // High #1: Exact-lineage promotion inherits 2786-row blob; `capture_prefix_snapshot(1253)` MUST
+                // fall back to `copied_rows` (`row_slices.empty()`) instead of slicing the 2786-row plane-major blob!
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, lin);
+                Conversations<BigRowFake>::PrefixDiskSnapshot snap;
+                check(chat.kept.capture_prefix_snapshot(1253, /*piece=*/size_t{16} << 20, snap) && snap.valid(),
+                      "WHI-1670-7c(High#1): capture_prefix_snapshot(1253) succeeded after lineage adopt");
+                check(snap.row_slices.empty() && snap.copied_rows.size() == 1253u * chat.e.row_bytes(),
+                      "WHI-1670-7c(High#1): plane-major inherited blob bypassed unsafe byte-slice and used copied_rows");
+            }
+
+            // Medium #5: Non-effort `H + [op, assistant] + 8 + [op, user] + 90` MUST NOT match sibling `H + [op, user]`
+            {
+                constexpr int32_t kUser = 846;
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> h = text(1831, 500) + text(1832, 1500);
+                std::vector<int32_t> old_sib = h;
+                old_sib.insert(old_sib.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> short_a = text(1833, 6);
+                old_sib.insert(old_sib.end(), short_a.begin(), short_a.end());
+                old_sib.insert(old_sib.end(), {kImStart, kUser, kNl});
+                const std::vector<int32_t> long_u = text(1834, 90);
+                old_sib.insert(old_sib.end(), long_u.begin(), long_u.end());
+
+                std::vector<int32_t> new_sib = h;
+                new_sib.insert(new_sib.end(), {kImStart, kUser, kNl});
+                const std::vector<int32_t> other_u = text(1835, 300);
+                new_sib.insert(new_sib.end(), other_u.begin(), other_u.end());
+                const int64_t new_turn = (int64_t) new_sib.size();
+                new_sib.insert(new_sib.end(), {kImStart, kAssistant, kNl, kThink, 42});
+
+                std::vector<int32_t> r_old = old_sib;
+                chat.ask(r_old, 0, /*turn=*/2000, /*prefix=*/500);
+                chat.kept.leave();
+                std::vector<int32_t> r_new = new_sib;
+                chat.ask(r_new, 0, /*turn=*/new_turn, /*prefix=*/500);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2,
+                      "WHI-1670-7c(Med#5): non-effort [op,assistant]+8+[op,user]+90 did not match [op,user] sibling");
+            }
+
+            // Medium #8: Yielded `adopt(..., incomplete=true)` preserves incomplete protection
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> base = text(1841, 2000);
+                std::vector<int32_t> r1 = base;
+                chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/500);
+                const uint64_t lin = chat.kept.current_lineage();
+                chat.kept.leave();   // completed shorter snapshot [500, 1995, 1999]
+
+                // Yielded mid-prefill at 2500 without reaching its turn (incomplete=true) -> parks at 2500 without
+                // `1995`/`1999`? Even with inherited lineage and an extra tip mark at 2500, incomplete=true must
+                // NEVER drop completed `r1` unless strictly superseded!
+                std::vector<int32_t> yielded = base + text(1842, 500);
+                chat.e.reset();
+                chat.e.eval(yielded.data(), (int64_t) yielded.size());
+                chat.kept.adopt(yielded, /*origin_lineage=*/0, /*origin_prompt=*/-1, /*incomplete=*/true);
+                chat.kept.before((int64_t) yielded.size(), true);
+                chat.kept.leave();   // parks incomplete yielded slot before turn_at()
+                check(chat.kept.parked() == 2,
+                      "WHI-1670-7c(Med#8): incomplete yielded adopt did not eagerly drop completed predecessor");
+            }
+        }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+        // (7b) `.bcs` disk store vs shallower `auto_prefixes_` priority, plus Astra High #3 (`KvFull` fallback
+        // without aborting or leaking `reading_` registrations) & Medium #9 (corrupt deeper `.bcs` falls through
+        // to healthy shallower `.bcs` before `auto_prefixes_`).
+        {
+            namespace fs = std::filesystem;
+            const std::string dir = disk_test_dir("whi1670_7b_bcs_vs_auto");
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.disk_dir = dir;
+                o.disk_mib = 64;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 500;
+                o.disk_space_floor_bytes = 0;
+
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+                check(chat.kept.disk_enabled(), "WHI-1670-7b: .bcs disk tier enabled");
+
+                const std::vector<int32_t> sys = text(1901, 1253);
+                const std::vector<int32_t> sess_a_h1 = sys + text(1902, 1517);   // 2770
+                const std::vector<int32_t> sess_a_t1 = sess_a_h1 + make_effort_tail(1903, 10);
+                std::vector<int32_t> ra1 = sess_a_t1;
+                chat.ask(ra1, /*reply=*/5, /*turn=*/2770, /*prefix=*/1253, /*auto_capture=*/true);
+                chat.kept.leave();
+                check(chat.kept.auto_prefix_count() == 1,
+                      "WHI-1670-7b: auto_prefixes_ captured 1253-token shared prefix");
+
+                // Evict Session A from 2-slot RAM cache via 2 unrelated sessions -> Tier-4 LRU spills A to .bcs!
+                for (int u = 1; u <= 2; ++u) {
+                    std::vector<int32_t> ru = text(1910 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                chat.kept.flush_disk();
+                check(chat.kept.disk_stats().written >= 1,
+                      "WHI-1670-7b: Tier-4 LRU spilled Session A to .bcs SSD");
+
+                // Resume Session A Turn 2 -> MUST restore 2770 from .bcs SSD, NOT 1253 from auto_prefixes_!
+                std::vector<int32_t> sess_a_t2 = sess_a_h1;
+                sess_a_t2.insert(sess_a_t2.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> t2_more = text(1920, 400);
+                sess_a_t2.insert(sess_a_t2.end(), t2_more.begin(), t2_more.end());
+                std::vector<int32_t> ra2 = sess_a_t2;
+                const int64_t got_a2 = chat.ask(ra2, /*reply=*/2, /*turn=*/(int64_t) sess_a_t2.size() - 5, /*prefix=*/1253);
+                check(got_a2 == 2770,
+                      "WHI-1670-7b: deeper .bcs SSD snapshot (2770) beat shallower RAM auto_prefix (1253)");
+                check(chat.e.holds(ra2),
+                      "WHI-1670-7b: .bcs restored KV state verified bit-for-bit");
+
+                // New sibling sharing ONLY `sys(1253)` -> RAM `auto_prefixes_` (1253) still wins over `.bcs`!
+                const size_t disk_restores_before = chat.kept.disk_stats().restored;
+                std::vector<int32_t> sib = sys + text(1930, 800);
+                const int64_t got_sib = chat.ask(sib, /*reply=*/2, /*turn=*/2045, /*prefix=*/1253);
+                check(got_sib == 1253 && chat.kept.disk_stats().restored == disk_restores_before,
+                      "WHI-1670-7b: tie/shallow match still preferred RAM auto_prefix over .bcs disk");
+            }
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+
+            // (7b-2) Astra High #3: recoverable `KvFull` on deeper `.bcs` restore falls back cleanly to
+            // RAM `auto_prefixes_` (1253) without aborting or leaking `reading_` registrations!
+            const std::string dir_kv = disk_test_dir("whi1670_7b_kvfull_fallback");
+            {
+                struct SimKvFull : std::runtime_error {
+                    using std::runtime_error::runtime_error;
+                };
+                struct KvFullFake : BigRowFake {
+                    bool fail_load_gt_1500 = false;
+                    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                        if (fail_load_gt_1500 && first + n > 1500) throw SimKvFull("simulated KvFull");
+                        BigRowFake::load_rows(src, from, count, first, n);
+                    }
+                };
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.disk_dir = dir_kv;
+                o.disk_mib = 64;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 500;
+                o.disk_space_floor_bytes = 0;
+                o.recoverable_load_error = [](const std::exception& ex) {
+                    return dynamic_cast<const SimKvFull*>(&ex) != nullptr;
+                };
+
+                ChatT<KvFullFake> chat(o);
+                chat.e.state = 64 << 10;
+                const std::vector<int32_t> sys = text(1941, 1253);
+                const std::vector<int32_t> sess_a = sys + text(1942, 1517) + make_effort_tail(1943, 10);
+                std::vector<int32_t> ra1 = sess_a;
+                chat.ask(ra1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253, /*auto_capture=*/true);
+                chat.kept.leave();
+                for (int u = 1; u <= 2; ++u) {
+                    std::vector<int32_t> ru = text(1950 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                chat.kept.flush_disk();
+                check(chat.kept.disk_stats().written >= 1, "WHI-1670-7b(High#3): spilled A to .bcs");
+
+                // Inject KvFull on deeper .bcs load -> MUST NOT throw, MUST fall back to auto_prefix (1253)!
+                chat.e.fail_load_gt_1500 = true;
+                std::vector<int32_t> ra2 = sys + text(1942, 1517) + std::vector<int32_t>{kImStart, kAssistant, kNl} +
+                                           text(1960, 200);
+                const int64_t got = chat.ask(ra2, /*reply=*/2, /*turn=*/(int64_t) ra2.size() - 5, /*prefix=*/1253);
+                check(got == 1253 && chat.e.holds(ra2),
+                      "WHI-1670-7b(High#3): recoverable KvFull on .bcs cleanly fell back to auto_prefix (1253)");
+
+                // Verify ReadingGuard released registrations: subsequent restore once KvFull clears still works!
+                chat.e.fail_load_gt_1500 = false;
+                chat.kept.leave();
+                for (int u = 3; u <= 4; ++u) {
+                    std::vector<int32_t> ru = text(1950 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                std::vector<int32_t> ra3 = sys + text(1942, 1517) + std::vector<int32_t>{kImStart, kAssistant, kNl} +
+                                           text(1961, 200);
+                check(chat.ask(ra3, /*reply=*/2, /*turn=*/(int64_t) ra3.size() - 5, /*prefix=*/1253) == 2770,
+                      "WHI-1670-7b(High#3): healthy .bcs entry preserved and restorable once KvFull cleared");
+            }
+            fs::remove_all(dir_kv, ec);
+        }
+#endif
+    }
 }
 
 void disk_lazy_named_pins() {

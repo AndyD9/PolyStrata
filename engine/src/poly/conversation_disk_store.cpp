@@ -1788,6 +1788,12 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
         }
     }  // release publish_mu_ before reading payloads!
 
+    // Ensure `reading_` registrations are ALWAYS released even if `row_sink` throws (e.g. KvFull / BasinKvBlockLost).
+    struct ReadingGuard {
+        const decltype(release_reading)& fn;
+        ~ReadingGuard() noexcept { fn(); }
+    } reading_guard{release_reading};
+
     // Now read states and stream KV blocks & tail spans while writers are unblocked!
     const int64_t P = m.tokens;
     const CutPlan cut = plan_cut(checks, P);
