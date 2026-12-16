@@ -7931,7 +7931,10 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
             run(build)
 
 
-ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml")
+ENGINE_SOURCES = (
+    "CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml",
+    "third_party/xgrammar",
+)
 VISION_SOURCES = ("tools/vision", "third_party/stb")     # the reader's own tower and the picture decoder it compiles
 
 

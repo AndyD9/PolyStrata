@@ -444,6 +444,9 @@ struct DFlash2Drafter::Impl {
     bool head_indexed = false;
     int32_t* dvocab = nullptr;
     uint8_t* dhead = nullptr;
+    size_t dvocab_bytes = 0;
+    size_t dhead_bytes = 0;
+    size_t logits_bytes = 0;
 
     cudaStream_t cs = nullptr;
     cudaStream_t commit_cs = nullptr;
@@ -611,6 +614,9 @@ struct DFlash2Drafter::Impl {
         loaded = false;
         bound_embed = false;
         bound_head = false;
+        dvocab_bytes = 0;
+        dhead_bytes = 0;
+        logits_bytes = 0;
         device = -1;
         vram = 0;
     }
@@ -2098,10 +2104,28 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     }
 
     impl_->drop_graphs();
-    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-    if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
-    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
+    impl_->bound_head = false;
+    impl_->head_w = nullptr;
     impl_->head_indexed = false;
+    impl_->n_dvocab = 0;
+    if (impl_->dvocab) {
+        cudaFree(impl_->dvocab);
+        impl_->dvocab = nullptr;
+        impl_->vram -= impl_->dvocab_bytes;
+        impl_->dvocab_bytes = 0;
+    }
+    if (impl_->dhead) {
+        cudaFree(impl_->dhead);
+        impl_->dhead = nullptr;
+        impl_->vram -= impl_->dhead_bytes;
+        impl_->dhead_bytes = 0;
+    }
+    if (impl_->logits) {
+        cudaFree(impl_->logits);
+        impl_->logits = nullptr;
+        impl_->vram -= impl_->logits_bytes;
+        impl_->logits_bytes = 0;
+    }
 
     const int N = impl_->cfg.hidden_size;
     const void* active_head = head_w_dev;
@@ -2121,6 +2145,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         }
         cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice);
         impl_->vram += dv_bytes;
+        impl_->dvocab_bytes = dv_bytes;
         active_rows = (int64_t) draft_vocab.size();
         if (head_type != 0u && head_type != 30u) {
             // In-place zero-copy indexed head via mmvq_rows_indexed() (saves 170-415 MiB vs gathering dhead).
@@ -2132,9 +2157,13 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
             if (cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
                 cudaFree(impl_->dvocab);
                 impl_->dvocab = nullptr;
+                impl_->vram -= impl_->dvocab_bytes;
+                impl_->dvocab_bytes = 0;
                 err = "dflash2_poly: draft head subset does not fit in VRAM";
                 return false;
             }
+            impl_->vram += dh_bytes;
+            impl_->dhead_bytes = dh_bytes;
             try {
                 Df2Args a;
                 a.p[0] = head_w_dev;
@@ -2151,7 +2180,6 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                 err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
                 return false;
             }
-            impl_->vram += dh_bytes;
             active_head = impl_->dhead;
         }
     }
@@ -2166,6 +2194,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         return false;
     }
     impl_->vram += logits_bytes;
+    impl_->logits_bytes = logits_bytes;
     impl_->head_w = active_head;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;
@@ -2757,9 +2786,9 @@ void DFlash2Drafter::tap_copy_rows(const float* src, int64_t src_stride, float* 
     const gpu::metal::Access m[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sz[2] = {(size_t(rows - 1) * size_t(src_stride) + size_t(n_embd)) * 4u,
                           (size_t(rows - 1) * size_t(out_stride) + size_t(n_embd)) * 4u};
-    const uint32_t gx = ((n_embd & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0)
-                            ? grid_div(n_embd >> 2, 256)
-                            : grid_div(n_embd, 256);
+    const bool vec4 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u &&
+                      (n_embd & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0;
+    const uint32_t gx = vec4 ? grid_div(n_embd >> 2, 256) : grid_div(n_embd, 256);
     run_df2("df2_tap_copy_rows", a, stream, {gx, uint32_t(rows), 1}, 256,
             {a.p, 2, true, nullptr, m, sz});
 }

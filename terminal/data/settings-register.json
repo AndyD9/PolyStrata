@@ -5615,7 +5615,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 10256
+     "line": 10259
     }
    ],
    "doc_mentions": [
@@ -22839,7 +22839,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 833,
+     "line": 839,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25740,34 +25740,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_OPTIMIZE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly_test.cu",
-     "line": 1785,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "",
-   "owner": "",
-   "note": "",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_PARALLEL_WAVES",
    "backends": [
     "metal"
@@ -27291,7 +27263,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 14053,
+     "line": 14056,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -31756,7 +31728,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 10255
+     "line": 10258
     }
    ],
    "doc_mentions": [
@@ -39917,7 +39889,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1585,
+     "line": 1591,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -39963,7 +39935,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1909,
+     "line": 1915,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40480,7 +40452,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1575,
+     "line": 1581,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -40562,7 +40534,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1679,
+     "line": 1685,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -51536,7 +51508,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 10230,
+     "line": 10233,
      "value": "6"
     }
    ],
@@ -51615,7 +51587,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 8676,
+     "line": 8679,
      "value": "frozenset({\"0\""
     }
    ],
@@ -52303,7 +52275,7 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 11451,
+     "line": 11454,
      "value": "0"
     }
    ],

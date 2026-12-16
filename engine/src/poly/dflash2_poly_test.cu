@@ -1747,7 +1747,7 @@ int run_real_mode(const std::string& model_dir, const std::string& gguf_path, co
 
 int main(int argc, char** argv) {
     std::string model_dir, gguf_path, parity_path, quant_str = "all", draft_vocab_file;
-    bool cb_q4 = false, head_q4 = false;
+    bool cb_q4 = false, head_q4 = false, metal_optimize = false;
     int draft_vocab = 0, ctx_len = 512, n_new = 4, iters = 200, target_n_layer = 40;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1764,6 +1764,7 @@ int main(int argc, char** argv) {
         else if (a == "--quant") quant_str = next();
         else if (a == "--cb-q4") cb_q4 = true;
         else if (a == "--head-q4") head_q4 = true;
+        else if (a == "--metal-optimize") metal_optimize = true;
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());
         else if (a == "--draft-vocab-file") draft_vocab_file = next();
         else if (a == "--ctx-len") ctx_len = std::atoi(next().c_str());
@@ -1782,9 +1783,11 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 #if defined(STRATA_GPU_METAL)
-    if (const char* opt_env = std::getenv("STRATA_METAL_OPTIMIZE"); opt_env && opt_env[0] == '1') {
+    if (metal_optimize) {
         strata::gpu::metal::set_optimize(true);
     }
+#else
+    (void) metal_optimize;
 #endif
     return run_real_mode(model_dir, gguf_path, parity_path, quant_str, cb_q4, head_q4, draft_vocab, draft_vocab_file,
                          ctx_len, n_new, iters, target_n_layer);

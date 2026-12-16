@@ -1352,7 +1352,7 @@ size_t ram_available(bool* own = nullptr) {
     st.dwLength = sizeof(st);
     if (!GlobalMemoryStatusEx(&st)) return 0;
     uint64_t avail = st.ullAvailPhys;
-    if (st.ullAvailPageFile > 0 && st.ullAvailPageFile < avail) avail = st.ullAvailPageFile;
+    if (st.ullTotalPageFile > 0 && st.ullAvailPageFile < avail) avail = std::max<uint64_t>(1, st.ullAvailPageFile);
     return (size_t) avail;
 #else
     size_t kb = 0;
@@ -22503,12 +22503,12 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
     win_tree_verify_ = false;
-#if defined(STRATA_GPU_SYCL)
-    // SYCL: the early commit of these rows always (Qwen4::fuse_draft_after_window() needs it to fuse the next draft;
-    // Metal's fused draft commits them itself)
-    on_trunk_done(pos_, t);
-#else
+#if defined(STRATA_GPU_METAL)
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#else
+    // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
+    // only Metal's fused draft commits taps itself.
+    on_trunk_done(pos_, t);
 #endif
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
@@ -23780,12 +23780,12 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         next_->window(tokens, t);
         return;
     }
-#if defined(STRATA_GPU_SYCL)
-    // SYCL: the early commit of these rows always (Qwen4::fuse_draft_after_window() needs it to fuse the next draft;
-    // Metal's fused draft commits them itself)
-    on_trunk_done(pos_, t);
-#else
+#if defined(STRATA_GPU_METAL)
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#else
+    // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
+    // only Metal's fused draft commits taps itself.
+    on_trunk_done(pos_, t);
 #endif
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;

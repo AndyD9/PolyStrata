@@ -299,7 +299,8 @@ kernel void df2_tap_copy_rows(constant Df2Args& a [[buffer(0)]], uint2 tg [[thre
     const int r = int(tg.y);
     device const float* src = static_cast<device const float*>(a.p[0]) + ulong(r) * ulong(src_stride);
     device float* out = static_cast<device float*>(a.p[1]) + ulong(r) * ulong(out_stride);
-    if ((n & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0) {
+    const bool aligned16 = ((reinterpret_cast<ulong>(a.p[0]) | reinterpret_cast<ulong>(a.p[1])) & 15ul) == 0ul;
+    if (aligned16 && (n & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0) {
         const int i4 = int(tg.x) * 256 + int(tid);
         if (i4 < (n >> 2)) {
             reinterpret_cast<device float4*>(out)[i4] = reinterpret_cast<device const float4*>(src)[i4];

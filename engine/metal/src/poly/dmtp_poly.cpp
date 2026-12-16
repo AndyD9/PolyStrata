@@ -2049,6 +2049,8 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
         return false;
     }
     impl_->drop_graphs();
+    impl_->head_bound = false;
+    impl_->head_w = nullptr;
 
     const int N = impl_->cfg.hidden_size;
     const int Dn = impl_->cfg.scored_last - impl_->cfg.scored_first + 1;
