@@ -185,8 +185,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL_CHUNK` | number | Mac | - |
-| `STRATA_METAL_BELL_DIRECT` | on / off | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | - |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_DENSE_I8` | text | Mac | [MAC.md](MAC.md) |

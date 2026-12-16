@@ -22206,7 +22206,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:730"
+   ],
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Qwen4 BasinKV QSA prefill is off by default. Set 1 to select past blocks and keep the sink, local context and current pack.",
@@ -22339,7 +22341,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md:662",
+    "docs/MAC.md:664"
+   ],
    "first_commit": "5f58fadaf8",
    "first_date": "2026-12-11",
    "since": null,

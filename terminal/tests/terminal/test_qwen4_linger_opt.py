@@ -1183,22 +1183,51 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
 
-            # Use the bundled vocabulary by default. Explicit flags take priority over the environment.
+            # Use the bundled vocabulary by default on <=24 GB Macs, off by default on >=32 GB Macs.
+            # Explicit flags take priority over the environment, and empty env falls back to RAM tier.
             vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
+            for ram_gb in (16, 18, 24):
+                for mode in ("linger", "multi", "single"):
+                    with self.subTest(draft_vocab_default_on_ram_gb=ram_gb, mode=mode):
+                        default = dry_run(ram_gb, "--mode", mode)["args"]
+                        self.assertEqual(str(Path(P.flag_value(default, "--draft-vocab-file")).resolve()), vocab_bin)
+                        self.assertEqual(default.count("--draft-vocab-file"), 1)
+            for ram_gb in (32, 48, 64, 128):
+                for mode in ("linger", "multi", "single"):
+                    with self.subTest(draft_vocab_default_off_ram_gb=ram_gb, mode=mode):
+                        default = dry_run(ram_gb, "--mode", mode)["args"]
+                        self.assertNotIn("--draft-vocab-file", default)
+            for ram_gb in (48, 128):
+                for mode in ("linger", "multi", "single"):
+                    with self.subTest(draft_vocab_explicit_on_ram_gb=ram_gb, mode=mode):
+                        on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
+                        self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
+                        self.assertEqual(on.count("--draft-vocab-file"), 1)
             for ram_gb in (16, 48):
                 for mode in ("linger", "multi", "single"):
-                    default = dry_run(ram_gb, "--mode", mode)["args"]
-                    self.assertEqual(str(Path(P.flag_value(default, "--draft-vocab-file")).resolve()), vocab_bin)
-                    self.assertEqual(default.count("--draft-vocab-file"), 1)
-                    on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
-                    self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
-                    self.assertEqual(on.count("--draft-vocab-file"), 1)
-                    self.assertNotIn("--draft-vocab-file",
-                                     dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
-            _, disabled = dry_run_full(16, USE_DRAFT_VOCAB="0")
-            self.assertNotIn("--draft-vocab-file", disabled["args"])
-            _, enabled = dry_run_full(16, "--draft-vocab", USE_DRAFT_VOCAB="0")
-            self.assertEqual(enabled["args"].count("--draft-vocab-file"), 1)
+                    with self.subTest(draft_vocab_last_flag_wins_ram_gb=ram_gb, mode=mode):
+                        self.assertNotIn("--draft-vocab-file",
+                                         dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
+                        self.assertEqual(
+                            dry_run(ram_gb, "--mode", mode, "--no-draft-vocab", "--draft-vocab")["args"].count("--draft-vocab-file"),
+                            1,
+                        )
+            _, disabled_env = dry_run_full(16, USE_DRAFT_VOCAB="0")
+            self.assertNotIn("--draft-vocab-file", disabled_env["args"])
+            for ram_gb in (48, 128):
+                _, enabled_env = dry_run_full(ram_gb, USE_DRAFT_VOCAB="1")
+                self.assertEqual(str(Path(P.flag_value(enabled_env["args"], "--draft-vocab-file")).resolve()), vocab_bin)
+                self.assertEqual(enabled_env["args"].count("--draft-vocab-file"), 1)
+            _, cli_on_beats_env = dry_run_full(16, "--draft-vocab", USE_DRAFT_VOCAB="0")
+            self.assertEqual(str(Path(P.flag_value(cli_on_beats_env["args"], "--draft-vocab-file")).resolve()), vocab_bin)
+            self.assertEqual(cli_on_beats_env["args"].count("--draft-vocab-file"), 1)
+            _, cli_off_beats_env = dry_run_full(48, "--no-draft-vocab", USE_DRAFT_VOCAB="1")
+            self.assertNotIn("--draft-vocab-file", cli_off_beats_env["args"])
+            _, empty_env_lo = dry_run_full(16, USE_DRAFT_VOCAB="")
+            self.assertEqual(str(Path(P.flag_value(empty_env_lo["args"], "--draft-vocab-file")).resolve()), vocab_bin)
+            self.assertEqual(empty_env_lo["args"].count("--draft-vocab-file"), 1)
+            _, empty_env_hi = dry_run_full(48, USE_DRAFT_VOCAB="")
+            self.assertNotIn("--draft-vocab-file", empty_env_hi["args"])
 
             # --api-monitor is opt-in (default off, sets cfg["api_monitor"] = True when passed, documented in --help)
             out_base, cfg_base_mon = dry_run_full(16, "--mode", "linger")
