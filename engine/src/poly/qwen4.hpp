@@ -202,6 +202,9 @@ protected:
     size_t cow_prefix_bytes(uint64_t id) const override;
     void release_cow_prefix(uint64_t id) override;
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
+    bool supports_moe_agg() const override { return true; }
+    int agg_tail_state_floats() const override { return hc_; }
+    float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;

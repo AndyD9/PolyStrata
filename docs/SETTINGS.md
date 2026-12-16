@@ -203,8 +203,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | - |
 | `STRATA_METAL_M5_DECODE` | on / off | Mac | - |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
-| `STRATA_METAL_MOE_MPP` | on / off | Mac | - |
-| `STRATA_METAL_MPP_VERIFY` | on / off | Mac | - |
+| `STRATA_METAL_MOE_DQ_MIN_ROWS` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MPP_VERIFY` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |
@@ -215,9 +215,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_SME_LONG` | text | Mac | - |
+| `STRATA_METAL_SME_LONG` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGERS` | on / off | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_STAGE_RING` | on / off | Mac | - |
 | `STRATA_METAL_STAGE_SORT` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STEP_MOE_CARD` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STREAM` | on / off | Mac | [MAC.md](MAC.md) |
@@ -484,7 +483,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (229)
+## Switches that go back to earlier behaviour (237)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -543,6 +542,8 @@ version made it the default.
 | `STRATA_METAL_BELL` | on / off | Mac | - | - |
 | `STRATA_METAL_DEDUP_256` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DF2_FUSE_NEXT` | on / off | Mac | - | - |
+| `STRATA_METAL_DQ_CACHE` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_FAST_CTRL` | on / off | Mac | - | - |
 | `STRATA_METAL_FAST_GEMV` | on / off | Mac | - | - |
 | `STRATA_METAL_FULL_SNAPS` | on / off | Mac | - | - |
@@ -560,6 +561,10 @@ version made it the default.
 | `STRATA_METAL_K1` | text | Mac | - | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MM_16X32` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_AGG` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_MPP` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_MPP_COMBINE` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_MOE_MPP_TG` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_MULR16` | text | Mac | - | [MAC.md](MAC.md) |
@@ -569,6 +574,8 @@ version made it the default.
 | `STRATA_METAL_Q8_KS4` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_SERVE_WARMUP` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_SMALL_N_MMVQ` | text | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_STAGE_FIT` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_STAGE_RING` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_UMA_PICKS` | on / off | Mac | - | - |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_ZERO_COPY_RES` | on / off | Mac | - | [MAC.md](MAC.md) |

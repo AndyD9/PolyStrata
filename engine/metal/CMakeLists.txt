@@ -268,6 +268,7 @@ if(STRATA_METAL_POLY)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
   endif()
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -278,6 +279,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal"
     STRATA_POLY_REPACK_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/repack.metal"
     STRATA_POLY_EPILOGUE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/epilogue_fused.metal"
+    STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal"
     STRATA_POLY_MM_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mm.metal"
     STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
@@ -433,6 +435,24 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_dflash2_metal_test_mma PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
       ENVIRONMENT "STRATA_METAL_DF2_MMA=1")
+  endif()
+  add_executable(poly_mpp_prefill_parity poly_tests/mpp_prefill_parity.cpp)
+  target_include_directories(poly_mpp_prefill_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_mpp_prefill_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  if(BUILD_TESTING)
+    add_test(NAME poly_mpp_prefill_parity COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    # the same cases on the gu6/down6 prefill kernels (the STRATA_METAL_MOE_MPP_TG=0 rollback)
+    add_test(NAME poly_mpp_prefill_parity_tg0 COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity_tg0 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_MOE_MPP_TG=0")
+    # and with coalesced YE + poly_moe_combine turned off (STRATA_METAL_MOE_MPP_COMBINE=0 rollback)
+    add_test(NAME poly_mpp_prefill_parity_combine0 COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity_combine0 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_MOE_MPP_COMBINE=0")
   endif()
   add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
   target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
@@ -755,6 +775,21 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_prefill_ttft_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_prefill_ttft_test COMMAND poly_prefill_ttft_test)
   set_tests_properties(poly_prefill_ttft_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 60 LABELS "metal;gpu;poly")
+  add_executable(poly_stage_fit_test poly_tests/stage_fit_test.cpp)
+  target_link_libraries(poly_stage_fit_test PRIVATE poly_engine_test_host)
+  add_test(NAME poly_stage_fit_test COMMAND poly_stage_fit_test)
+  set_tests_properties(poly_stage_fit_test PROPERTIES LABELS "metal;poly;cpu")
+  add_test(NAME poly_tiny_qwen_prefill_phase1 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_phase1_e2e_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf)
+  set_tests_properties(poly_tiny_qwen_prefill_phase1 PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe")
+  add_test(NAME poly_tiny_qwen_prefill_phase2 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_phase2_e2e_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
+  set_tests_properties(poly_tiny_qwen_prefill_phase2 PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe;tiny_lfm")
   add_test(NAME poly_tiny_qwen_prefill_ttft COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_ttft_e2e_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf

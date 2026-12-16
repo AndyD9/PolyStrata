@@ -1912,6 +1912,201 @@ int main(){
         }
     }
 
+    // Layer-local bounded dense FP16 DqCache (STRATA_METAL_DQ_CACHE=1): HIT skips poly_dq, pause/resume/begin_layer
+    // WAR reuse across layers, and invalid env fail-fast.
+    if (p::metal_detail::mm_rows(256)) {
+        struct EnvRestore {
+            const char* name;
+            std::string prev;
+            bool had;
+            explicit EnvRestore(const char* n) : name(n), had(std::getenv(n) != nullptr) {
+                if (had) prev = std::getenv(n);
+            }
+            ~EnvRestore() {
+                if (had) setenv(name, prev.c_str(), 1);
+                else unsetenv(name);
+            }
+        } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB"), r_i8("STRATA_METAL_DQ_CACHE_I8");
+
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(true);
+
+        // Fail-fast on invalid env values
+        setenv("STRATA_METAL_DQ_CACHE", "maybe", 1);
+        bool threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE did not throw\n"); ++bad; }
+        setenv("STRATA_METAL_DQ_CACHE", "1", 1);
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "-4", 1);
+        threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_MIB did not throw\n"); ++bad; }
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        setenv("STRATA_METAL_DQ_CACHE_I8", "maybe", 1);
+        threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_I8 did not throw\n"); ++bad; }
+        unsetenv("STRATA_METAL_DQ_CACHE_I8");
+
+        setenv("STRATA_METAL_DQ_CACHE", "1", 1);
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        p::dq_cache_validate_env();
+
+        const int cni = 256, cno = 512, crows = 128;
+        auto cw1f = values(size_t(cno) * cni, 0.4f);
+        auto cw2f = values(size_t(cno) * cni, 0.6f);
+        auto cx1 = values(size_t(crows) * cni, 0.5f);
+        auto cx2 = values(size_t(crows) * cni, 0.8f);
+        std::vector<float> cimp(cni, 1.0f);
+        const size_t cwb = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, cni, cno);
+        std::vector<uint8_t> cp1(cwb), cp2(cwb);
+        ggml_quantize_init(GGML_TYPE_Q8_0);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, cw1f.data(), cp1.data(), 0, cno, cni, cimp.data());
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, cw2f.data(), cp2.data(), 0, cno, cni, cimp.data());
+        Buffer dw1(cwb), dw2(cwb), dx1(cx1), dx2(cx2);
+        dw1.put(cp1.data(), cwb);
+        dw2.put(cp2.data(), cwb);
+        Buffer qx1(p::Mmq::q8_bytes(crows, cni)), qx2(p::Mmq::q8_bytes(crows, cni));
+        p::Mmq::quantize(dx1.as(), nullptr, qx1.ptr, GGML_TYPE_Q8_0, cni, cni, crows, stream);
+        p::Mmq::quantize(dx2.as(), nullptr, qx2.ptr, GGML_TYPE_Q8_0, cni, cni, crows, stream);
+
+        p::Mmq mmq;
+        Buffer ref1(size_t(crows) * cno * 4), ref2(size_t(crows) * cno * 4), ref3(size_t(crows) * cno * 4);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, ref1.as(), cno, stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, ref2.as(), cno, stream);
+        mmq.mul(dw2.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, ref3.as(), cno, stream);
+        ck(g::stream_synchronize(stream));
+
+        // Verify --no-metal-optimize skips DqCache arena allocation completely
+        g::metal::set_optimize(false);
+        p::dq_cache_begin_layer(stream);
+        auto st_noopt = p::metal_detail::dq_cache_stats();
+        if (st_noopt.active || st_noopt.arena_bytes != 0) {
+            std::printf("FAIL: dq_cache allocated under optimize=false active=%d arena_bytes=%zu\n",
+                        int(st_noopt.active), st_noopt.arena_bytes);
+            ++bad;
+        }
+        g::metal::set_optimize(true);
+
+        p::metal_detail::dq_cache_reset_stats();
+        p::dq_cache_begin_layer(stream);
+        Buffer y1(size_t(crows) * cno * 4), y2(size_t(crows) * cno * 4), y_pause(size_t(crows) * cno * 4);
+        Buffer y_resume(size_t(crows) * cno * 4), y_next_layer(size_t(crows) * cno * 4);
+        Buffer y_other_stream(size_t(crows) * cno * 4);
+
+        // Layer 0 pack 0 (MISS) + pack 1 (HIT)
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y1.as(), cno, stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, y2.as(), cno, stream);
+        auto st1 = p::metal_detail::dq_cache_stats();
+        if (!st1.i8_enabled) {
+            std::printf("FAIL: dq_cache INT8 format support defaults off\n");
+            ++bad;
+        }
+        if (st1.misses != 1 || st1.hits != 1) {
+            std::printf("FAIL: dq_cache expected misses=1 hits=1, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st1.misses, (unsigned long long) st1.hits);
+            ++bad;
+        }
+        // Cross-stream isolation: a different stream must NOT hit/steal/pause/free the owner's active cache.
+        {
+            g::Stream stream2 = nullptr;
+            ck(g::stream_create(&stream2));
+            p::dq_cache_begin_layer(stream2);
+            p::dq_cache_pause(stream2);
+            p::dq_cache_free(stream2);
+            mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows,
+                    y_other_stream.as(), cno, stream2);
+            ck(g::stream_synchronize(stream2));
+            ck(g::stream_destroy(stream2));
+            auto st_other = p::metal_detail::dq_cache_stats();
+            if (st_other.misses != 1 || st_other.hits != 1 || !st_other.active || st_other.arena_bytes == 0) {
+                std::printf("FAIL: dq_cache cross-stream isolation broken misses=%llu hits=%llu active=%d arena=%zu\n",
+                            (unsigned long long) st_other.misses, (unsigned long long) st_other.hits,
+                            int(st_other.active), st_other.arena_bytes);
+                ++bad;
+            }
+        }
+        // Pause (Phase B MoE): must not hit or miss
+        p::dq_cache_pause(stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y_pause.as(), cno, stream);
+        auto st2 = p::metal_detail::dq_cache_stats();
+        if (st2.misses != 1 || st2.hits != 1 || st2.active) {
+            std::printf("FAIL: dq_cache pause mismatch misses=%llu hits=%llu active=%d\n",
+                        (unsigned long long) st2.misses, (unsigned long long) st2.hits, int(st2.active));
+            ++bad;
+        }
+        // Resume: must HIT existing entry
+        p::dq_cache_resume(stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, y_resume.as(), cno, stream);
+        auto st3 = p::metal_detail::dq_cache_stats();
+        if (st3.misses != 1 || st3.hits != 2) {
+            std::printf("FAIL: dq_cache resume expected misses=1 hits=2, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st3.misses, (unsigned long long) st3.hits);
+            ++bad;
+        }
+        // Layer 1 (cursor resets to 0 on same arena without stream sync -> WAR hazard on arena[0..])
+        p::dq_cache_begin_layer(stream);
+        mmq.mul(dw2.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y_next_layer.as(), cno, stream);
+        auto st4 = p::metal_detail::dq_cache_stats();
+        if (st4.misses != 2 || st4.hits != 2) {
+            std::printf("FAIL: dq_cache layer1 expected misses=2 hits=2, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st4.misses, (unsigned long long) st4.hits);
+            ++bad;
+        }
+        ck(g::stream_synchronize(stream));
+        bad += compare(y1.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache layer0 miss", 1e-5f);
+        bad += compare(y2.read(size_t(crows) * cno), ref2.read(size_t(crows) * cno), "dq_cache layer0 hit", 1e-5f);
+        bad += compare(y_other_stream.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache other stream", 1e-5f);
+        bad += compare(y_pause.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache paused", 1e-5f);
+        bad += compare(y_resume.read(size_t(crows) * cno), ref2.read(size_t(crows) * cno), "dq_cache resumed hit", 1e-5f);
+        bad += compare(y_next_layer.read(size_t(crows) * cno), ref3.read(size_t(crows) * cno), "dq_cache layer1 reuse", 1e-5f);
+
+        p::dq_cache_end_read(stream);
+        p::dq_cache_free(stream);
+        auto st5 = p::metal_detail::dq_cache_stats();
+        if (st5.active || st5.arena_bytes != 0) {
+            std::printf("FAIL: dq_cache_free left active=%d arena_bytes=%zu\n", int(st5.active), st5.arena_bytes);
+            ++bad;
+        }
+        setenv("STRATA_METAL_DQ_CACHE_I8", "0", 1);
+        p::dq_cache_begin_layer(stream);
+        if (p::metal_detail::dq_cache_stats().i8_enabled) {
+            std::printf("FAIL: dq_cache ignored INT8 format opt-out\n");
+            ++bad;
+        }
+        p::dq_cache_end_read(stream);
+        p::dq_cache_free(stream);
+        // Check power-of-two growth without forcing a full 64 MiB allocation on small Macs.
+        const size_t mib = size_t(1) << 20;
+        const size_t cap = p::metal_detail::dq_store_cap_bytes();
+        const size_t retired = p::metal_detail::dq_store_retired_bytes();
+        if (!cap || (cap & (cap - 1)) || cap < mib || cap > 64 * mib || retired >= cap ||
+            p::metal_detail::dq_store_ensure(64 * mib + 1) != nullptr ||
+            (cap < 8 * mib && (!p::metal_detail::dq_store_ensure(cap + 1) ||
+                              p::metal_detail::dq_store_cap_bytes() != 2 * cap ||
+                              p::metal_detail::dq_store_retired_bytes() != retired + cap))) {
+            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu\n", cap, retired);
+            ++bad;
+        }
+        // Verify 8-12 GB Mac tier defaults LayerDqCache arena to 64 MiB (instead of 96/128 MiB)
+        {
+            unsetenv("STRATA_METAL_DQ_CACHE_MIB");
+            auto fake_8gb = p::metal_detail::hw_topo();
+            fake_8gb.host_ram_bytes = uint64_t(8) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&fake_8gb);
+            p::dq_cache_begin_layer(stream);
+            auto st_8gb = p::metal_detail::dq_cache_stats();
+            if (!st_8gb.active || st_8gb.arena_bytes != (size_t(64) << 20)) {
+                std::printf("FAIL: 8GB dq_cache default expected 64 MiB, got active=%d arena_bytes=%zu\n",
+                            int(st_8gb.active), st_8gb.arena_bytes);
+                ++bad;
+            }
+            p::dq_cache_end_read(stream);
+            p::dq_cache_free(stream);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+    }
+
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

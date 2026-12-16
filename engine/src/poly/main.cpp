@@ -3455,7 +3455,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3465,7 +3465,7 @@ int serve(Session& ss) {
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
-                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0);
+                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -5873,6 +5873,10 @@ void usage() {
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
                  "                         than a layer's experts take); with less, more of them are copied after the\n"
                  "                         layer has routed\n"
+                 "  --stage-fit            fit cold trunk experts in the Metal balanced staging buffer. A positive\n"
+                 "                         --stage-mib overrides this. Use --no-stage-fit to disable it.\n"
+                 "  --moe-agg              group prompt batches by expert on Metal. Use --no-moe-agg to disable it.\n"
+                 "                         Both default on with Metal optimization and autotuning.\n"
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
@@ -6717,8 +6721,15 @@ int main(int argc, char** argv) {
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
+        else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
+        else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }
+        else if (a == "--moe-agg") { o.moe_agg = true; o.moe_agg_explicit = true; }
+        else if (a == "--no-moe-agg") { o.moe_agg = false; o.moe_agg_explicit = true; }
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
+        else if (a == "--stage-ring") {
+            o.stage_ring = std::atoi(val()) != 0;
+            o.stage_ring_explicit = true;
+        }
         else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());

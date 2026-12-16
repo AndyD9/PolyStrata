@@ -285,6 +285,10 @@ void set_hw_topo_override_for_test(const MetalHwTopo* topo) {
     }
 }
 
+bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept {
+    return optimize && topo.is_apple10 && metal_autotune_enabled();
+}
+
 void log_metal_hw_topo() {
     const MetalHwTopo& t = hw_topo();
     gpu::DeviceProp prop{};

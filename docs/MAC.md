@@ -661,7 +661,7 @@ prompt batch of 4096 on Macs with at least 64 GiB of RAM keeps its own rules.
   at least 16 cores. Set it to `0` for 64 picks.
 - `STRATA_METAL_PREFILL_FUSE` follows autotune. It sets the defaults for `STRATA_METAL_MM_16X32` on short
   matrix products and `STRATA_METAL_GEMM_AUTO_TILE` on Apple10. `STRATA_METAL_GEMM64` selects Apple10
-  dense tiles when automatic tile selection does not apply. It follows autotune.
+  dense tiles when automatic tile selection does not apply. It follows MoE MPP or MPP verification.
 - `STRATA_METAL_IQ3S_K1` follows autotune for IQ3_S and IQ2_XXS experts. On Apple10, autotune also enables
   `STRATA_METAL_IQ3_MMA` and `STRATA_METAL_Q8_KS4` for supported IQ3 and Q8_0 products.
 - On Apple10, `STRATA_METAL_MULR16=1` uses 16 rows for selected large Q8_0 and Q6_K matrices. This is the
@@ -671,3 +671,36 @@ prompt batch of 4096 on Macs with at least 64 GiB of RAM keeps its own rules.
 - `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
   and the buffers fit. This option is off by default.
 - For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.
+
+### Long prompts on Metal
+
+With `--metal-optimize` and autotuning on, the engine can reuse weights across prompt batches.
+You can turn each feature off separately.
+
+- In balanced memory mode, `--stage-fit` sizes the staging buffer for uncached experts in the main
+  model. A larger draft layer does not increase the target. Use `--no-stage-fit` or
+  `STRATA_METAL_STAGE_FIT=0` to disable it. A positive `--stage-mib` overrides automatic sizing.
+- `--moe-agg` groups tokens from several batches by expert. Use `--no-moe-agg` or
+  `STRATA_METAL_MOE_AGG=0` to disable it. The two environment switches for these options take
+  priority over the matching flags. The staging ring overlaps copying and computation with
+  Metal optimization on. Use `--stage-ring 0` or `STRATA_METAL_STAGE_RING=0` to disable it.
+- `STRATA_METAL_MOE_AGG_WINDOW` defaults to 8192 tokens. Set it to `auto` for 16384 tokens on
+  Macs with at least 64 GiB of RAM and 8192 elsewhere. Fixed sizes run from 4096 to 32768 in
+  steps of 1024. `STRATA_METAL_MOE_DQ_MIN_ROWS` sets the minimum rows per expert for separate
+  dequantization. Positive values below 128 count as 128. Zero turns it off. With the setting
+  unset, the engine can time both paths when all experts are cached.
+- `STRATA_METAL_DQ_CACHE=0` disables the per-layer cache of dequantized weights.
+  `STRATA_METAL_DQ_CACHE_MIB` sets its size from 0 to 4096 MiB. The default is 64 MiB with up to
+  12 GiB of RAM, 96 MiB with up to 24 GiB and 128 MiB above that. `STRATA_METAL_DQ_CACHE_I8`
+  defaults to `1` and allows INT8 cache entries. It does not enable INT8 computation.
+- On Apple10, the engine checks the Metal 4 tensor layout before using Metal Performance
+  Primitives (MPP) for supported models with all experts cached. `STRATA_METAL_MOE_MPP=0`
+  disables this path.
+  For comparisons, `STRATA_METAL_MOE_MPP_TG=0` selects the earlier kernels and
+  `STRATA_METAL_MOE_MPP_COMBINE=0` separates the final sum. `STRATA_METAL_MPP_VERIFY=1`
+  also enables MPP for supported verification and dense products. `STRATA_METAL_MPP_MOE_MIN`
+  sets the minimum verification rows from 4 to 64, with a default of 8.
+- On Macs with SME2, `STRATA_METAL_SME_LONG=1` lets CPU and GPU experts run together for
+  long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
+  limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
+  the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
