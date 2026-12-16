@@ -5026,6 +5026,14 @@ int64_t Engine::vram_free_mib() const {
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
 
+int64_t Engine::vram_used_mib() const {
+#if defined(STRATA_GPU_METAL)
+    return (int64_t) (metal_current_allocated_bytes() >> 20);
+#else
+    return 0;
+#endif
+}
+
 // Experts go to VRAM by use per byte when there are counts, the profile's and this run's, and otherwise the same
 // number from every layer.
 //
