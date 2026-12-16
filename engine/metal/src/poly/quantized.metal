@@ -1884,11 +1884,8 @@ K1_TYPES(MULK9)
 K1_TYPES(MULK1_GUSITU)
 #define DEQSPLIT(name,QK) typedef SplitDeq<block_##name,dequantize_##name<float4x4>> split_##name; MULR2(name,QK,split_##name)
 MV_TYPES_DEQ_SPLIT(DEQSPLIT)
-// High-occupancy 4-SIMD-group (128 threads/TG) Q8_0 matvec with float4 FMA for small n_out (< 512) and large n_in (>= 2048).
-static inline float4 load_q8_float4(device const ushort* wq) {
-    const char2 c0=as_type<char2>(wq[0]), c1=as_type<char2>(wq[1]);
-    return float4(float(c0.x),float(c0.y),float(c1.x),float(c1.y));
-}
+// High-occupancy 4-SIMD-group (128 threads/TG) Q8_0 matvec with vectorized packed_ushort4/packed_uint4 exact int8xint8 math
+// for small n_out (< 512..1024) and large n_in (>= 2048).
 kernel void poly_mul_q8_0_k4(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float partial[4];
@@ -4152,6 +4149,7 @@ template [[host_name("poly_mulr2_q4_K_fast_r8_4")]] kernel decltype(poly_mulr2_q
 template [[host_name("poly_mul_q8_0_fast1")]]      kernel decltype(poly_mul_q8_0_fast_t<1, 1>)        poly_mul_q8_0_fast_t<1, 1>;
 template [[host_name("poly_mul_q8_0_fast2")]]      kernel decltype(poly_mul_q8_0_fast_t<1, 2>)        poly_mul_q8_0_fast_t<1, 2>;
 template [[host_name("poly_mul_q8_0_fast")]]       kernel decltype(poly_mul_q8_0_fast_t<2, 2>)        poly_mul_q8_0_fast_t<2, 2>;
+template [[host_name("poly_mul_q8_0_fast4_2")]]    kernel decltype(poly_mul_q8_0_fast_t<4, 2>)        poly_mul_q8_0_fast_t<4, 2>;
 template [[host_name("poly_mul_q8_0_fast4")]]      kernel decltype(poly_mul_q8_0_fast_t<4, 4>)        poly_mul_q8_0_fast_t<4, 4>;
 template [[host_name("poly_mulr2_q8_0_fast_r2")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 4, 2>)   poly_mulr2_q8_0_fast_t<2, 4, 2>;
 template [[host_name("poly_mulr2_q8_0_fast_r3")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 3>)   poly_mulr2_q8_0_fast_t<2, 2, 3>;
