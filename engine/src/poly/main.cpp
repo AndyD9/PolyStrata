@@ -6769,7 +6769,7 @@ int main(int argc, char** argv) {
             draw_temp_scale = x;
         }
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
+        else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); o.prompt_batch_explicit = true; }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
         else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }

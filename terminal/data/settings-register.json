@@ -22552,12 +22552,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 8380,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/metal/src/poly/quantized.cpp",
      "line": 792,
      "backend": "metal",
@@ -22573,7 +22567,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:677"
+    "docs/MAC.md:678"
    ],
    "first_commit": "8facef7e16",
    "first_date": "2026-12-11",
@@ -22860,7 +22854,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (off by default, =1 enables).",
+   "note": "Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (default ON on Apple10 when STRATA_METAL_AUTOTUNE is enabled, off otherwise; =0 disables, =1 forces).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22893,7 +22887,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal UMA zero-blit DFlash2 draft/verify handoff skipping explicit host-device copies (off by default, =1 enables).",
+   "note": "Metal UMA zero-blit DFlash2 draft/verify handoff skipping explicit host-device copies (default ON on Apple Silicon when STRATA_METAL_AUTOTUNE is enabled; =0 disables, =1 forces).",
    "retire_after": "",
    "retired_in": ""
   },

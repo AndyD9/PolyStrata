@@ -178,9 +178,10 @@ What `--mode linger` picks:
 
 Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
 time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
-`--window 2` otherwise. From 32 GB it maps the PLE table
-(`--ple-mmap`) and passes `--prompt-batch 1024`. On Apple10 with at least 64 GiB, the engine raises this
-to 4096 when Metal optimization is on, the context holds at least 4096 tokens and the small-RAM cap is inactive.
+`--window 2` otherwise. From 32 GB it maps the PLE table (`--ple-mmap`) and omits `--prompt-batch` unless you
+pass one. With `--prompt-batch` omitted, `STRATA_METAL_AUTOTUNE` on, Metal optimization on, at least 4096
+tokens of context and the small-RAM cap inactive, Apple10 Macs with at least 64 GiB raise the default 1024 to
+4096 (passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keeps 1024).
 The tiers of 24 GB and more were sized from the memory rules and await measurements on those Macs.
 
 The launcher uses `terminal/data/draft_vocab.bin` when available. Use `--no-draft-vocab` or set
@@ -189,8 +190,9 @@ The launcher leaves staging and expert aggregation to the engine unless you pass
 `--no-stage-fit`, `--moe-agg` or `--no-moe-agg`. To fix the buffer size, use `--stage-mib N` with a
 positive number of MiB. The launcher rejects combining it with `--stage-fit`.
 
-Only on Apple M5 Ultra, the launcher supplies these values for unset variables. It preserves explicit values,
-including zero. The thresholds leave both dense and MoE INT8 computation off by default.
+Only on Apple M5 Ultra (when `STRATA_METAL_AUTOTUNE` is not disabled), the launcher supplies these values for
+unset variables. It preserves explicit values, including zero. The thresholds leave both dense and MoE INT8
+computation off by default.
 
 - `STRATA_METAL_DENSE_I8_MIN_N=256` and `STRATA_METAL_DENSE_I8_MIN_K=512`
 - `STRATA_POLY_MTP_WINDOW=4` and `STRATA_METAL_MOE_DQ_MIN_ROWS=640`
@@ -667,8 +669,9 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
 
 At startup, the engine reports the GPU family, core count and memory. It uses the core count to choose
 how much work to give each group of GPU threads. `STRATA_METAL_AUTOTUNE` defaults to `1`. Set it to `0`
-to turn off automatic feature selection. Individual settings take priority. The existing Apple10
-prompt batch of 4096 on Macs with at least 64 GiB of RAM keeps its own rules.
+to turn off automatic feature selection. Individual settings take priority. Automatic `prompt_batch=4096`
+on Apple10 Macs with at least 64 GiB of RAM also follows `STRATA_METAL_AUTOTUNE` when `--prompt-batch` is
+omitted; passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keeps `1024`.
 
 - `STRATA_METAL_SERVE_WARMUP` follows autotune. Set it to `0` to skip the one-token graph warmup before serving.
 - With `--metal-optimize` and autotune, `STRATA_METAL_ZERO_COPY_RES` lets the GPU work directly on pinned

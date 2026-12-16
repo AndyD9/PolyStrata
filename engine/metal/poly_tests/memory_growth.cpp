@@ -8,6 +8,7 @@
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../src/poly/bell_compat.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
@@ -41,6 +42,7 @@ public:
     uint64_t mock_now_ms = 100000;
     mutable unsigned vm_stats_calls = 0;
     std::function<void(size_t)> on_resize;
+    std::function<void(int)> on_layer_head;
     bool fail_rebind = false;
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
@@ -49,6 +51,7 @@ public:
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
     std::vector<uint8_t> dummy_exp_backing;
+    std::vector<float> warmup_tok_table_;
 
     explicit MemoryEngine(bool balanced = true, bool whole = false) {
         opt_.metal_balanced = balanced;
@@ -391,6 +394,74 @@ public:
         exp_ = static_cast<uint8_t*>(dmalloc(256, "test frozen expert allocation"));
         metal_cache_bytes_ = 256; freeze_experts_ = true;
     }
+    void warmup_kv_oom_fixture() {
+        opt_.graphs = true;
+        opt_.dump = false;
+        opt_.max_context = 12288;
+        pos_ = 0;
+        n_vocab_ = 16;
+        rows_ = 1;
+        kv_rows_ = 0;
+        kv_reach_ = 0;
+        bufs_[0].capacity = 0;
+        attach_mock_exp(size_t(1024) << 20);
+        host = 0;
+        recorded_ = true;
+        stats_.tokens = 77;
+        use_ = {3, 5};
+        recent_ = {1.25f, 2.5f};
+        picks_ = true;
+        picks_has_logits_ = true;
+        eval_picks_ = true;
+        eval_picks_keep_logits_ = true;
+    }
+    void warmup_picks_throw_fixture() {
+        opt_.graphs = true;
+        opt_.dump = false;
+        opt_.max_context = 12288;
+        opt_.window = 1;
+        opt_.gpu_experts = false;
+        pos_ = 0;
+        n_embd_ = 64;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        rows_ = 1;
+        layers_.resize(1);
+        layers_[0].moe = false;
+        layers_[0].fixed = false;
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(n_embd_) * sizeof(float);
+        warmup_tok_table_.assign(size_t(n_vocab_) * size_t(n_embd_), 0.1f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(warmup_tok_table_.data());
+        r_ = static_cast<float*>(dmalloc(size_t(n_embd_) * sizeof(float), "warmup r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(n_embd_) * sizeof(float), "warmup xn"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(n_embd_) * sizeof(float), "warmup h_r"));
+        at_ = static_cast<long long*>(dmalloc(2 * sizeof(long long), "warmup at"));
+        h_at_ = static_cast<long long*>(hmalloc(2 * sizeof(long long), "warmup h_at"));
+        logits_ = static_cast<float*>(dmalloc(size_t(n_vocab_) * sizeof(float), "warmup logits"));
+        h_logits_ = static_cast<float*>(hmalloc(size_t(n_vocab_) * sizeof(float), "warmup h_logits"));
+        d_picks_ = static_cast<strata::poly::Likeliest*>(dmalloc(sizeof(strata::poly::Likeliest), "warmup d_picks"));
+        h_picks_ = static_cast<strata::poly::Likeliest*>(hmalloc(sizeof(strata::poly::Likeliest), "warmup h_picks"));
+        float* head_w = static_cast<float*>(dmalloc(size_t(n_vocab_) * size_t(n_embd_) * sizeof(float), "warmup head"));
+        std::memset(g::host_view(head_w), 0, size_t(n_vocab_) * size_t(n_embd_) * sizeof(float));
+        output_ = {head_w, 0u, n_embd_, n_vocab_, 1.0f};
+        freeze_experts_ = false;
+        recorded_ = true;
+        stats_.tokens = 99;
+        use_ = {11, 13};
+        recent_ = {0.5f, 3.5f};
+    }
+    bool test_freeze_experts() const { return freeze_experts_; }
+    bool test_recorded() const { return recorded_; }
+    bool test_picks() const { return picks_; }
+    bool test_picks_has_logits() const { return picks_has_logits_; }
+    bool test_eval_picks() const { return eval_picks_; }
+    bool test_eval_picks_keep_logits() const { return eval_picks_keep_logits_; }
+    const std::vector<int64_t>& test_use() const { return use_; }
+    const std::vector<float>& test_recent() const { return recent_; }
+    static bool test_metal_gpu_embed_enabled() noexcept { return metal_gpu_embed_enabled(); }
     void set_cache_bias(float b) { opt_.cache_bias = b; }
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
@@ -448,7 +519,9 @@ protected:
     int widest() const override { return 1; }
     int streams() const override { return 1; }
     bool bells() const override { return true; }
-    void layer_head(Layer&, int, int) override {}
+    void layer_head(Layer&, int il, int) override {
+        if (on_layer_head) on_layer_head(il);
+    }
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
     void route(int, const float*, int32_t, int*, float*, float*) const override {}
@@ -4976,6 +5049,153 @@ int main() {
             setenv("STRATA_METAL_BELL_FORCE", "1", 1);
             require(bg.test_bell_on(2),
                     "Wave1 P0-1: STRATA_METAL_BELL_FORCE=1 must override defensive bell_on guard");
+        }
+        {
+            // Metal serve warmup OOM/exception recovery and WarmupGuard XGrammar flag cleanup.
+            struct EnvSave {
+                std::string k, v;
+                bool had = false;
+                explicit EnvSave(const char* name) : k(name) {
+                    if (const char* cur = std::getenv(name)) { had = true; v = cur; }
+                }
+                ~EnvSave() {
+                    if (had) setenv(k.c_str(), v.c_str(), 1);
+                    else unsetenv(k.c_str());
+                }
+            };
+            struct TopoAutotuneGuard {
+                ~TopoAutotuneGuard() {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                }
+            } topo_guard;
+
+            EnvSave g_warmup("STRATA_METAL_SERVE_WARMUP");
+            unsetenv("STRATA_METAL_SERVE_WARMUP");
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+            // Subcase 1: real metal_cover(1) throws KvFull under tight balanced memory while freeze_experts_ == true.
+            {
+                MemoryEngine we(true, false);
+                we.warmup_kv_oom_fixture();
+                we.warmup_serve_graphs(); // must NOT throw
+                require(we.resizes == 0,
+                        "warmup_serve_graphs: expected frozen-experts KvFull path without expert cache resize");
+                require(!we.test_freeze_experts(), "warmup_serve_graphs: freeze_experts_ not restored on KvFull");
+                require(we.test_recorded(), "warmup_serve_graphs: recorded_ not restored on KvFull");
+                require(!we.test_picks() && !we.test_picks_has_logits() &&
+                            !we.test_eval_picks() && !we.test_eval_picks_keep_logits(),
+                        "warmup_serve_graphs: picks/eval_picks flags not cleared on KvFull");
+                require(we.stats().tokens == 77, "warmup_serve_graphs: stats_ not restored on KvFull");
+                require(we.test_use() == (std::vector<int64_t>{3, 5}),
+                        "warmup_serve_graphs: use_ not restored on KvFull");
+                require(we.test_recent() == (std::vector<float>{1.25f, 2.5f}),
+                        "warmup_serve_graphs: recent_ not restored on KvFull");
+                require(we.pos() == 0, "warmup_serve_graphs: pos_ not reset to 0 on KvFull");
+            }
+
+            // Subcase 2: d_picks_ active with eval_picks(true) -> call 1 sets picks_has_logits_, call 2 throws
+            // while eval_picks_keep_logits_ is re-armed; WarmupGuard must clear all four picks flags and restore state.
+            {
+                MemoryEngine we2(true, false);
+                we2.warmup_picks_throw_fixture();
+                we2.eval_picks(/*keep_logits=*/true);
+                int head_calls = 0;
+                bool saw_picks_with_logits = false;
+                we2.on_layer_head = [&](int) {
+                    ++head_calls;
+                    if (head_calls == 2) {
+                        saw_picks_with_logits = we2.test_picks() && we2.test_picks_has_logits();
+                        we2.eval_picks(/*keep_logits=*/true);
+                        throw strata::poly::KvFull("injected warmup picks OOM");
+                    }
+                };
+                we2.warmup_serve_graphs(); // must NOT throw
+                require(head_calls == 2 && saw_picks_with_logits,
+                        "warmup_serve_graphs: expected second d_picks_ eval after picks_has_logits_ was set");
+                require(!we2.test_picks() && !we2.test_picks_has_logits() &&
+                            !we2.test_eval_picks() && !we2.test_eval_picks_keep_logits(),
+                        "warmup_serve_graphs: picks_has_logits_/eval_picks_keep_logits_ leaked after throw");
+                require(!we2.test_freeze_experts() && we2.test_recorded(),
+                        "warmup_serve_graphs: freeze_experts_/recorded_ not restored after d_picks_ throw");
+                require(we2.stats().tokens == 99 &&
+                            we2.test_use() == (std::vector<int64_t>{11, 13}) &&
+                            we2.test_recent() == (std::vector<float>{0.5f, 3.5f}) &&
+                            we2.pos() == 0,
+                        "warmup_serve_graphs: stats_/use_/recent_/pos_ not restored after d_picks_ throw");
+            }
+
+            // Engine::resolve_metal_prompt_batch() policy matrix.
+            {
+                using strata::poly::Engine;
+                using strata::poly::Options;
+                using strata::poly::metal_detail::MetalHwTopo;
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+                MetalHwTopo a10_64{};
+                a10_64.is_apple10 = true;
+                a10_64.gpu_cores = 40;
+                a10_64.host_ram_bytes = 64 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+                Options opt{};
+                opt.metal_optimize = true;
+                opt.dump = false;
+                opt.prompt_batch = 1024;
+                opt.prompt_batch_explicit = false;
+                opt.max_context = 8192;
+
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 >=64 GiB with autotune=1 must promote 1024 -> 4096");
+
+                Options opt_explicit = opt;
+                opt_explicit.prompt_batch_explicit = true;
+                require(Engine::resolve_metal_prompt_batch(opt_explicit, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: explicit --prompt-batch 1024 must stay 1024");
+
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: autotune=0 must keep 1024");
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+                require(Engine::resolve_metal_prompt_batch(opt, size_t(16) * kGiB) == 1024,
+                        "resolve_metal_prompt_batch: non-SIZE_MAX small_ram_cap must keep 1024");
+
+                Options opt_short = opt;
+                opt_short.max_context = 2048;
+                require(Engine::resolve_metal_prompt_batch(opt_short, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: max_context < 4096 must keep 1024");
+
+                Options opt_no_opt = opt;
+                opt_no_opt.metal_optimize = false;
+                require(Engine::resolve_metal_prompt_batch(opt_no_opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: !metal_optimize must keep 1024");
+
+                MetalHwTopo a10_48 = a10_64;
+                a10_48.host_ram_bytes = 48 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_48);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: Apple10 48 GiB must keep 1024");
+
+                MetalHwTopo a9_128 = a10_64;
+                a9_128.is_apple10 = false;
+                a9_128.host_ram_bytes = 128 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: Apple9 128 GiB must keep 1024");
+
+                // Dynamic hw_topo tracking: Engine::metal_gpu_embed_enabled() must not latch is_apple10.
+                const char* gpu_embed_env = std::getenv("STRATA_METAL_GPU_EMBED");
+                if (!gpu_embed_env || !*gpu_embed_env) {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
+                    require(MemoryEngine::test_metal_gpu_embed_enabled(),
+                            "metal_gpu_embed_enabled: expected true under Apple10 hw_topo override");
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
+                    require(!MemoryEngine::test_metal_gpu_embed_enabled(),
+                            "metal_gpu_embed_enabled: expected false under Apple9 hw_topo override");
+                }
+            }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

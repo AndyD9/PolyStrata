@@ -132,6 +132,7 @@ struct Options {
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
     // that the expert cache, and so decoding, does without.
     int prompt_batch = 1024;      ///< prompt tokens one eval() takes; the scratch is about 1.4 MiB of VRAM a token
+    bool prompt_batch_explicit = false; ///< true when --prompt-batch was explicitly passed on the CLI
     int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
                                   ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
                                   ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
@@ -410,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 34;
+constexpr uint32_t kPolyEngineAbiRev = 35;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -790,6 +791,8 @@ public:
 #if defined(STRATA_GPU_METAL)
     /// Prime one-token serve graphs before accepting requests.
     void warmup_serve_graphs();
+    /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
+    static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)

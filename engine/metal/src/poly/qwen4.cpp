@@ -1,5 +1,6 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "repack.hpp"
 
@@ -65,14 +66,6 @@ const std::string& qwen4_source() {
     return src;
 }
 
-bool qsa_is_apple10() {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
-}
-
 const std::string& qsa_mpp_source() {
     static const std::string src = []() -> std::string {
         try {
@@ -131,7 +124,7 @@ QsaMppStore& qsa_mpp_store() {
 bool qsa_mpp_enabled() {
     const char* v = std::getenv("STRATA_METAL_QSA_MPP");
     if (v && *v) return std::string_view(v) != "0";
-    return qsa_is_apple10();
+    return metal_detail::hw_topo().is_apple10;
 }
 
 void prewarm_qsa_mpp_impl() {
@@ -1153,12 +1146,12 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, w_b + row_b * 3ULL,
                                     3ULL * uint64_t(rows) * uint64_t(n_embd)});
     }
-    static const bool m5_decode = [] {
+    static const int m5_decode_env = [] {
         const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
     }();
+    const bool m5_decode = m5_decode_env >= 0 ? (m5_decode_env != 0) : metal_detail::hw_topo().is_apple10;
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t sizes[3] = {w_b, row_b, row_b};
     const char* kname = (m5_decode && gpu::metal::optimize() && (n_embd & 3) == 0)
@@ -1395,39 +1388,31 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 
 }  // namespace
 
-static bool q4_is_apple10() noexcept {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
-}
-
 bool q4_metal_gr_fused_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return q4_is_apple10();
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_PARALLEL_WAVES");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return q4_is_apple10();
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_fused_epilogue_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return q4_is_apple10();
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {

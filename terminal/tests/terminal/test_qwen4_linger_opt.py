@@ -1014,7 +1014,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     else:
                         self.assertIn("--ple-mmap", args)
                         self.assertNotIn("--ple-direct", args)
-                        self.assertEqual(P.flag_value(args, "--prompt-batch"), "1024")
+                        self.assertNotIn("--prompt-batch", args)
                         self.assertNotIn("--defer-rank", args)
                         self.assertNotIn("--window", args)
                     if tier["kv"] == "basinkv":
@@ -1056,6 +1056,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(a_ovr, "--prompt-batch"), "512")
             self.assertEqual(P.flag_value(a_ovr, "--window"), "4")
             self.assertEqual(cfg_ovr["reasoning_budget_tokens"], 2048)
+            cfg_pb1024 = dry_run(128, "--mode", "linger", "--prompt-batch", "1024")
+            self.assertEqual(P.flag_value(cfg_pb1024["args"], "--prompt-batch"), "1024")
 
             # --no-swap-adaptive cleanly disables --swap-adaptive on <= 24 GB Macs, and multi/single leave it off
             cfg_no_sa = dry_run(16, "--mode", "linger", "--no-swap-adaptive")
@@ -1088,12 +1090,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(cm.exception.returncode, 2)
                     self.assertIn("--stage-mib", cm.exception.stderr)
 
-            # The 1024 argument lets the engine promote eligible Apple10 Macs to 4096.
+            # Omitting --prompt-batch on >= 32 GB lets strata-poly's hw_topo + STRATA_METAL_AUTOTUNE
+            # choose 1024 (or 4096 on >= 64 GiB Apple10), while explicit --prompt-batch passes through verbatim.
             ultra = {"STRATA_METAL_DENSE_I8_MIN_N": "256", "STRATA_METAL_DENSE_I8_MIN_K": "512",
                      "STRATA_POLY_MTP_WINDOW": "4", "STRATA_METAL_MOE_DQ_MIN_ROWS": "640"}
             for chip in ("Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M6 Ultra"):
                 out, cfg = dry_run_full(64, POLYSTRATA_TEST_CHIP=chip)
-                self.assertEqual(P.flag_value(cfg["args"], "--prompt-batch"), "1024", chip)
+                self.assertNotIn("--prompt-batch", cfg["args"], chip)
                 self.assertNotIn("STRATA_METAL_DENSE_I8=", out)
                 self.assertNotIn("STRATA_METAL_MOE_I8=", out)
                 for key, value in ultra.items():
@@ -1107,6 +1110,28 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg["args"], "--prompt-batch"), "512")
             for key, value in custom.items():
                 self.assertIn(f"{key}={value}", out)
+            out_1024, cfg_1024 = dry_run_full(128, "--prompt-batch", "1024", POLYSTRATA_TEST_CHIP="Apple M5 Ultra")
+            self.assertEqual(P.flag_value(cfg_1024["args"], "--prompt-batch"), "1024")
+            for off_val in ("0", "off", "OFF", "false", "no"):
+                with self.subTest(autotune_off=off_val):
+                    out_off, cfg_off = dry_run_full(
+                        128, POLYSTRATA_TEST_CHIP="Apple M5 Ultra", STRATA_METAL_AUTOTUNE=off_val
+                    )
+                    self.assertNotIn("--prompt-batch", cfg_off["args"])
+                    self.assertIn(f"STRATA_METAL_AUTOTUNE={off_val}", out_off)
+                    for key in ultra:
+                        self.assertNotIn(f"{key}=", out_off, key)
+            out_off_custom, _ = dry_run_full(
+                128, POLYSTRATA_TEST_CHIP="Apple M5 Ultra", STRATA_METAL_AUTOTUNE="0", **custom
+            )
+            for key, value in custom.items():
+                self.assertIn(f"{key}={value}", out_off_custom)
+            out_diag, _ = dry_run_full(
+                16, "--mode", "linger",
+                STRATA_METAL_SERVE_WARMUP="0", STRATA_METAL_BELL_DIRECT="0",
+            )
+            self.assertIn("STRATA_METAL_SERVE_WARMUP=0", out_diag)
+            self.assertIn("STRATA_METAL_BELL_DIRECT=0", out_diag)
 
             # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
             # and --trace / --trace-events opt-in forwards --trace-events cleanly
