@@ -8161,7 +8161,6 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     const std::string fname = strata::poly::conv_filename(key);
                     const fs::path final_path = tmp / fname;
                     const std::string final_utf8 = final_path.string();
-                    last_written_marks = payload.head.marks;
                     if (sync_heap) {
                         const auto stream_body = [&](auto&& put) -> bool {
                             if (!put(&payload.head, sizeof(payload.head))) return false;
@@ -8183,6 +8182,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                         };
                         auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8,
                                                      payload.body_bytes, {}, nonblocking_io, stream_body);
+                        const uint64_t written_marks = payload.head.marks;
                         payload.release_buffers();
                         out.key = key;
                         out.path_utf8 = final_utf8;
@@ -8191,8 +8191,12 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                             out.enqueued_pins = false;
                             ++sync_heap_dedup_hits;
                         }
-                        if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
-                        else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+                        if (sr.ok) {
+                            if (!sr.dedup_saved) last_written_marks = written_marks;
+                            out.status = strata::poly::DiskConvSpillStatus::ready;
+                        } else if (sr.dedup_inflight) {
+                            out.status = strata::poly::DiskConvSpillStatus::queued;
+                        }
                         return out;
                     }
                     const uint64_t total = strata::poly::kConvFrameBytes + payload.body_bytes;
@@ -8212,6 +8216,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                         return out;
                     }
                     if (pre != Writer::EnqueueResult::queued) return out;
+                    const uint64_t queued_marks = payload.head.marks;
                     Writer::Job job;
                     job.key = {binds, key};
                     job.dir = tmp;
@@ -8224,6 +8229,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     out.key = key;
                     out.path_utf8 = final_utf8;
                     if (er == Writer::EnqueueResult::queued) {
+                        last_written_marks = queued_marks;
                         out.status = strata::poly::DiskConvSpillStatus::queued;
                     } else if (er == Writer::EnqueueResult::dedup_inflight) {
                         out.status = strata::poly::DiskConvSpillStatus::queued;
@@ -8351,6 +8357,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     chat.kept.read(v_tok.data() + 1999, 1);
                     chat.kept.prompt_was(2000);
                     chat.kept.leave();
+                    writer->flush();
                     chat.e.reset();
                     chat.e.eval(v_tok.data(), 1999);
                     chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 1999));
@@ -8370,6 +8377,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     std::vector<int32_t> other = text(1554, 600);
                     chat.ask(other, 0);
                     chat.kept.leave();
+                    writer->flush();
                     chat.e.reset();
                     std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
                     std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
@@ -8397,6 +8405,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     chat.kept.read(big_tok.data() + 2399, 1);
                     chat.kept.prompt_was(2400);
                     chat.kept.leave();
+                    writer->flush();
 
                     // Equal-depth poor duplicate [2399] evicts the 70-mark slot -> 69 missing marks in required_marks!
                     chat.e.reset();
@@ -8415,6 +8424,7 @@ void whi1670_eager_eviction_and_spill_skip_cases() {
                     std::vector<int32_t> other2 = text(1561, 600);
                     chat.ask(other2, 0);
                     chat.kept.leave();
+                    writer->flush();
                     chat.e.reset();
                     std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
                     std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
