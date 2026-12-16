@@ -4620,6 +4620,12 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     Options o = given;
+    // --no-draft disables both embedded MTP and external drafters (--draft-model / --dflash2 / --dmtp)
+    // regardless of flag ordering (#805).
+    if (!o.draft) {
+        o.draft_model.clear();
+        o.dmtp_dir.clear();
+    }
 #if defined(STRATA_GPU_SYCL)
     // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.
     if (name == "qwen4exp" && o.batch > 0)
@@ -5218,7 +5224,7 @@ Engine::PostCacheVramBreakdown Engine::post_cache_vram_breakdown() const {
         // Solo / window CUDA graphs captured after load() (Basalt 096440a1 / #1461):
         // ~48 MiB base for solo pass graphs, +32 MiB when drafting (MTP / DFlash2 / DMTP), +64 MiB for batched steps.
         bd.graphs = size_t(48) << 20;
-        if (draft_ || block_guess_ || !opt_.draft_model.empty() || dmtp_on) bd.draft = size_t(32) << 20;
+        if (draft_ || block_guess_ || (opt_.draft && !opt_.draft_model.empty()) || dmtp_on) bd.draft = size_t(32) << 20;
         if (opt_.batch > 0) bd.batch = size_t(64) << 20;
     }
 #if !defined(STRATA_GPU_METAL)

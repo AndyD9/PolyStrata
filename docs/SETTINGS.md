@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (475)
+## Switches you can turn on (474)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -364,7 +364,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_WARM_PIN_MIB` | number | NVIDIA | [qwen4.md](models/qwen4.md) |
 | `STRATA_POLY_WARM_SWAP_HALF` | number | NVIDIA | [qwen4.md](models/qwen4.md) |
 | `STRATA_POLY_WARM_SWAP_TRADES` | number | NVIDIA | [qwen4.md](models/qwen4.md) |
-| `STRATA_POLY_WIDE_MMA` | on / off | NVIDIA and AMD | - |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POOL_UNCACHED` | on / off | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
@@ -493,7 +492,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (256)
+## Switches that go back to earlier behaviour (257)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -673,6 +672,7 @@ version made it the default.
 | `STRATA_POLY_TREE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_TRIM_STACK` | on / off | NVIDIA | - | - |
 | `STRATA_POLY_WARMUP` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_POLY_WIDE_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_WIDE_MMA_FAST` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_WIN_DIRECT` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_PREFILL_CPU_SHARE_AUTO` | text | NVIDIA and AMD | v0.2.17 | [DETAILS.md](DETAILS.md) |

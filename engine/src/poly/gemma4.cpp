@@ -102,7 +102,7 @@ void Gemma4::load_geometry() {
     clamp_exp_.assign((size_t) n_layer_, INFINITY);
     clamp_shexp_ = clamp_exp_;
 
-    if (other) {
+    if (other && opt_.draft) {
         dg_ = std::move(other);
         load_draft_shape();
         block_ = dg_.get();   // the file its tensors are read from (home())
@@ -162,6 +162,7 @@ void Gemma4::load_draft_shape() {
 
 // Twice, like the model's weights: the first time adds up the arena.
 void Gemma4::load_drafter() {
+    if (!opt_.draft || !dg_) return;
     const Shards& g = *dg_;
     auto up = [&](const std::string& name, int64_t a, int64_t b, Want w) { return upload(g.find(name), name, a, b, w); };
     d_pre_ = up("nextn.pre_projection.weight", 2 * n_embd_, d_embd_, kAnyMat);

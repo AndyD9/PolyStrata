@@ -1561,6 +1561,7 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
 }
 
 void Qwen4::load_block_drafter() {
+    if (!opt_.draft || opt_.window <= 1) return;
     std::string dmtp_dir = opt_.dmtp_dir;
     if (const char* env_dir = std::getenv("STRATA_POLY_DMTP_DIR"); env_dir && *env_dir) dmtp_dir = env_dir;
     if (!dmtp_dir.empty()) {

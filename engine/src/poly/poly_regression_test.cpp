@@ -1062,6 +1062,72 @@ int main() {
         }
         expect(ok, "#448: Gemma 4 loads and evaluates without --draft-model (no segfault)");
     }
+    // 2b. #805: --no-draft (o.draft=false) must override --draft-model / --dflash2 / --dmtp and reserve 0 draft VRAM.
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = false;
+        o.draft_model = gemma_draft_path.string();
+        o.dmtp_dir = (tmp.path / "nonexistent_dmtp_dir").string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = true;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            const auto bd = eng->post_cache_vram_breakdown();
+            const int32_t toks[2] = {1, 2};
+            eng->eval(toks, 2, true);
+            const int32_t pick = most_likely(eng->logits(), eng->n_vocab());
+            ok = !eng->drafts() && bd.draft == 0 && pick >= 0 && pick < eng->n_vocab();
+            if (!ok) {
+                std::fprintf(stderr, "  #805 no-draft+draft-model mismatch: drafts=%d bd.draft=%zu pick=%d\n",
+                             eng->drafts() ? 1 : 0, bd.draft, pick);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 no-draft+draft-model threw: %s\n", e.what());
+        }
+        expect(ok, "#805: --no-draft overrides --draft-model/--dmtp and reserves 0 draft VRAM");
+    }
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = false;
+        o.draft_model = (tmp.path / "nonexistent_drafter.gguf").string();
+        o.dmtp_dir = (tmp.path / "nonexistent_dmtp_dir").string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = false;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            ok = !eng->drafts() && eng->post_cache_vram_breakdown().draft == 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 no-draft+nonexistent drafter threw: %s\n", e.what());
+        }
+        expect(ok, "#805: --no-draft skips opening nonexistent --draft-model / --dmtp paths");
+    }
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = true;
+        o.draft_model = gemma_draft_path.string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = true;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            const auto bd = eng->post_cache_vram_breakdown();
+            ok = eng->drafts() && bd.draft == (size_t(32) << 20);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 draft+graphs threw: %s\n", e.what());
+        }
+        expect(ok, "#805: Gemma 4 with draft=true + graphs=true reserves 32 MiB draft graph headroom");
+    }
 
     // 3. #492 / #439: Inkling 2 Mini default launch (no --batch), --batch 1, --batch 15, invalid --batch 16, and --kv.
     const bool fp8_supported = ink_kv8_ok();

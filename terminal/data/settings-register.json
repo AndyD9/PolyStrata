@@ -44055,13 +44055,13 @@
    "reads": [
     {
      "file": "engine/src/poly/wide_mmvq.cu",
-     "line": 1127,
+     "line": 1128,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -44074,9 +44074,9 @@
    "since": null,
    "last_commit": "ac78267377",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default 0): enable zero-spill 8-block cp.async.ca Q8_0 MMA (ncols=4..8) and wide (ncols>8) exact masked-MMA MMVQ kernels for Q8_0/Q6_K/Q5_K/Q4_K on CUDA SM80+.",
+   "note": "Default ON on CUDA SM80+ (=0 rolls back to stock native_mmvq): zero-spill 8-block cp.async.ca Q8_0 MMA (ncols=4..8), fast K-quant MMA (ncols=3..8), and wide (ncols>8) exact masked-MMA MMVQ kernels for Q8_0/Q6_K/Q5_K/Q4_K.",
    "retire_after": "",
    "retired_in": ""
   },

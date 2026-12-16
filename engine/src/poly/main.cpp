@@ -6867,6 +6867,10 @@ int main(int argc, char** argv) {
                              "with tokens left of --tokens\n");
         return 2;
     }
+    if (!o.draft) {
+        o.draft_model.clear();
+        o.dmtp_dir.clear();
+    }
     if (want_draft_screen) {
 #ifdef _WIN32
         _putenv_s("STRATA_POLY_DRAFT_SCREEN", "1");
