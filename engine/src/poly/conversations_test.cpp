@@ -3870,8 +3870,10 @@ void auto_shared_prefix_cow_disk_seam() {
         // Simulate BasinKV Tier-1 evicting the snapshot after resume()'s initial prune check.
         const uint64_t cid = e.snaps.begin()->first;
         e.evict_after_next_has = true;
-        check(run_req(e, kept, q_partial, 300) == 300 && load_calls == 1 && e.cow_mount_calls == 0,
-              "Test D: candidate selection detects CoW eviction and hydrates from the indexed 300-token mark");
+        const int64_t partial_from = run_req(e, kept, q_partial, 300);
+        check(partial_from == 300, "Test D: partial request resumes from indexed 300-token mark");
+        check(load_calls == 1, "Test D: partial request verifies the disk snapshot exactly once");
+        check(e.cow_mount_calls == 0, "Test D: candidate selection avoids mounting an evicted CoW snapshot");
         check(e.snaps.empty() && cid != 0, "Test D: simulated Tier-1 eviction removed the CoW snapshot");
         check(kept.max_reach(q_partial) == 300,
               "Test D: hydrated entry retains its 300-token partial reach");
