@@ -3881,7 +3881,7 @@ void auto_shared_prefix_cow_disk_seam() {
         check(e.cow_mount_calls == 0, "Test D: candidate selection avoids mounting an evicted CoW snapshot");
         check(e.snaps.empty() && cid != 0, "Test D: simulated Tier-1 eviction removed the CoW snapshot");
         std::vector<int32_t> q_partial_alt = q_partial;
-        q_partial_alt[350] = 99904;
+        q_partial_alt[349] = 99904;
         check(kept.max_reach(q_partial_alt) == 300,
               "Test D: hydrated entry retains its 300-token partial reach");
         check(kept.max_reach(q_full) == 600,
