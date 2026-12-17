@@ -3632,6 +3632,7 @@ void auto_shared_prefix_cow_disk_seam() {
         const int64_t n = static_cast<int64_t>(ids.size());
         const int64_t from = kept.resume(ids);
         if (prefix_pos > 0 && prefix_pos < n) kept.prefix_at(prefix_pos);
+        if (prefix_pos == 300) kept.extra_marks({300});
         check(from >= 0 && from < n && e.at == from, "cow+disk resume leaves engine at from");
         for (int64_t i = from; i < n;) {
             const bool last = (i == n - 1);
@@ -3847,6 +3848,7 @@ void auto_shared_prefix_cow_disk_seam() {
         o.auto_prefix_mib = 16;
         o.auto_prefix_slots = 4;
         o.auto_prefix_min = 256;
+        o.radix_prefix = true;
         o.every = 300;   // places intermediate checkpoint at 300 inside 600-token prefix
         o.load_disk_prefix = make_loader(&load_calls);
 
