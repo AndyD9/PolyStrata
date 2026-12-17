@@ -3871,7 +3871,10 @@ void auto_shared_prefix_cow_disk_seam() {
         const uint64_t cid = e.snaps.begin()->first;
         e.evict_after_next_has = true;
         const int64_t partial_from = run_req(e, kept, q_partial, 300);
-        check(partial_from == 300, "Test D: partial request resumes from indexed 300-token mark");
+        const std::string partial_resume_message =
+            "Test D: partial request resumes from indexed 300-token mark (got " + std::to_string(partial_from) +
+            ", loads " + std::to_string(load_calls) + ", mounts " + std::to_string(e.cow_mount_calls) + ")";
+        check(partial_from == 300, partial_resume_message.c_str());
         check(load_calls == 1, "Test D: partial request verifies the disk snapshot exactly once");
         check(e.cow_mount_calls == 0, "Test D: candidate selection avoids mounting an evicted CoW snapshot");
         check(e.snaps.empty() && cid != 0, "Test D: simulated Tier-1 eviction removed the CoW snapshot");
