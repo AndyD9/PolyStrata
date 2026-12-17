@@ -4350,7 +4350,7 @@ void Engine::shrink_cache(size_t bytes) {
         invalidate_card_moe_graphs();
         if (was_all_cached && !all_cached()) {
             if (mmq_ && !h_stage_[0]) stage_pins();
-            if (!swap_ && cached_ > 0 && opt_.expert_swaps != 0) start_swaps();
+            if (!swap_ && cached_ > 0 && opt_.expert_swaps > 0) start_swaps();
 #if !defined(STRATA_GPU_METAL)
             if (h_bell_ && bell_retain_ && started_all_cached_ && !bell_evict_logged_) {
                 bell_evict_logged_ = true;
@@ -4432,9 +4432,8 @@ void Engine::load_shape() {
     const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
-    const bool keep_embedded_draft =
-        hybrid_df2_enabled() && opt_.batch > 0 && !split_ && ext_block_drafter && batch_mtp_enabled();
-    if (opt_.draft && opt_.window != 1 && (!ext_block_drafter || keep_embedded_draft)) {
+    if (should_load_embedded_draft(opt_.draft, opt_.window, ext_block_drafter, split_, opt_.batch,
+                                   hybrid_df2_enabled(), batch_mtp_enabled())) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
@@ -5883,7 +5882,7 @@ void Engine::stage_pins() {
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
-    if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
+    if (swap_ || cached_ == 0 || opt_.expert_swaps <= 0) return;
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && all_cached()) return;
@@ -8084,7 +8083,7 @@ void Engine::init_warm_swaps() {
     warm_half_ = env_int("STRATA_POLY_WARM_SWAP_HALF", 1, 4096);
     warm_trades_ = env_int("STRATA_POLY_WARM_SWAP_TRADES", 1, kSwapTrades);
     const int mib = env_int("STRATA_POLY_WARM_PIN_MIB", 0, 65536);
-    if (!mib || !opt_.expert_swaps || opt_.ram_experts_mib <= 0 || pool_uncached_ || bounded_pinned_ ||
+    if (!mib || opt_.expert_swaps <= 0 || opt_.ram_experts_mib <= 0 || pool_uncached_ || bounded_pinned_ ||
         split_ || ecard_ || !slot_max_ || all_cached()) return;
     const size_t asked = warm_pin_budget(size_t(mib) << 20, cold_lut_budget(opt_.ram_experts_mib),
                                          pool_bytes_, cold_lut_reserved_);
@@ -16213,7 +16212,7 @@ void Engine::build_mirror() {
     const bool win_skip_ahead = false;
 #endif
     ahead_slots_ = std::min<int>(Ahead::kSlots, (int) (stage_narrow_ / ahead_stride_ / (kAheadGroups + 1)));
-    if ((ahead && ahead[0] == '0') || win_skip_ahead || opt_.batch > 0 || opt_.expert_swaps == 0 || card_far_ ||
+    if ((ahead && ahead[0] == '0') || win_skip_ahead || opt_.batch > 0 || opt_.expert_swaps <= 0 || card_far_ ||
         !up_ || !ahead_dev_ || ahead_slots_ < 4) {
         ahead_slots_ = 0;
         return;

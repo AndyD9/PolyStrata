@@ -1253,6 +1253,16 @@ protected:
     static bool prefill_fast_enabled() noexcept;
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
     static bool hybrid_df2_enabled() noexcept;
+    /// Whether Engine::load_shape() should load the model's embedded MTP draft block.
+    /// When an external block drafter (e.g. --dflash2) is configured but disabled by --layer-split or
+    /// --batch > 0 (without STRATA_POLY_HYBRID_DF2=1), fall back to embedded MTP rather than dropping all speculation.
+    static bool should_load_embedded_draft(bool draft, int window, bool ext_block_drafter, bool split, int batch,
+                                           bool hybrid_df2, bool batch_mtp) noexcept {
+        if (!draft || window == 1) return false;
+        if (!ext_block_drafter) return true;
+        if (split || (batch > 0 && !hybrid_df2)) return true;
+        return hybrid_df2 && batch > 0 && !split && batch_mtp;
+    }
 #if defined(STRATA_GPU_METAL)
     /// Opt-in zero-copy GPU token_embd gather on >=32 GiB Metal Macs (STRATA_METAL_GPU_EMBED=1, default OFF).
     static bool metal_gpu_embed_enabled() noexcept;

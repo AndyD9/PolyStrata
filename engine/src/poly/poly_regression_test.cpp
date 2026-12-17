@@ -719,6 +719,52 @@ struct ColdLutTestAccess {
 };
 
 struct StageNextTestAccess {
+    static bool check_negative_expert_swaps_no_throw(Engine& e) {
+        const int saved_swaps = e.opt_.expert_swaps;
+        const int saved_cached = e.cached_;
+        if (e.swap_) return false;
+        e.opt_.expert_swaps = -1;
+        if (e.cached_ == 0) e.cached_ = 1;
+        bool ok = false;
+        try {
+            // Regression for #816: start_swaps() and shrink_cache() must treat expert_swaps == -1 (auto)
+            // as "not yet resolved" rather than casting -1 to size_t (std::bad_array_new_length).
+            e.start_swaps();
+            ok = (e.swap_ == nullptr && e.n_swap_ == 0);
+        } catch (...) {
+            ok = false;
+        }
+        e.opt_.expert_swaps = saved_swaps;
+        e.cached_ = saved_cached;
+        return ok;
+    }
+
+    static bool check_should_load_embedded_draft() {
+        using E = Engine;
+        if (E::should_load_embedded_draft(/*draft=*/false, 8, false, false, 0, false, false)) return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 1, false, false, 0, false, false)) return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, false, false, 0, false, false)) return false;
+        // Solo DFlash2 skips embedded MTP.
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/0, false, false))
+            return false;
+        // --dflash2 + --batch > 0 (without hybrid_df2) disables DFlash2 -> MUST fall back to embedded MTP.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false))
+            return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true))
+            return false;
+        // --dflash2 + --layer-split disables DFlash2 -> MUST fall back to embedded MTP.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/true, /*batch=*/0, false, false))
+            return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/true, /*batch=*/4, true, false))
+            return false;
+        // Hybrid DFlash2 under --batch > 0 keeps embedded MTP only when --batch-mtp is enabled.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, true, true))
+            return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, true, false))
+            return false;
+        return true;
+    }
+
     static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
 #ifdef _WIN32
     static bool check_soft_budget(Engine& e) {
@@ -5693,7 +5739,14 @@ int main() {
                    "#573-B: CUDA_LAUNCH_BLOCKING=1 auto-disables GPU doorbell without deadlocking eval()");
             expect(StageNextTestAccess::test_host_min_free_and_shrink_idempotent(*eng, kExpectedFloor),
                    "#800: Options::host_min_free_bytes propagates and shrink_host_ram(SIZE_MAX) skips mirror & is idempotent");
+            Options o_noswap = o;
+            o_noswap.expert_swaps = 0;
+            auto eng_noswap = Engine::open(o_noswap);
+            expect(StageNextTestAccess::check_negative_expert_swaps_no_throw(*eng_noswap),
+                   "#816: start_swaps() with opt_.expert_swaps == -1 (auto) returns cleanly without bad_array_new_length");
         }
+        expect(StageNextTestAccess::check_should_load_embedded_draft(),
+               "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

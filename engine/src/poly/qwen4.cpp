@@ -969,8 +969,8 @@ void Qwen4::load_drafter() {
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
 #if !defined(STRATA_GPU_METAL)
     // Pass 1 only (output_.p is populated after dense_ allocation). Only build an MTP draft head when the embedded
-    // or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
-    const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    // or standalone-GGUF MTP block is loaded (including --batch/--layer-split fallback when DFlash2 is disabled).
+    const bool mtp_active = draft_ && opt_.draft && opt_.window != 1;
     if (mtp_active && output_.p && (draft_head_q4_ || !draft_vocab_ids_.empty())) {
         const int64_t n_rows = !draft_vocab_ids_.empty() ? (int64_t) draft_vocab_ids_.size()
                                                          : (int64_t) Engine::draft_rows();
@@ -1029,7 +1029,7 @@ void Qwen4::load_drafter() {
 #endif
 #if defined(STRATA_GPU_METAL)
     // --draft-vocab-file: the MTP head reads output_'s rows in place through an index (no copy of the rows).
-    const bool mtp_on = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    const bool mtp_on = draft_ && opt_.draft && opt_.window != 1;
     if (mtp_on && output_.p && !draft_vocab_ids_.empty()) {
         if (output_.type == kTypeF32 || output_.type == kTypeF16 || output_.type == kTypeBF16 ||
             !kernels::native_mmvq_supported((int) output_.type))
@@ -1051,8 +1051,9 @@ void Qwen4::load_drafter() {
     // (guess_vocab()), in less time: a guess outside them has no chance, and in French, Dutch or Russian prose 13 to 66%
     // of the tokens are.  It costs 152 MiB of VRAM, which English text, nearly all below 131,072, gets nothing for.
     const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
-    // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
-    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
+    // (not with --no-draft, --window 1 or an active DFlash2 drafter: the block does not guess solo then)
+    const bool ext_df2_active = !opt_.draft_model.empty() && !dg_ && !split_ && (opt_.batch == 0 || hybrid_df2_enabled());
+    if (h2 && h2[0] == '1' && draft_ && opt_.draft && opt_.window != 1 && !ext_df2_active && output_.p &&
         output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
         head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
         head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
