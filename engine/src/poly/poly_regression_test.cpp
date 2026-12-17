@@ -765,6 +765,37 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_pre_sm80_spec_policy() {
+        using E = Engine;
+        // #818: Turing (sm_75, pre_sm80=true) keeps default Qwen4 mtp_window at kBlockWindow (4)
+        // and disables DraftPolicy::set_all_cached(), while SM80+ / Metal / HIP / SYCL (pre_sm80=false)
+        // stay unchanged at window=8 and all_cached=true.
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 8)
+            return false;
+        // Explicit --mtp-window / STRATA_POLY_MTP_WINDOW always wins (clamped to [1, most]) on all GPUs.
+        if (E::resolve_mtp_window(/*req=*/8, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 8)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/12, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 8)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/4, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 4)
+            return false;
+        // Non-Qwen4 and narrow max window stay at min(most, block_window) on all GPUs.
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/false, /*pre_sm80=*/false) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/false, /*pre_sm80=*/true) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/2, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 2)
+            return false;
+        // DraftPolicy all_cached gating: disabled on pre-SM80 CUDA, enabled when all experts resident on SM80+/non-CUDA.
+        if (E::should_use_all_cached_policy(/*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true)) return false;
+        if (!E::should_use_all_cached_policy(/*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false)) return false;
+        if (E::should_use_all_cached_policy(/*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false)) return false;
+        if (E::should_use_all_cached_policy(/*cached=*/0, /*total=*/0, /*pre_sm80=*/false)) return false;
+        return true;
+    }
+
     static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
 #ifdef _WIN32
     static bool check_soft_budget(Engine& e) {
@@ -5747,6 +5778,8 @@ int main() {
         }
         expect(StageNextTestAccess::check_should_load_embedded_draft(),
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
+        expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
+               "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

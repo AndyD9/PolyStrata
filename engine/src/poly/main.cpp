@@ -843,11 +843,8 @@ struct Session {
     void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
                         bool aimd_lookup, int bm_cap) {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
-        if (req_mtp_window > 0) {
-            mtp_window = std::clamp(req_mtp_window, 1, most);
-        } else {
-            mtp_window = std::min(most, (is_qwen4 && most >= 8) ? 8 : kBlockWindow);
-        }
+        mtp_window = strata::poly::Engine::resolve_mtp_window(
+            req_mtp_window, most, kBlockWindow, is_qwen4, engine.is_pre_sm80());
         leviathan = lev;
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
@@ -870,8 +867,8 @@ struct Session {
     }
 
     void sync_policy_all_cached() {
-        const int tot = engine.total_experts();
-        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
+        policy.set_all_cached(strata::poly::Engine::should_use_all_cached_policy(
+            engine.cached_experts(), engine.total_experts(), engine.is_pre_sm80()));
     }
 
     void init_grammar(const std::string& model_path, bool enable) {

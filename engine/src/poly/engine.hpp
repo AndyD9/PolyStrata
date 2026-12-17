@@ -914,6 +914,23 @@ public:
     virtual bool metal_bell_defer_ok() const { return true; }
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
+    /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
+    /// multi-row MMA verify and bitplane LM-head kernels); always false on Metal / HIP / SYCL.
+    bool is_pre_sm80() const noexcept;
+    /// Default MTP speculative window for Session::configure_spec():
+    /// explicit req_mtp_window > 0 always wins (clamped to [1, most]); otherwise Qwen4 widens to 8 on
+    /// SM80+/Metal/HIP/SYCL when most >= 8, while pre-SM80 CUDA (Turing sm_75) stays at block_window (4).
+    static int resolve_mtp_window(int req_mtp_window, int most, int block_window,
+                                  bool is_qwen4, bool pre_sm80) noexcept {
+        if (req_mtp_window > 0) return std::clamp(req_mtp_window, 1, std::max(1, most));
+        const bool wide_mtp_ok = is_qwen4 && most >= 8 && !pre_sm80;
+        return std::min(most, wide_mtp_ok ? 8 : block_window);
+    }
+    /// Whether DraftPolicy should enable the flat all-cached verify cost prior (kShapeAllCached):
+    /// true only when all routed experts are resident in VRAM and the GPU is not pre-SM80 CUDA.
+    static bool should_use_all_cached_policy(int cached_experts, int total_experts, bool pre_sm80) noexcept {
+        return total_experts > 0 && cached_experts >= total_experts && !pre_sm80;
+    }
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }

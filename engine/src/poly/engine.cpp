@@ -4584,6 +4584,20 @@ PolyEngineAbiLayout Engine::core_abi_layout() const noexcept {
     };
 }
 
+bool Engine::is_pre_sm80() const noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess) {
+        if (major > 0 && major < 8) return true;
+    } else {
+        (void) cudaGetLastError();
+    }
+    return next_ ? next_->is_pre_sm80() : false;
+#else
+    return false;
+#endif
+}
+
 template <size_t OptSize, uint32_t Rev>
 void verify_poly_options_abi(const PolyOptionsAbiLayout& tu_layout, const char* tu_name) {
     const Options ref{};
