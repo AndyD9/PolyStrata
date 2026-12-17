@@ -1583,7 +1583,7 @@ void Qwen4::load_block_drafter() {
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
     const bool want_batch_df2 =
         opt_.batch > 0 && poly_batch_df2_enabled() && !split_ && !next_ && !pass_ && !basinkv_on() && kv_ring() == 0 &&
-        !loop_on();
+        !loop_on() && effective_batch_mtp_mode() != BatchMtpMode::kOn;
     if (split_ || (opt_.batch > 0 && !hybrid_df2_enabled() && !want_batch_df2)) {
         std::fprintf(stderr, "strata-poly: DFlash2 drafter disabled (%s)\n",
                      split_ ? "--layer-split is active" : "--batch > 0 is active");
@@ -4155,12 +4155,13 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // Fast fused decode/verify/step path (merged qkv_gate + beta_alpha, s_dim == 128):
     // replaces 2x q4_split_2d + conv4_silu(_seqs) + gdn_norm + gdn_gates + gdn_state(_seqs) + gdn_out + B.wo Q8_1 quant
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
-    // On Metal, also serves wide-M read-only verify up to gdn_ro_max_rows_ (<= 64) and multi-seq steps up to 32 rows.
+    // On Metal, also serves wide-M read-only verify up to gdn_ro_max_rows_ (<= 64); multi-seq rows > SeqStates::kMax
+    // fall through to the safe fits-checked block below (lines 4295+) so >16 sequences are never silently truncated.
     const bool wide_ro_gdn = ro_verify_ && d_gdn_ro_ && S.gdn_ro_idx >= 0 && n <= gdn_ro_max_rows_ &&
-                             (!rows_of_ || n <= 32);
+                             (!rows_of_ || n <= SeqStates::kMax);
     if (B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && !step_ro_verify_ &&
 #if defined(STRATA_GPU_METAL)
-        (n < 16 || wide_ro_gdn || (rows_of_ && n <= 32)) && (!rows_of_ || n <= 32)
+        (n < 16 || wide_ro_gdn) && (!rows_of_ || n <= SeqStates::kMax)
 #else
         (n < 16 || (!rows_of_ && wide_ro_gdn)) && (!rows_of_ || n <= SeqStates::kMax)
 #endif

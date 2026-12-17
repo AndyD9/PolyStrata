@@ -747,10 +747,20 @@ struct StageNextTestAccess {
         // Solo DFlash2 skips embedded MTP.
         if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/0, false, false))
             return false;
-        // --dflash2 + --batch > 0 (without hybrid_df2) disables DFlash2 -> MUST fall back to embedded MTP.
-        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false))
+        // --dflash2 + --batch > 0 (without hybrid_df2 or native_batch_df2) disables DFlash2 -> MUST fall back to embedded MTP.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false,
+                                           /*native_batch_df2=*/false))
             return false;
-        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true))
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true,
+                                           /*native_batch_df2=*/false))
+            return false;
+        // Native CUDA batched DFlash2 (--dflash2 + --batch > 0 on Qwen4 with default batch-mtp auto/off) MUST skip
+        // embedded MTP so guessing stays false and step_batch() runs instead of being bypassed.
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true,
+                                          /*native_batch_df2=*/true))
+            return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false,
+                                          /*native_batch_df2=*/true))
             return false;
         // --dflash2 + --layer-split disables DFlash2 -> MUST fall back to embedded MTP.
         if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/true, /*batch=*/0, false, false))

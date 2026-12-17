@@ -1323,12 +1323,17 @@ protected:
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
     static bool hybrid_df2_enabled() noexcept;
     /// Whether Engine::load_shape() should load the model's embedded MTP draft block.
-    /// When an external block drafter (e.g. --dflash2) is configured but disabled by --layer-split or
-    /// --batch > 0 (without STRATA_POLY_HYBRID_DF2=1), fall back to embedded MTP rather than dropping all speculation.
+    /// When an external block drafter (e.g. --dflash2) is configured:
+    /// - if native CUDA/HIP batched DFlash2 will serve --batch > 0 (`native_batch_df2`), skip embedded MTP so
+    ///   `guessing` stays false and step_batch() runs by default;
+    /// - if --layer-split or --batch > 0 disables DFlash2 (neither hybrid nor native_batch_df2), fall back to
+    ///   embedded MTP rather than dropping all speculation;
+    /// - if hybrid DFlash2 is active under --batch > 0, load embedded MTP only when --batch-mtp is enabled.
     static bool should_load_embedded_draft(bool draft, int window, bool ext_block_drafter, bool split, int batch,
-                                           bool hybrid_df2, bool batch_mtp) noexcept {
+                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false) noexcept {
         if (!draft || window == 1) return false;
         if (!ext_block_drafter) return true;
+        if (native_batch_df2) return false;
         if (split || (batch > 0 && !hybrid_df2)) return true;
         return hybrid_df2 && batch > 0 && !split && batch_mtp;
     }

@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
@@ -4621,8 +4622,19 @@ void Engine::load_shape() {
     const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
+    bool native_batch_df2 = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        const MetaValue* arch = gg_->get("general.architecture");
+        const bool is_qwen4 = arch && arch->s == "qwen4exp";
+        const bool kv_ring_active = opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context;
+        native_batch_df2 = ext_block_drafter && is_qwen4 && opt_.batch > 0 && !split_ &&
+                           poly_batch_df2_enabled() && !opt_.basinkv && !kv_ring_active &&
+                           opt_.loop_adapter.empty() && effective_batch_mtp_mode() != BatchMtpMode::kOn;
+    }
+#endif
     if (should_load_embedded_draft(opt_.draft, opt_.window, ext_block_drafter, split_, opt_.batch,
-                                   hybrid_df2_enabled(), batch_mtp_enabled())) {
+                                   hybrid_df2_enabled(), batch_mtp_enabled(), native_batch_df2)) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
