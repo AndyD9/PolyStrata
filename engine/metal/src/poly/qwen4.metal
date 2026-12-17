@@ -5889,7 +5889,7 @@ kernel void q4_attend_seqs_join_sig_q8_kernel(constant Q4KvSeqsArgs& a [[buffer(
     device const float* qg = static_cast<device const float*>(a.p[1]);
     if (qg != nullptr) {
         const ulong g_i = (ulong(t) * ulong(a.n_head) + ulong(h)) * 512ul + 256ul + ulong(d);
-        val *= q4_sig(qg[g_i]);
+        val = val / (1.0f + exp(-qg[g_i]));
     }
     if (QUANT) {
         const int d_inner = a.n_head * 256;
