@@ -808,6 +808,8 @@ struct Session {
     strata::poly::PrefillSliceController prefill_slice{strata::poly::PrefillSliceConfig::from_env()};
     Clock::time_point last_mild_shrink_{};
     bool has_mild_shrink_ = false;
+    Clock::time_point last_empty_shrink_{};
+    bool has_empty_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
@@ -1115,6 +1117,7 @@ struct Session {
         lk.unlock();
         if (!decision.under_pressure) {
             has_mild_shrink_ = false;
+            has_empty_shrink_ = false;
             engine.note_host_ram_ok();
             return;
         }
@@ -1126,16 +1129,21 @@ struct Session {
         if (!trim_mapped && !mapped_pressure && avail && severe) kept.clear_auto_prefixes();
         std::optional<uint64_t> after;
         size_t eng_freed = 0;
-        if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
+        const bool empty_cooldown = !force && has_empty_shrink_ && ms_since(last_empty_shrink_) < 5000.0;
+        if (!empty_cooldown && (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0)) {
             const size_t target =
                 severe ? SIZE_MAX
                        : (size_t) std::min<uint64_t>(
                              (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
             eng_freed = engine.shrink_host_ram(target);
             if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = engine.effective_host_avail_bytes();
-            if (eng_freed > 0) {
+            if (eng_freed >= (size_t(16) << 20)) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
+                has_empty_shrink_ = false;
+            } else {
+                last_empty_shrink_ = now;
+                has_empty_shrink_ = true;
             }
         }
         const bool recovered = trim_mapped && after && *after >= soft_b;

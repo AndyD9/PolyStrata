@@ -1205,6 +1205,8 @@ protected:
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
+    std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
+    void win_release_cold_layer_pages(int il) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -1763,6 +1765,9 @@ protected:
     };
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
+    size_t wddm_clamp_free_bytes(size_t free_b) const;
+    size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
+                                bool zero_pieces, size_t cliff_margin_bytes = 0);
     void vmm_unmap(Mapped& m, size_t bytes);
     void vmm_settle();
     void vmm_free(Mapped& m);
@@ -2214,6 +2219,8 @@ protected:
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
     DxgiReclaimTracker dxgi_reclaim_;
+    uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
+    bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
