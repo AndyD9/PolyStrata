@@ -3880,7 +3880,9 @@ void auto_shared_prefix_cow_disk_seam() {
         check(load_calls == 1, "Test D: partial request verifies the disk snapshot exactly once");
         check(e.cow_mount_calls == 0, "Test D: candidate selection avoids mounting an evicted CoW snapshot");
         check(e.snaps.empty() && cid != 0, "Test D: simulated Tier-1 eviction removed the CoW snapshot");
-        check(kept.max_reach(q_partial) == 300,
+        std::vector<int32_t> q_partial_alt = q_partial;
+        q_partial_alt[350] = 99904;
+        check(kept.max_reach(q_partial_alt) == 300,
               "Test D: hydrated entry retains its 300-token partial reach");
         check(kept.max_reach(q_full) == 600,
               "Test D: hydrated entry retains its 600-token endpoint reach");
@@ -3889,7 +3891,7 @@ void auto_shared_prefix_cow_disk_seam() {
               "Test D: exact-length match falls back to the 300-token checkpoint");
 
         // The first request checksum-verified the file; the next matching request stays in host memory.
-        check(run_req(e, kept, q_partial, 300) == 300 && load_calls == 1,
+        check(run_req(e, kept, q_partial_alt, 300) == 300 && load_calls == 1,
               "Test D: subsequent partial match reuses the hydrated checkpoint");
         check(kept.auto_prefix_disk_lazy_count() == 0,
               "Test D: partial resume leaves the verified entry hydrated");
