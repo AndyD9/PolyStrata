@@ -257,32 +257,44 @@ class FingerprintIncrementalBuildTests(unittest.TestCase):
             bdir = Path(d) / "build-poly"
             fp1 = self._fp()
 
-            # Initial build: no fingerprint yet -> clean create + write fingerprint
+            # Initial build: no fingerprint yet -> clean create without writing fingerprint
             self.assertFalse(mpr.prepare_poly_build_dir(bdir, fingerprint=fp1))
+            self.assertIsNone(mpr.read_build_fingerprint(bdir))
             obj = bdir / "engine.cpp.o"
+            obj.write_bytes(b"partial")
+
+            # Interrupted clean build (no fingerprint committed yet) -> fail-closed wipe
+            self.assertFalse(mpr.prepare_poly_build_dir(bdir, fingerprint=fp1))
+            self.assertFalse(obj.exists())
+            self.assertIsNone(mpr.read_build_fingerprint(bdir))
+
+            # Commit fingerprint only after cmake_build succeeds
             obj.write_bytes(b"compiled")
+            mpr.write_build_fingerprint(bdir, fp1)
 
             # Matching fingerprint -> safe incremental reuse preserves object file
             self.assertTrue(mpr.prepare_poly_build_dir(bdir, fingerprint=fp1))
             self.assertTrue(obj.is_file())
 
-            # Compiler drift -> fail-safe wipe
+            # Compiler drift -> fail-safe wipe and clear stale fingerprint
             fp2 = self._fp(nvcc="13.0.99")
             self.assertFalse(mpr.prepare_poly_build_dir(bdir, fingerprint=fp2))
             self.assertFalse(obj.exists())
-            self.assertEqual(mpr.read_build_fingerprint(bdir), fp2)
+            self.assertIsNone(mpr.read_build_fingerprint(bdir))
 
             # Corrupt fingerprint file -> fail-safe wipe
             obj.write_bytes(b"compiled")
             (bdir / mpr.BUILD_FINGERPRINT_FILE).write_text("{corrupt", encoding="utf-8")
             self.assertFalse(mpr.prepare_poly_build_dir(bdir, fingerprint=fp2))
             self.assertFalse(obj.exists())
+            self.assertIsNone(mpr.read_build_fingerprint(bdir))
 
-            # --clean forces wipe even on matching fingerprint
+            # --clean forces wipe even on matching fingerprint and clears stale fingerprint
             obj.write_bytes(b"compiled")
+            mpr.write_build_fingerprint(bdir, fp2)
             self.assertFalse(mpr.prepare_poly_build_dir(bdir, fingerprint=fp2, clean=True))
             self.assertFalse(obj.exists())
-            self.assertEqual(mpr.read_build_fingerprint(bdir), fp2)
+            self.assertIsNone(mpr.read_build_fingerprint(bdir))
 
 
 class ZeroDiffBinaryReuseTests(unittest.TestCase):

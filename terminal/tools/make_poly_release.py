@@ -592,7 +592,9 @@ def write_build_fingerprint(bdir: Path, fingerprint: dict) -> Path:
     bdir = Path(bdir)
     bdir.mkdir(parents=True, exist_ok=True)
     fp_path = bdir / BUILD_FINGERPRINT_FILE
-    fp_path.write_text(json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path = bdir / f"{BUILD_FINGERPRINT_FILE}.tmp"
+    tmp_path.write_text(json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, fp_path)
     return fp_path
 
 
@@ -603,22 +605,24 @@ def prepare_poly_build_dir(
     fingerprint: dict | None = None,
     clean: bool = False,
 ) -> bool:
-    """Prepare a build directory safely.
+    """Prepare a build directory safely (fail-closed).
 
     Returns True when an existing build directory is reused, False when freshly wiped/created.
-      - `clean=True`: unconditionally wipes `poly` and writes `fingerprint` (if provided).
+      - `clean=True`: unconditionally wipes `poly` (clearing any stale fingerprint).
       - `reuse_build=True`: keeps `poly` unconditionally (legacy local iteration mode).
       - `fingerprint` provided: reuses `poly` only if `.polystrata-build-fingerprint.json` matches
         byte-for-byte; otherwise wipes cleanly to prevent stale-object ABI drift.
       - `fingerprint is None` and `reuse_build=False`: wipes `poly` cleanly (default legacy contract).
+
+    On any clean create/wipe (False return), callers must write the fingerprint via
+    `write_build_fingerprint()` only after `cmake_build()` succeeds so an interrupted build
+    cannot be mistakenly reused on the next invocation.
     """
     poly = Path(poly)
     if clean:
         if poly.exists():
             shutil.rmtree(poly)
         poly.mkdir(parents=True, exist_ok=True)
-        if fingerprint is not None:
-            write_build_fingerprint(poly, fingerprint)
         return False
 
     if reuse_build:
@@ -631,7 +635,6 @@ def prepare_poly_build_dir(
         if poly.exists():
             shutil.rmtree(poly)
         poly.mkdir(parents=True, exist_ok=True)
-        write_build_fingerprint(poly, fingerprint)
         return False
 
     if poly.exists():
@@ -1579,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
                 setup.cmake_build(
                     setup.engine_src(), poly_dir, "strata-poly", poly_defs, vcvars, poly_dir / "build.bat"
                 )
+                write_build_fingerprint(poly_dir, poly_fp)
             else:
                 mcpp = args.metal_cpp_dir or Path(os.environ.get("METAL_CPP_DIR", ""))
                 if not mcpp or not (mcpp / "Metal" / "Metal.hpp").is_file():
@@ -1607,6 +1611,7 @@ def main(argv: list[str] | None = None) -> int:
                 setup.cmake_build(
                     setup.engine_src() / "metal", poly_dir, "strata-poly", poly_defs, None, ""
                 )
+                write_build_fingerprint(poly_dir, poly_fp)
             built_poly = poly_dir / poly_name
         else:
             built_poly = reused_poly
@@ -1660,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
             setup.cmake_build(
                 ROOT / "tools" / "vision", vis_dir, "strata-vision", vis_defs, vcvars, vis_dir / "build.bat"
             )
+            write_build_fingerprint(vis_dir, vis_fp)
             built_vision = vis_dir / "bin" / vision_name
         else:
             built_vision = reused_vision
