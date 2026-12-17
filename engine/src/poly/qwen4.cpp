@@ -5767,6 +5767,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 else lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
             }
         }
+        bool idx_pool_done = false;
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
             if (tree_verify_ && at) {
@@ -5785,8 +5786,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
                     ck(cudaMemcpyAsync(dst, idx_kraw_, (size_t) n * (size_t) idx_dim_ * sizeof(float),
                                        cudaMemcpyDeviceToDevice, cs(st_)), "qsa tree kraw stash");
-                } else {
+                    idx_pool_done = true;
+                } else if (n <= kIdxRawRing - B.idx_block) {
+                    // q4_idx_store_pool is single-dispatch only for n <= kIdxRawRing - idx_block (32 - idx_block);
+                    // larger n launches pool_only -> save_tail with a WAR hazard on idx_raw_ring, so defer outside ParallelScope.
                     idx_store_pool(B, S, pos, n);
+                    idx_pool_done = true;
                 }
                 if (use_qsa) {
                     head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
@@ -5795,6 +5800,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     idx_q_rope_done = true;
                 }
             }
+        }
+        if (B.idx_block > 0 && !idx_pool_done && !(tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0)) {
+            idx_store_pool(B, S, pos, n);
         }
         k_rope_done = true;
     } else {
