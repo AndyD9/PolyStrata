@@ -3718,7 +3718,7 @@ void Engine::abandon_pending() {
     step_snap_idx_.clear();
     step_first_.clear();
     step_pos0_.clear();
-    step_ro_verify_ = false;
+    step_multi_ro_verify_ = false;
     step_batch_seqs_.clear();
     step_batch_rows_.clear();
     step_batch_first_.clear();
@@ -22232,7 +22232,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         step_pos0_ = std::move(multi_pos0);
         step_snap_idx_.clear();
         step_tok_.clear();
-        step_ro_verify_ = true;
+        step_multi_ro_verify_ = true;
         use(home);
         return;
     }
@@ -22364,7 +22364,7 @@ void Engine::keep_step(const int* kept) {
 }
 
 void Engine::keep_step_multi(const int* kept) {
-    if (step_seqs_.empty() || !step_ro_verify_)
+    if (step_seqs_.empty() || !step_multi_ro_verify_)
         throw std::logic_error("keep_step_multi: no multi-draft step to keep");
     OnCard here(device_, split_);
     const int home = bound_;
@@ -22399,7 +22399,7 @@ void Engine::keep_step_multi(const int* kept) {
     step_first_.clear();
     step_pos0_.clear();
     step_snap_idx_.clear();
-    step_ro_verify_ = false;
+    step_multi_ro_verify_ = false;
     hold(home);
 }
 

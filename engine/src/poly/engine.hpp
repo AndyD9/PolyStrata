@@ -2437,7 +2437,7 @@ protected:
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
     std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
-    bool step_ro_verify_ = false;                              ///< pending step_multi() awaits keep_step_multi()
+    bool step_multi_ro_verify_ = false;                        ///< pending step_multi() awaits keep_step_multi()
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
