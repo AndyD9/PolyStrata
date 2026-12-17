@@ -675,6 +675,7 @@ class VisionTempFiles(unittest.TestCase):
     def test_no_console_window_on_windows(self):
         import subprocess
         from serve.server import popen
+        from strata_control import childenv
         with mock.patch.object(subprocess, "Popen") as p:
             popen("the PolyStrata engine", ["strata.exe"], stdin=subprocess.PIPE)
         kw = p.call_args.kwargs
@@ -682,9 +683,15 @@ class VisionTempFiles(unittest.TestCase):
             self.assertTrue(kw["creationflags"] & subprocess.CREATE_NO_WINDOW)   # others may be added (lifeline)
         else:
             self.assertNotIn("creationflags", kw)
-        with mock.patch.object(subprocess, "Popen") as p:          # a caller's own flags are kept
-            popen("x", ["x"], creationflags=0)
-        self.assertFalse(p.call_args.kwargs["creationflags"] & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        extra = childenv.CREATE_BREAKAWAY_FROM_JOB
+        with mock.patch.object(subprocess, "Popen") as p:          # caller flags are preserved and OR'd with CREATE_NO_WINDOW on Windows
+            popen("x", ["x"], creationflags=extra)
+        if os.name == "nt":
+            flags = p.call_args.kwargs["creationflags"]
+            self.assertTrue(flags & childenv.CREATE_NO_WINDOW)
+            self.assertTrue(flags & extra)
+        else:
+            self.assertEqual(p.call_args.kwargs["creationflags"], extra)
 
 
 class ListenProblem(unittest.TestCase):
