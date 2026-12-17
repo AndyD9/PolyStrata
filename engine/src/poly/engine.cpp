@@ -613,10 +613,10 @@ bool read_ahead_on() {
 #endif
 }
 
-void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
+void read_ahead_cancellable(const uint8_t* p, size_t n, const Shards& model, const std::atomic<bool>& cancel) {
 #ifdef _WIN32
     constexpr size_t kPiece = size_t(8) << 20;
-    if (!p || n < (size_t(1) << 20)) return;
+    if (!p || n < (size_t(1) << 20) || cancel.load(std::memory_order_relaxed)) return;
     const auto [file, off] = model.place(p);
     if (file < 0) return;
     std::atomic<size_t> next{0};
@@ -628,7 +628,8 @@ void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
         std::vector<uint8_t> buf(std::min(kPiece, n));
-        for (size_t at; (at = next.fetch_add(kPiece, std::memory_order_relaxed)) < n;) {
+        for (size_t at; !cancel.load(std::memory_order_relaxed) &&
+                        (at = next.fetch_add(kPiece, std::memory_order_relaxed)) < n;) {
             const uint64_t pos = off + at;
             OVERLAPPED o{};
             o.Offset = (DWORD) pos;
@@ -645,8 +646,13 @@ void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
     for (int i = 1; i < threads; ++i) more.emplace_back(work);
     work();
 #else
-    (void) p, (void) n, (void) model;
+    (void) p, (void) n, (void) model, (void) cancel;
 #endif
+}
+
+void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
+    const std::atomic<bool> never{false};
+    read_ahead_cancellable(p, n, model, never);
 }
 #endif
 
@@ -1372,6 +1378,21 @@ size_t ram_available(bool* own = nullptr) {
 #endif
 }
 
+// Physical host RAM available for file-backed mappings. On Windows, read-only MapViewOfFile pages consume
+// physical working set (ullAvailPhys) rather than pagefile commit (ullAvailPageFile), and drop_pages()
+// (VirtualUnlock) only releases physical pages: checking ullAvailPageFile inside trim_mapped_experts()
+// would never observe progress and would spin through every layer on every prompt pack.
+size_t ram_available_phys() {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return 0;
+    return (size_t) st.ullAvailPhys;
+#else
+    return ram_available();
+#endif
+}
+
 }  // namespace
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
@@ -2055,10 +2076,15 @@ VramBudgetConfig Engine::vram_budget_config() const {
     //     Explicit --vram-reserve-mib or tight host RAM honors the full reserve; otherwise half (min 128 MiB).
     //   - reserve_bytes (shrink floor): `keep / 2` (min 64 MiB), so only genuine external VRAM pressure shrinks
     //     the expert cache.
-    const bool full_keep = (opt_.vram_reserve_mib >= 0 || ram_tight_);
-    const int base_keep_mib = full_keep ? std::max(reserve_mib_, 0) : std::max(reserve_mib_ / 2, 128);
+    const bool full_keep = (opt_.vram_reserve_mib >= 0 || ram_tight_ || (wddm_small_gpu_ && opt_.batch > 0));
+    int base_keep_mib = full_keep ? std::max(reserve_mib_, 0) : std::max(reserve_mib_ / 2, 128);
+    if (wddm_cliff_cap_ > 0 && opt_.vram_reserve_mib < 0) {
+        // wddm_cliff_cap_ is already the proven non-collapsed ceiling below the WDDM contention cliff;
+        // avoid double-counting the full startup reserve below it.
+        base_keep_mib = std::min(base_keep_mib, opt_.batch > 0 ? 192 : 128);
+    }
     const int keep_mib = std::max(base_keep_mib + rec_room_mib_, 0);
-    int shrink_mib = std::max(keep_mib / 2, 64);
+    int shrink_mib = std::max(keep_mib / 2, (wddm_small_gpu_ && opt_.batch > 0 && wddm_cliff_cap_ == 0) ? 192 : 64);
     if (pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0) {
         // Explicit --vram-reserve-mib with --vram-pool sets the load-time margin outside the pool
         // (CUDA context, cuBLAS workspace, graph captures, desktop). At runtime only enforce the
@@ -2121,6 +2147,11 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         std::string why;
         snap.dxgi_valid = strata::platform::gpu_local_memory_budget(
             luid_, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (snap.dxgi_valid && !vram_physical_ && wddm_cliff_cap_ > 0) {
+            snap.dxgi_budget_bytes = std::min<uint64_t>(snap.dxgi_budget_bytes, wddm_cliff_cap_);
+        }
+#endif
     }
 #endif
     snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
@@ -2448,6 +2479,145 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
         // run on another stream, and everything it holds is written before it is read.
         if (pool_on_ && &m != &stage_map_) zero_vram((void*) at, n);
     }
+}
+
+size_t Engine::wddm_clamp_free_bytes(size_t free_b) const {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!pool_on_ && !vram_physical_ && luid_valid_) {
+        uint64_t dxgi_b = 0, dxgi_u = 0;
+        std::string why;
+        if (strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0) {
+            if (wddm_cliff_cap_ > 0) dxgi_b = std::min<uint64_t>(dxgi_b, wddm_cliff_cap_);
+            const size_t dxgi_free =
+                dxgi_b > dxgi_u ? (size_t) std::min<uint64_t>(dxgi_b - dxgi_u, (uint64_t) SIZE_MAX) : 0;
+            free_b = std::min(free_b, dxgi_free);
+        }
+    }
+#endif
+    return free_b;
+}
+
+// Piecewise Windows WDDM VMM mapping with immediate VidMm commit + cliff backoff.
+// Under Windows WDDM with shared GPU contention (desktop/other CUDA processes), DXGI CurrentBudget stays flat
+// until total GPU usage crosses a fair-share threshold, then abruptly collapses (e.g. 7,131 -> 3,688 MiB,
+// cuda_free -> 0) once the mapped pages are touched. Mapping one piece at a time, zeroing it synchronously,
+// and rolling back if budget snaps down stops before the paging cliff and learns `wddm_cliff_cap_`.
+size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes,
+                                    const char* what, bool zero_pieces, size_t cliff_margin_bytes) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    const size_t start_mapped = m.mapped;
+    const size_t aligned_target = std::min(up_to(target_bytes, grain_), m.reserved);
+    if (aligned_target <= start_mapped) return 0;
+    const size_t cliff_margin =
+        cliff_margin_bytes > 0 ? std::min(margin_bytes, cliff_margin_bytes) : margin_bytes;
+    uint64_t peak_dxgi_b = 0;
+    {
+        uint64_t b0 = 0, u0 = 0;
+        std::string why;
+        if (strata::platform::gpu_local_memory_budget(luid_, b0, u0, why)) peak_dxgi_b = b0;
+    }
+    const size_t step_unit = std::max(grain_, piece / grain_ * grain_);
+    constexpr uint64_t kCliffDropBytes = uint64_t(256) << 20;
+    while (m.mapped < aligned_target) {
+        const size_t n = std::min(aligned_target - m.mapped, step_unit);
+        if (n == 0) break;
+        uint64_t dxgi_b = 0, dxgi_u = 0;
+        std::string why;
+        const bool dxgi_ok = strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0;
+        size_t cf = 0, ct = 0;
+        if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        if (dxgi_ok) {
+            peak_dxgi_b = std::max(peak_dxgi_b, dxgi_b);
+            const uint64_t raw_room = dxgi_b > dxgi_u ? dxgi_b - dxgi_u : 0;
+            if (std::min<uint64_t>(cf, raw_room) < (uint64_t) n + (uint64_t) margin_bytes) break;
+            if (wddm_cliff_cap_ > 0) {
+                const uint64_t cap_room = wddm_cliff_cap_ > dxgi_u ? wddm_cliff_cap_ - dxgi_u : 0;
+                if (cap_room < (uint64_t) n + (uint64_t) cliff_margin) break;
+            }
+        } else if (cf < n + margin_bytes) {
+            break;
+        }
+
+        const size_t before = m.mapped;
+        try {
+            vmm_map(m, before + n, step_unit, what);
+        } catch (const std::runtime_error&) {
+            break;
+        }
+        if (m.mapped <= before) break;
+        const size_t added = m.mapped - before;
+        if (zero_pieces) {
+            zero_vram((uint8_t*) m.base + before, added);
+        } else {
+            ck(cudaMemsetAsync((uint8_t*) m.base + before, 0, added, cs(st_)), what);
+        }
+        sync_st(what);
+
+        uint64_t dxgi_b2 = 0, dxgi_u2 = 0;
+        const bool dxgi_ok2 = strata::platform::gpu_local_memory_budget(luid_, dxgi_b2, dxgi_u2, why) && dxgi_b2 > 0;
+        size_t cf2 = 0, ct2 = 0;
+        if (cudaMemGetInfo(&cf2, &ct2) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        const bool budget_collapsed =
+            dxgi_ok2 && peak_dxgi_b >= kCliffDropBytes && (dxgi_b2 + kCliffDropBytes <= peak_dxgi_b);
+        const bool over_margin =
+            (cf2 < margin_bytes) || (dxgi_ok2 && (dxgi_u2 + (uint64_t) margin_bytes > dxgi_b2));
+        if (!budget_collapsed && !over_margin) continue;
+
+        const uint64_t cliff_u = dxgi_u2;
+        const uint64_t collapsed_b = dxgi_b2;
+        bool cliff_recovered = !budget_collapsed;
+        const size_t target_cap_margin = budget_collapsed ? cliff_margin : margin_bytes;
+        while (m.mapped > start_mapped && !m.pieces.empty()) {
+            const size_t before_unmap = m.mapped;
+            const size_t last_n = m.pieces.back().second;
+            const size_t next_mapped = m.mapped > last_n ? m.mapped - last_n : 0;
+            vmm_unmap(m, std::max(start_mapped, next_mapped));
+            if (m.mapped >= before_unmap) break;
+            sync_st(what);
+
+            uint64_t bn = 0, un = 0;
+            const bool ok_n = strata::platform::gpu_local_memory_budget(luid_, bn, un, why) && bn > 0;
+            size_t cfn = 0, ctn = 0;
+            if (cudaMemGetInfo(&cfn, &ctn) != cudaSuccess) {
+                (void) cudaGetLastError();
+                break;
+            }
+            if (!cliff_recovered && ok_n && bn + kCliffDropBytes > peak_dxgi_b && cfn >= target_cap_margin &&
+                un + (uint64_t) target_cap_margin <= bn) {
+                cliff_recovered = true;
+                wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? un : std::min<uint64_t>(wddm_cliff_cap_, un);
+            }
+            const bool ok_raw = !ok_n || (un + (uint64_t) margin_bytes <= bn);
+            const bool ok_cap = !ok_n || wddm_cliff_cap_ == 0 || (un + (uint64_t) target_cap_margin <= wddm_cliff_cap_);
+            if (cliff_recovered && cfn >= target_cap_margin && ok_raw && ok_cap) {
+                break;
+            }
+        }
+        if (budget_collapsed) {
+            std::fprintf(stderr,
+                         "strata-poly: WDDM VRAM cliff at %llu MiB (budget %llu -> %llu MiB); "
+                         "cap=%llu MiB, arena=%zu MiB (margin=%zu MiB)\n",
+                         (unsigned long long) (cliff_u >> 20), (unsigned long long) (peak_dxgi_b >> 20),
+                         (unsigned long long) (collapsed_b >> 20), (unsigned long long) (wddm_cliff_cap_ >> 20),
+                         m.mapped >> 20, target_cap_margin >> 20);
+        }
+        break;
+    }
+    return m.mapped > start_mapped ? m.mapped - start_mapped : 0;
+#else
+    (void) margin_bytes;
+    (void) zero_pieces;
+    (void) cliff_margin_bytes;
+    const size_t start_mapped = m.mapped;
+    vmm_map(m, target_bytes, piece, what);
+    return m.mapped > start_mapped ? m.mapped - start_mapped : 0;
+#endif
 }
 
 #ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
@@ -5248,7 +5418,13 @@ Engine::PostCacheVramBreakdown Engine::post_cache_vram_breakdown() const {
         // ~48 MiB base for solo pass graphs, +32 MiB when drafting (MTP / DFlash2 / DMTP), +64 MiB for batched steps.
         bd.graphs = size_t(48) << 20;
         if (draft_ || block_guess_ || (opt_.draft && !opt_.draft_model.empty()) || dmtp_on) bd.draft = size_t(32) << 20;
-        if (opt_.batch > 0) bd.batch = size_t(64) << 20;
+        if (opt_.batch > 0) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            bd.batch = size_t(128) << 20;
+#else
+            bd.batch = size_t(64) << 20;
+#endif
+        }
     }
 #if !defined(STRATA_GPU_METAL)
     // W1-A DMTP explicit VRAM reservation ONLY when DMTP was not already allocated prior to fill_expert_cache()
@@ -5338,20 +5514,20 @@ void Engine::fill_expert_cache() {
                    opt_.metal_balanced ? 256 :
 #endif
                    default_reserve_mib(total_b, ram_tight_);
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    wddm_small_gpu_ = total_b <= (size_t(10) << 30);
     // On <= 10 GiB Windows WDDM GPUs (e.g. 8 GB RTX 5060 Laptop), enforce an auto reserve floor below DXGI budget.
-    // Measured on RTX 5060 Laptop 8 GB: 384 MiB packs +132 more GPU experts than 512 MiB without triggering WDDM
-    // paging (~309 MiB free at end), winning over both 320 MiB and 512 MiB.
-    if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30)) {
-        static const int wddm_floor = [] {
+    // Solo decode uses 384 MiB; concurrent --batch reserves 512 MiB so multi-slot KV + step graphs hold <= 6.9-7.1 GiB.
+    if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && wddm_small_gpu_) {
+        static const int wddm_env_floor = [] {
             const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
             if (v && *v) {
                 const int n = std::atoi(v);
                 if (n >= 128 && n <= 1024) return n;
             }
-            return 384;
+            return -1;
         }();
-        reserve_mib_ = wddm_floor;
+        reserve_mib_ = wddm_env_floor > 0 ? wddm_env_floor : (opt_.batch > 0 ? 512 : 384);
     }
 #endif
     size_t reserve = size_t(reserve_mib_) << 20;
@@ -5705,29 +5881,46 @@ void Engine::fill_expert_cache() {
         }
 #endif
         const size_t before_arena = arena_.mapped;
-        try {
-            vmm_map(arena_, arena + 256, arena_piece, "the expert cache");
-        } catch (const std::runtime_error&) {   // the card may not have it all (grow_cache() is just as tolerant)
-            if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
-                dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
+        const size_t wanted_arena = up_to(arena + 256, grain_);
+        bool arena_zeroed = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (!pool_on_ && !vram_physical_ && luid_valid_ && expert_cap_ < 0) {
+            const size_t cliff_margin =
+                std::min(reserve, post_cache + (size_t(opt_.batch > 0 ? 192 : 128) << 20));
+            vmm_map_wddm_guarded(arena_, arena + 256, arena_piece, reserve, "the expert cache", /*zero_pieces=*/true,
+                                 cliff_margin);
+            arena_zeroed = (before_arena == 0 && arena_.mapped > 0);
             arena = arena_.mapped > 256 ? arena_.mapped - 256 : 0;
-            if (expert_cap_ > 0 && arena < all) short_of(arena, all);
             if (arena == 0) return;
+        } else
+#endif
+        {
+            try {
+                vmm_map(arena_, arena + 256, arena_piece, "the expert cache");
+            } catch (const std::runtime_error&) {   // the card may not have it all (grow_cache() is just as tolerant)
+                if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
+                    dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
+                arena = arena_.mapped > 256 ? arena_.mapped - 256 : 0;
+                if (expert_cap_ > 0 && arena < all) short_of(arena, all);
+                if (arena == 0) return;
+            }
         }
         if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
             dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
         exp_ = (uint8_t*) arena_.base;
-        budget_ = free_b - reserve + other_rows();   // when it holds every expert, the rest goes to the rows first
+        const bool wddm_capped = arena_zeroed && (wddm_cliff_cap_ > 0 || arena_.mapped < wanted_arena);
+        budget_ = (wddm_capped ? arena_.mapped : (free_b - reserve)) + other_rows();
         for (const Kv& k : kv_) budget_ += k.mapped;
         for (const Kv& k : kv_lazy_) budget_ += k.mapped;
+        if (!arena_zeroed) zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
     } else {
         exp_ = (uint8_t*) dmalloc(arena + 256, "the expert cache");
-    }
 #if defined(STRATA_GPU_METAL)
-    metal_cache_bytes_ = arena + 256;
-    if (!opt_.metal_balanced)
+        metal_cache_bytes_ = arena + 256;
+        if (!opt_.metal_balanced)
 #endif
-    zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
+        zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
+    }
     // Which experts is by value; where they go is by layer, a layer's side by side in the experts' order.
     std::vector<Cand> taken;
     size_t room = arena;
@@ -6365,6 +6558,7 @@ void Engine::resize_card_cache(int mib) {
         ck(cudaFree(exp_), "resize");
         exp_ = nullptr;
     }
+    wddm_cliff_cap_ = 0;
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = 0;
 #endif
@@ -6597,7 +6791,40 @@ bool Engine::mind_card_vram(bool allow_grow) {
         const size_t need_arena = target > released ? target - released : 0;
         if (need_arena > 0 && arena_.mapped > 0) {
             const size_t had = arena_.mapped;
-            shrink_cache(need_arena);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!pool_on_ && !vram_physical_ && luid_valid_ && need_arena > 2 * kArenaPiece) {
+                // Stepwise shrink under WDDM: if DXGI budget snap-collapsed from crossing the multi-process
+                // contention cliff, freeing a few pieces restores full budget and preserves most of the cache.
+                size_t cur_need = need_arena;
+                constexpr uint64_t kRecoverJump = uint64_t(256) << 20;
+                uint64_t raw_b0 = 0, raw_u0 = 0;
+                std::string why0;
+                const bool raw_ok0 =
+                    strata::platform::gpu_local_memory_budget(luid_, raw_b0, raw_u0, why0) && raw_b0 > 0;
+                while (cur_need > 0 && arena_.mapped > 0) {
+                    const size_t before_step = arena_.mapped;
+                    shrink_cache(std::min(cur_need, 2 * kArenaPiece));
+                    if (arena_.mapped >= before_step) break;
+                    sync_st("vram pressure");
+                    uint64_t raw_b = 0, raw_u = 0;
+                    std::string why;
+                    if (raw_ok0 &&
+                        strata::platform::gpu_local_memory_budget(luid_, raw_b, raw_u, why) &&
+                        raw_b >= raw_b0 + kRecoverJump) {
+                        wddm_cliff_cap_ =
+                            (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
+                        raw_b0 = raw_b;
+                    }
+                    const VramBudgetSnapshot snap_now = query_vram_snapshot(0, /*force=*/true);
+                    const VramPressureDecision dec_now = evaluate_vram_budget(cfg, snap_now);
+                    if (dec_now.action != VramPressureAction::ShrinkAndFree) break;
+                    cur_need = (size_t) dec_now.shrink_target_bytes;
+                }
+            } else
+#endif
+            {
+                shrink_cache(need_arena);
+            }
             if (pool_on_ && arena_.mapped < had && !vpool_.empty()) {
                 size_t rel = 0;
                 vpool_release(std::min(need_arena, had - arena_.mapped), &rel);
@@ -6801,17 +7028,7 @@ void Engine::take_prompt(int need_rows) {
     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-#ifdef _WIN32
-    if (!pool_on_ && !vram_physical_ && luid_valid_) {
-        uint64_t dxgi_budget = 0, dxgi_usage = 0;
-        std::string why;
-        if (strata::platform::gpu_local_memory_budget(luid_, dxgi_budget, dxgi_usage, why)) {
-            const size_t dxgi_free =
-                dxgi_budget > dxgi_usage ? (size_t) std::min<uint64_t>(dxgi_budget - dxgi_usage, SIZE_MAX) : 0;
-            free_b = std::min(free_b, dxgi_free);
-        }
-    }
-#endif
+    free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -6903,6 +7120,7 @@ void Engine::widen_stage(bool two_layers) {
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -7007,6 +7225,20 @@ void Engine::end_read() {
     if (dense_tc_ && dense_tc_->has_scratch()) {
         sync_st("dense_tc release");
         dense_tc_->release();
+    }
+#endif
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Release large page-locked prompt residual buffers (512 MiB..2 GiB at 16K..64K context) once a read ends
+    // when Windows commit/available RAM is tight, restoring commit headroom before decode begins without
+    // triggering severe host-RAM eviction of resident PLE or hot decode experts.
+    if (h_res_buf_.ptr && h_res_buf_.bytes >= (size_t(256) << 20)) {
+        const size_t avail_now = ram_available();
+        const size_t floor_now = host_min_free_bytes_ ? (size_t) host_min_free_bytes_ : (size_t(3) << 30);
+        if (avail_now > 0 && avail_now < floor_now) {
+            if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "end_read h_res");
+            sync_st("end_read h_res");
+            free_h_res();
+        }
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -7244,12 +7476,30 @@ int Engine::grow_cache(size_t bytes, bool later) {
         }
     }
     if (cands.empty()) return 0;
-    try {
-        vmm_map(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, "the expert cache");
-    } catch (const std::runtime_error&) {
+    const size_t old_mapped = arena_.mapped;
+    bool newly_zeroed = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!pool_on_ && !vram_physical_ && luid_valid_) {
+        const VramBudgetConfig vcfg = vram_budget_config();
+        const size_t grow_margin =
+            (size_t) std::max(vcfg.grow_reserve_bytes, vcfg.wddm_floor_bytes) + 2 * kv_step_bytes();
+        vmm_map_wddm_guarded(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, grow_margin,
+                             "the expert cache", /*zero_pieces=*/true);
+        newly_zeroed = true;
+    } else
+#endif
+    {
+        try {
+            vmm_map(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, "the expert cache");
+        } catch (const std::runtime_error&) {
+        }
     }
     if (arena_.mapped < exp_at_ + kTail) return 0;
-    zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
+    if (newly_zeroed) {
+        if (old_mapped > exp_at_) zero_vram(exp_ + exp_at_, old_mapped - exp_at_);
+    } else {
+        zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
+    }
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
     std::vector<Cand> taken;
@@ -11006,7 +11256,7 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
         const Layer& L = layers_[il];
         if (!L.moe) continue;
         if (target_free) {
-            const size_t available = ram_available();
+            const size_t available = ram_available_phys();
             if (!available || available >= target_free) break;
         }
         expert_runs(L, n_expert_, [&](int e) {
@@ -11018,7 +11268,7 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
 }
 
 void Engine::trim_soft_budget(uint64_t target_free) {
-    const size_t available = ram_available();
+    const size_t available = ram_available_phys();
     if (!available || available >= target_free || kept_.empty()) return;
     std::lock_guard<std::mutex> l(swap_m_);
     trim_mapped_experts(false, target_free);
@@ -11081,8 +11331,19 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     // before evicting hot cold routed experts. Always invoke the hook so an active warmer stops even
     // when temporary scratch buffers already met target_bytes.
     {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+        // On Windows, read-only mapped tables (e.g. Qwen4 PLE) consume physical working set (ullAvailPhys),
+        // never pagefile commit (ullAvailPageFile). When physical RAM still has headroom above host_min_free_bytes_
+        // (only pagefile commit is tight), pass arch_target = 0 so background warmers stop without evicting
+        // resident PLE pages right before decode.
+        const size_t phys_now = host_min_free_bytes_ ? ram_available_phys() : 0;
+        const bool phys_ok = (host_min_free_bytes_ > 0 && phys_now >= host_min_free_bytes_);
+        const size_t arch_target =
+            phys_ok ? 0 : (target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0));
+#else
         const size_t arch_target =
             target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0);
+#endif
 #ifdef _WIN32
         const size_t avail_before = (target_bytes != SIZE_MAX && arch_target > 0) ? ram_available() : 0;
 #endif
@@ -15242,6 +15503,58 @@ void Engine::prefetch_layer_cold_experts(int il) const {
     }
     const int cap = std::min<int>((int) cold.size(), 64);
     prefetch_expert_pages(L, cold.data(), cap);
+}
+
+std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il) const {
+    std::vector<std::pair<const uint8_t*, size_t>> spans;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!gg_ || target_il < 0 || target_il >= n_layer_ || (size_t) target_il >= layers_.size()) return spans;
+    const Layer& TL = layers_[(size_t) target_il];
+    if (!TL.moe || TL.slot.empty()) return spans;
+    std::vector<std::pair<const uint8_t*, size_t>> runs;
+    expert_runs(
+        TL, n_expert_,
+        [&](int e) {
+            return !TL.slot[(size_t) e] && !pool_has(target_il, e) && !mirror(target_il, e);
+        },
+        [&](const uint8_t* p, size_t bytes) { runs.emplace_back(p, bytes); });
+    std::sort(runs.begin(), runs.end());
+    constexpr size_t kGap = size_t(1) << 20;
+    int last_file = -1;
+    for (const auto& [p, bytes] : runs) {
+        const int cur_file = gg_->place(p).first;
+        if (cur_file < 0) continue;
+        const uint8_t* end = spans.empty() ? nullptr : spans.back().first + spans.back().second;
+        if (end && cur_file == last_file && p >= end && (size_t) (p - end) <= kGap) {
+            spans.back().second = (size_t) (p + bytes - spans.back().first);
+        } else {
+            spans.emplace_back(p, bytes);
+            last_file = cur_file;
+        }
+    }
+#else
+    (void) target_il;
+#endif
+    return spans;
+}
+
+void Engine::win_release_cold_layer_pages(int il) const {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!soft_mmap_ || all_cached() || kept_.empty() || il < 0 || il >= n_layer_ || (size_t) il >= layers_.size())
+        return;
+    const Layer& FL = layers_[(size_t) il];
+    if (!FL.moe || FL.slot.empty()) return;
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    expert_runs(
+        FL, n_expert_,
+        [&](int e) {
+            const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+            return !FL.slot[(size_t) e] && !kept_[x] && (!locks_ready || locked_.empty() || !locked_[x]);
+        },
+        drop_pages);
+#else
+    (void) il;
+#endif
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -20467,6 +20780,24 @@ void Engine::run(const int32_t* tokens, int n) {
         for (int il = lo_; il < hi_; il = next_layer(il)) ++visits;
     }
     int v = 0;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    // Single-pack batched prefills (e.g. 512-1024 token slices under --batch 2) also route across nearly all
+    // cold experts per layer: overlap sequential read_ahead() of layer il+1 and release finished layer's cold
+    // working set pages just like Engine::read().
+    const bool win_run_ahead =
+        !in_read_ && n >= 256 && mmq_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
+    std::atomic<bool> win_run_cancel{false};
+    std::jthread win_run_thread;
+    int win_run_il = -1;
+    struct WinRunAheadGuard {
+        std::atomic<bool>& cancel;
+        std::jthread& thr;
+        ~WinRunAheadGuard() {
+            cancel.store(true, std::memory_order_relaxed);
+            if (thr.joinable()) thr.join();
+        }
+    } win_run_guard{win_run_cancel, win_run_thread};
+#endif
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         if (eval_abort_ && v > 0 && !(*eval_abort_)(v, visits)) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "abort");
@@ -20478,6 +20809,39 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         ++v;
         Layer& L = layers_[(size_t) il];
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (win_run_ahead && il < n_layer_ && L.moe && batched(L, n)) {
+            if (win_run_il == il) {
+                if (win_run_thread.joinable()) win_run_thread.join();
+                win_run_il = -1;
+            } else {
+                if (win_run_thread.joinable()) {
+                    win_run_cancel.store(true, std::memory_order_relaxed);
+                    win_run_thread.join();
+                    win_run_cancel.store(false, std::memory_order_relaxed);
+                    win_run_il = -1;
+                }
+                const auto cur_spans = win_cold_expert_spans(il);
+                for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_run_cancel);
+            }
+            const int lim = std::min(hi_, n_layer_);
+            for (int next_il = il + 1; next_il < lim; ++next_il) {
+                if (!layers_[(size_t) next_il].moe) continue;
+                auto next_spans = win_cold_expert_spans(next_il);
+                if (!next_spans.empty()) {
+                    win_run_il = next_il;
+                    win_run_thread = std::jthread(
+                        [spans = std::move(next_spans), model = gg_.get(), &win_run_cancel]() {
+                            for (const auto& [p, bytes] : spans) {
+                                if (win_run_cancel.load(std::memory_order_relaxed)) break;
+                                read_ahead_cancellable(p, bytes, *model, win_run_cancel);
+                            }
+                        });
+                }
+                break;
+            }
+        }
+#endif
         const bool early_bell = bell_ && bell_early_ring() && card && L.moe && !batched(L, n);
         if (early_bell) {
             prefetch_layer(il, n);
@@ -20563,6 +20927,11 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
         tail(il, n, (size_t) n - 1);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (win_run_ahead && il < n_layer_ && L.moe && batched(L, n)) {
+            win_release_cold_layer_pages(il);
+        }
+#endif
     }
     if (pending.active) {
         defer_finish(pending);
@@ -23701,6 +24070,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     } dq_cache_read_guard{n_packs >= 2, st_};
 #endif
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    // On Windows with offloaded cold experts, mmap page faults during stage() read at ~100-350 MB/s (32 KiB
+    // random faults across 16 threads). Overlap sequential 8 MiB ReadFile warm-up (read_ahead_cancellable()) of
+    // layer il+1 behind layer il's multi-pack GPU compute, then VirtualUnlock layer il's non-kept cold pages back
+    // to Windows Standby RAM so working set never blows past host RAM or evicts hot decode experts.
+    const bool win_layer_ahead =
+        (n_packs >= 2) && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
+    std::atomic<bool> win_ahead_cancel{false};
+    std::jthread win_ahead_thread;
+    int win_ahead_il = -1;
+    struct WinAheadGuard {
+        std::atomic<bool>& cancel;
+        std::jthread& thr;
+        ~WinAheadGuard() {
+            cancel.store(true, std::memory_order_relaxed);
+            if (thr.joinable()) thr.join();
+        }
+    } win_ahead_guard{win_ahead_cancel, win_ahead_thread};
+#endif
     try {
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
@@ -23716,6 +24104,39 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = pos0;
                 return false;
             }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe) {
+                if (win_ahead_il == il) {
+                    if (win_ahead_thread.joinable()) win_ahead_thread.join();
+                    win_ahead_il = -1;
+                } else {
+                    if (win_ahead_thread.joinable()) {
+                        win_ahead_cancel.store(true, std::memory_order_relaxed);
+                        win_ahead_thread.join();
+                        win_ahead_cancel.store(false, std::memory_order_relaxed);
+                        win_ahead_il = -1;
+                    }
+                    const auto cur_spans = win_cold_expert_spans(il);
+                    for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_ahead_cancel);
+                }
+                const int lim = std::min(hi_, n_layer_);
+                for (int next_il = il + 1; next_il < lim; ++next_il) {
+                    if (!layers_[(size_t) next_il].moe) continue;
+                    auto next_spans = win_cold_expert_spans(next_il);
+                    if (!next_spans.empty()) {
+                        win_ahead_il = next_il;
+                        win_ahead_thread = std::jthread(
+                            [spans = std::move(next_spans), model = gg_.get(), &win_ahead_cancel]() {
+                                for (const auto& [p, bytes] : spans) {
+                                    if (win_ahead_cancel.load(std::memory_order_relaxed)) break;
+                                    read_ahead_cancellable(p, bytes, *model, win_ahead_cancel);
+                                }
+                            });
+                    }
+                    break;
+                }
+            }
+#endif
 #if defined(STRATA_GPU_METAL)
             if (n_packs >= 2) {
                 if (il < n_layer_) {
@@ -23988,6 +24409,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe) {
+                win_release_cold_layer_pages(il);
+            }
+#endif
         }
         if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
@@ -24160,6 +24586,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = wddm_clamp_free_bytes(free_b);
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
@@ -24197,6 +24624,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = wddm_clamp_free_bytes(free_b);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
