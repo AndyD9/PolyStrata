@@ -3869,9 +3869,9 @@ void auto_shared_prefix_cow_disk_seam() {
               "Test D: evicted disk-backed CoW max_reach returns 300 for partial 350-token match");
         check(kept.max_reach(q_full) == 600,
               "Test D: evicted disk-backed CoW max_reach returns 600 for full >600-token match");
-        // Exact-length (n == 600) also cannot resume at 600 (must leave >=1 token to eval).
-        check(kept.max_reach(sys600) == 0,
-              "Test D: evicted disk-backed CoW max_reach returns 0 when prompt length == prefix length");
+        // Exact-length (n == 600) cannot resume at the endpoint, but can use the internal 300-token mark.
+        check(kept.max_reach(sys600) == 300,
+              "Test D: exact-length match falls back to the 300-token checkpoint");
 
         // Confirm resume() agrees on the indexed partial mark and hydrates once.
         check(run_req(e, kept, q_partial, 300) == 300 && load_calls == 1,
