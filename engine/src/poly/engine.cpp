@@ -2015,7 +2015,8 @@ size_t Engine::pool_bytes_total() const {
            prompt_map_.mapped + work_map_.mapped;
 }
 
-size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const {
+size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses,
+                                       const int* multi_n_drafts) const {
     if (!vmm_ || !opt_.kv_grow) return 0;
     size_t total_more = 0;
     for (int i = 0; i < n; ++i) {
@@ -2023,7 +2024,7 @@ size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* gu
         const int64_t s_pos = (s == bound_) ? pos_ : seqs_[(size_t) s].pos;
         const int64_t s_kv_rows = (s == bound_) ? kv_rows_ : seqs_[(size_t) s].kv_rows;
         const std::vector<Kv>& s_kv = (s == bound_) ? kv_ : seqs_[(size_t) s].kv;
-        const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+        const int m = multi_n_drafts ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         const int64_t end = s_pos + m;
         if (s_kv.empty() || end <= s_kv_rows) continue;
         if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
@@ -3536,6 +3537,9 @@ void Engine::abandon_pending() {
     step_seqs_.clear();
     step_rows_.clear();
     step_snap_idx_.clear();
+    step_first_.clear();
+    step_pos0_.clear();
+    step_ro_verify_ = false;
     win_ = 0;
     if (next_) next_->abandon_pending();
 }
@@ -9886,10 +9890,16 @@ void Engine::alloc() {
         step_h_ = (float*) dmalloc(2 * size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
-    // window()'s, step()'s (two rows a sequence with guesses), and sliced all-logits evaluation
+    // window()'s, step()'s (two rows a sequence with guesses, or up to kStageRows-1 for Metal multi-draft), and all-logits
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
+#if defined(STRATA_GPU_METAL)
+    const int metal_multi_rows =
+        (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, kStageRows - 1) : 0;
+#else
+    constexpr int metal_multi_rows = 0;
+#endif
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
+        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows, metal_multi_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -9898,8 +9908,10 @@ void Engine::alloc() {
     if (const auto* hv = static_cast<const float*>(gpu::host_view(wlogits_))) {
         wlogits_host_ = hv;
     }
-#endif
+    const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? (size_t) std::min(rows_, 64) : 0u);
+#else
     const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? 16u : 0u);
+#endif
     d_picks_rows_ = (int) pick_rows;
     d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
     h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
@@ -9986,8 +9998,14 @@ void Engine::alloc() {
 #endif
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
+#if defined(STRATA_GPU_METAL)
+    const size_t at_rows = (size_t) std::max({opt_.window, most_step, metal_multi_rows,
+                                              (bell_multi_ && bells()) ? kBellMaxRows : 1,
+                                              ro_verify_supported() ? std::min(rows_, 64) : 1});
+#else
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
                                               ro_verify_supported() ? 16 : 1});
+#endif
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
     h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
@@ -11725,7 +11743,11 @@ int Engine::far_rows() const {
 
 int Engine::card_rows() const {
     const int base = far_rows();
-#if !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    if (ro_verify_supported() && (block_guess_ || (opt_.batch > 0 && !opt_.draft_model.empty()))) {
+        return std::max(base, std::min(rows_, kStageRows - 1) * n_used_);
+    }
+#elif !defined(STRATA_GPU_SYCL)
     if (ro_verify_supported() && block_guess_) {
         return std::max(base, std::max(opt_.window, 15) * n_used_);
     }
@@ -20733,6 +20755,17 @@ int Engine::step_rows_alone() const {
 }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    step_impl(seqs, tokens, n, guesses, nullptr, nullptr, 0);
+}
+
+void Engine::step_multi(const int* seqs, const int32_t* tokens, int n, const int32_t* drafts_flat,
+                        const int* n_drafts, int draft_stride) {
+    step_impl(seqs, tokens, n, nullptr, drafts_flat, n_drafts, draft_stride);
+}
+
+void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
+                       const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride) {
+    const bool is_multi = (multi_drafts != nullptr && multi_n_drafts != nullptr);
     full_graph_synced_ = false;
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
@@ -20742,6 +20775,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         bool& on;
         ~InStep() { on = false; }
     } in_step{in_step_ = true}, in_step_guesses{in_step_guesses_ = false};
+    struct RoVerifyOff {
+        bool& on;
+        ~RoVerifyOff() { on = false; }
+    } ro_off{ro_verify_};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -20756,6 +20793,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     step_launch_n_ = n;
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
+    if (is_multi && (guesses || split_ || next_))
+        throw std::logic_error("step_multi: single-card multi-draft only");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     if (win_ > 0) throw std::logic_error("step: a window's tokens are not kept yet (keep())");
     OnCard here(device_, split_);
@@ -20771,26 +20810,40 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     mind_card_vram(/*allow_grow=*/false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
     bool any_guess = false;
+    int total_rows_check = 0;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step: no such sequence, or one twice");
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
-        const int m = guesses && guesses[i] >= 0 ? 2 : 1;
-        if (m == 2) any_guess = true;
+        const int m = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
+        if (is_multi && multi_n_drafts[i] > multi_stride)
+            throw std::logic_error("step_multi: n_drafts exceeds draft_stride");
+        if (m > 1) any_guess = true;
+        total_rows_check += m;
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    }
+    if (is_multi) {
+        if (total_rows_check > std::min(rows_, wlogits_rows_) ||
+            (picks && total_rows_check > d_picks_rows_) ||
+            !ro_verify_seqs_active(total_rows_check)) {
+            throw std::logic_error("step_multi: rows exceed multi-seq RO verify capacity");
+        }
+        on_before_step_multi();
+        ro_verify_ = true;
     }
     on_before_step(seqs, n);
     if (opt_.basinkv_pool_mib != 0) {
         // Paged BasinKV: promise the cold blocks this step may take, before any state changes (KvFull otherwise).
         std::vector<int> toks((size_t) n);
-        for (int i = 0; i < n; ++i) toks[(size_t) i] = guesses && guesses[i] >= 0 ? 2 : 1;
+        for (int i = 0; i < n; ++i)
+            toks[(size_t) i] = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         reserve_cold_all(seqs, toks.data(), n);
     }
     // Only mark speculative-guess mode when at least one sequence actually carries a draft token.
     // Preserves Contract S1 for downstream consensus routing (which skips draft-polluted steps via !in_step_guesses_).
     in_step_guesses_ = any_guess;
-    const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses);
+    const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses, is_multi ? multi_n_drafts : nullptr);
     if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
         end_read();
         if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true))
@@ -20837,20 +20890,30 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     std::vector<float*> rsnap;
     std::vector<int> rsnap_slot;
     std::vector<int> snap_idx((size_t) n, -1);
+    std::vector<int> multi_first((size_t) n, 0);
+    std::vector<int> multi_rows((size_t) n, 1);
+    std::vector<int64_t> multi_pos0((size_t) n, 0);
     int next_snap_slot = 0;
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
-        const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+        const int m = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         if (pos_ + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
-        if (m == 2 && rec_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
+        if (!is_multi && m == 2 && rec_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
             throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
         cover(pos_ + m);
-        const int slot = (m == 2 && rec_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
+        const int slot = (!is_multi && m == 2 && rec_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
         snap_idx[(size_t) i] = slot;
+        multi_first[(size_t) i] = (int) rseq.size();
+        multi_rows[(size_t) i] = m;
+        multi_pos0[(size_t) i] = pos_;
         for (int j = 0; j < m; ++j) {
             rseq.push_back(seqs[i]);
-            rtok.push_back(j ? guesses[i] : tokens[i]);
+            if (is_multi) {
+                rtok.push_back(j == 0 ? tokens[i] : multi_drafts[(size_t) i * (size_t) multi_stride + (size_t) (j - 1)]);
+            } else {
+                rtok.push_back(j ? guesses[i] : tokens[i]);
+            }
             at.push_back(pos_ + j);
             const bool take_snap = (j == 0 && slot >= 0);
             rsnap.push_back(take_snap ? static_cast<float*>(snap_ptr(step_snap_, (size_t) slot * snap_stride_))
@@ -21056,6 +21119,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         const int64_t keep = pos_;
         std::vector<int> wkey{R, picks ? (keep_logits ? 2 : 1) : 0,
                               bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        if (is_multi || ro_verify_) wkey.push_back((is_multi ? 2 : 0) | (ro_verify_ ? 1 : 0));
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) wkey.push_back(bell_chunk);
@@ -21064,7 +21128,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             pos_ = at[(size_t) i];
             wkey.push_back(rseq[(size_t) i]);
             wkey.push_back(rsnap_slot[(size_t) i]);
-            wkey.push_back(guesses ? (1 + (int) snap_dtype_) : 0);
+            wkey.push_back(is_multi ? 10 : (guesses ? (1 + (int) snap_dtype_) : 0));
             for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
         }
         pos_ = keep;
@@ -21723,6 +21787,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
     }
     recorded_ = recorded_ || prev_recorded;
+    if (is_multi) {   // keep_step_multi() commits RO-GDN states and settles positions
+        step_seqs_.assign(seqs, seqs + n);
+        step_rows_ = std::move(multi_rows);
+        step_first_ = std::move(multi_first);
+        step_pos0_ = std::move(multi_pos0);
+        step_snap_idx_.clear();
+        step_tok_.clear();
+        step_ro_verify_ = true;
+        use(home);
+        return;
+    }
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
         step_rows_.assign((size_t) n, 1);
@@ -21847,6 +21922,46 @@ void Engine::keep_step(const int* kept) {
         record_gate_accept(gate_offered, gate_accepted);
     }
     check_snap_overflow_and_fallback();
+    hold(home);
+}
+
+void Engine::keep_step_multi(const int* kept) {
+    if (step_seqs_.empty() || !step_ro_verify_)
+        throw std::logic_error("keep_step_multi: no multi-draft step to keep");
+    OnCard here(device_, split_);
+    const int home = bound_;
+    struct RestoreBound {
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
+    const int n_seqs = (int) step_seqs_.size();
+    for (int i = 0; i < n_seqs; ++i) {
+        if (kept[i] < 1 || kept[i] > step_rows_[(size_t) i])
+            throw std::logic_error("keep_step_multi: kept count out of range");
+    }
+    commit_ro_verify_seqs(step_seqs_.data(), step_first_.data(), kept, n_seqs);
+    on_keep_step_multi(step_seqs_.data(), step_pos0_.data(), step_first_.data(), kept, step_rows_.data(), n_seqs);
+    for (int i = 0; i < n_seqs; ++i) {
+        const int k = kept[i], m = step_rows_[(size_t) i];
+        hold(step_seqs_[(size_t) i]);
+        if (k < m) on_keep_truncate(pos_ + k, k, m);
+        on_after_keep(pos_ + k);
+        pos_ += k;
+        draft_pos_ = pos_;
+        ahead_pos_ = -1;
+        stats_.tokens += k;
+    }
+    step_seqs_.clear();
+    step_rows_.clear();
+    step_first_.clear();
+    step_pos0_.clear();
+    step_snap_idx_.clear();
+    step_ro_verify_ = false;
     hold(home);
 }
 
@@ -22117,7 +22232,11 @@ bool Engine::prefill_fast_enabled() noexcept {
 bool Engine::hybrid_df2_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_HYBRID_DF2");
+#if defined(STRATA_GPU_METAL)
+        return !(v && v[0] == '0');
+#else
         return v && v[0] == '1';
+#endif
     }();
     return on;
 }
@@ -24014,8 +24133,13 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     OnCard here(device_, split_);
     if (t < kStageRows) end_read();
 
-    // Zero-replay read-only GDN burst verify when t < kStageRows and ro_verify_active(t) (no snap_ copy or full re-run!).
+    // Zero-replay read-only GDN burst verify whenever ro_verify_active(t) (up to 64 rows on all-cached Metal;
+    // no snap_ copy or full 40-layer re-run on partial accepts!).
+#if defined(STRATA_GPU_METAL)
+    const bool use_ro_burst = !draft_ && t >= 2 && ro_verify_active(t);
+#else
     const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
+#endif
     if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes())) {
         throw std::logic_error("burst_window: snap_ buffer too small for recurrent state backup");
     }

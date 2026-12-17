@@ -185,6 +185,42 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    static constexpr int kMaxBatchSlots = 8;
+
+    /// One concurrent slot's request inside a batched `draft_slots()` call.
+    struct SlotDraftItem {
+        int slot = 0;                ///< ring slot index in [0, n_slot_rings())
+        const float* taps = nullptr; ///< [n_new][n_taps * N] fp32 on device (may be null if n_new == 0)
+        int n_new = 0;               ///< new accepted context rows to ingest for this slot (0..kMaxRows)
+        int64_t pos0 = 0;            ///< start position of taps if n_new > 0, else anchor position s
+        int32_t anchor = 0;          ///< anchor token at position s = pos0 + n_new
+        int32_t* drafts = nullptr;   ///< output [ndraft] drafted tokens
+        float* probs = nullptr;      ///< output [ndraft] selector probabilities (may be null)
+    };
+
+#if defined(STRATA_GPU_METAL)
+    /// Allocate contiguous multi-slot KV rings (`n_slots` in 1..kMaxBatchSlots+1; slot 0 aliases the default ring).
+    bool init_slot_rings(int n_slots, std::string& err);
+    int n_slot_rings() const;
+    void reset_slot(int slot);
+    bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    /// Batched multi-slot context ingest + block forward + LM head + selector (reads all weights ONCE across `n_items` slots).
+    bool draft_slots(const SlotDraftItem* items, int n_items, int ndraft_req, std::string& err);
+#else
+    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
+    int n_slot_rings() const { return 1; }
+    void reset_slot(int slot) { if (slot == 0) reset(); }
+    bool copy_slot_ring(int, int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+        return slot == 0 ? context(taps_dev, n, pos0, err) : false;
+    }
+    bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+        err = "dflash2_poly: draft_slots Metal-only";
+        return false;
+    }
+#endif
+
 #if !defined(STRATA_GPU_SYCL)
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
