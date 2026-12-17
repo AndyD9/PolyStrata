@@ -257,6 +257,70 @@ exit 0
         self.assertNotEqual(r_bad.returncode, 0)
         self.assertIn("engine_source_hash", r_bad.stderr)
 
+    def test_run_smoke_uses_cuda_stub_when_libcuda_missing(self):
+        _write_exec(self.stage / "strata-poly", """#!/bin/sh
+IFS=:
+for dir in ${LD_LIBRARY_PATH:-}; do
+  if [ -n "$dir" ] && [ -e "$dir/libcuda.so.1" ]; then
+    exit 2
+  fi
+done
+echo "strata-poly: error while loading shared libraries: libcuda.so.1: cannot open shared object file" >&2
+exit 127
+""")
+        _write_exec(self.stage / "strata-vision", """#!/bin/sh
+IFS=:
+for dir in ${LD_LIBRARY_PATH:-}; do
+  if [ -n "$dir" ] && [ -e "$dir/libcuda.so.1" ]; then
+    echo 0.1.66
+    exit 0
+  fi
+done
+echo "strata-vision: error while loading shared libraries: libcuda.so.1: cannot open shared object file" >&2
+exit 127
+""")
+        stub_dir = self.root / "cuda-stubs"
+        stub_dir.mkdir()
+        stub_lib = stub_dir / "libcuda.so"
+        stub_lib.write_bytes(b"stub-libcuda")
+        smoke_tmp = self.root / "smoke-tmp"
+        smoke_tmp.mkdir()
+        fake_ldd = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n\tlibcuda.so.1 => not found"
+
+        # With CUDA_STUB_LIB supplied, smoke passes and cleans up the temporary symlink dir
+        r = self._run(
+            str(self.stage),
+            env_extra={
+                "RUN_SMOKE": "1",
+                "FAKE_LDD": fake_ldd,
+                "CUDA_STUB_LIB": str(stub_lib),
+                "LD_LIBRARY_PATH": "",
+                "TMPDIR": str(smoke_tmp),
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(
+            "PASS: runtime smoke checks (strata-poly --help rc=2, strata-vision --version rc=0)",
+            r.stdout,
+        )
+        self.assertEqual(list(smoke_tmp.iterdir()), [])
+
+        # Without CUDA_STUB_LIB, missing libcuda.so.1 fails with exit 127 and captured stderr
+        r_fail = self._run(
+            str(self.stage),
+            env_extra={
+                "RUN_SMOKE": "1",
+                "FAKE_LDD": fake_ldd,
+                "CUDA_STUB_LIB": "",
+                "LD_LIBRARY_PATH": "",
+                "TMPDIR": str(smoke_tmp),
+            },
+        )
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertIn("strata-poly --help exited with unexpected status 127", r_fail.stderr)
+        self.assertIn("libcuda.so.1: cannot open shared object file", r_fail.stderr)
+        self.assertEqual(list(smoke_tmp.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

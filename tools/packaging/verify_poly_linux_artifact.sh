@@ -11,7 +11,8 @@
 #      archs=[75,80,86,89,120], cuda, optional toolkit=13, src, vision, vision_src, platform,
 #      commit, polystrata).
 #   6. Optional RUN_SMOKE=1 runs `strata-poly --help` (exit 0 or 2) and `strata-vision --version`
-#      (exit 0) using LD_LIBRARY_PATH (e.g. inside the CUDA 13 build container).
+#      (exit 0) using LD_LIBRARY_PATH (prepending /usr/local/cuda/lib64 if present, plus a temporary
+#      libcuda.so.1 -> CUDA_STUB_LIB symlink in GPU-less build containers where libcuda.so.1 is absent).
 #   7. Optional archive path verifies tar members (required BUILD.json, strata-poly, strata-vision;
 #      optional profiles/*.prof) and writes <archive>.sha256.
 #   8. Optional --emit-attestation <path> writes a machine-readable polystrata.g0-attestation/v1
@@ -41,6 +42,8 @@ Environment overrides:
   MAX_GLIBC           Maximum allowed GLIBC symbol version (default: 2.34)
   MAX_GLIBCXX         Maximum allowed GLIBCXX symbol version (default: 3.4.30)
   RUN_SMOKE           Set to 1 to run strata-poly --help and strata-vision --version (default: 0)
+  CUDA_STUB_LIB       Path to stub libcuda.so used during RUN_SMOKE=1 when host libcuda.so.1 is absent
+                      (default: /usr/local/cuda/lib64/stubs/libcuda.so; set empty to disable)
   EXPECTED_SRC        Require BUILD.json src to match this 16-hex hash
   EXPECTED_VISION_SRC Require BUILD.json vision_src to match this 16-hex hash
   EXPECTED_TAG        Require BUILD.json polystrata tag to match this value
@@ -111,6 +114,7 @@ ARCHIVE_PATH="${POSITIONAL[1]:-}"
 MAX_GLIBC="${MAX_GLIBC:-2.34}"
 MAX_GLIBCXX="${MAX_GLIBCXX:-3.4.30}"
 RUN_SMOKE="${RUN_SMOKE:-0}"
+CUDA_STUB_LIB="${CUDA_STUB_LIB-/usr/local/cuda/lib64/stubs/libcuda.so}"
 EXPECTED_SRC="${EXPECTED_SRC:-}"
 EXPECTED_VISION_SRC="${EXPECTED_VISION_SRC:-}"
 EXPECTED_TAG="${EXPECTED_TAG:-}"
@@ -251,16 +255,58 @@ for bin_name in "${REQUIRED_BINS[@]}"; do
   check_binary "${STAGE_DIR}/${bin_name}"
 done
 
+smoke_stub_dir=""
+cleanup_smoke_stub() {
+  if [[ -n "${smoke_stub_dir}" && -d "${smoke_stub_dir}" ]]; then
+    rm -rf "${smoke_stub_dir}"
+  fi
+}
+trap cleanup_smoke_stub EXIT
+
 if [[ "${RUN_SMOKE}" == "1" ]]; then
+  smoke_ld_path="${LD_LIBRARY_PATH:-}"
+  if [[ -d /usr/local/cuda/lib64 ]]; then
+    smoke_ld_path="/usr/local/cuda/lib64${smoke_ld_path:+:${smoke_ld_path}}"
+  fi
+  if [[ -n "${CUDA_STUB_LIB}" && -f "${CUDA_STUB_LIB}" ]]; then
+    poly_ldd="$("${LDD}" "${STAGE_DIR}/strata-poly" || true)"
+    if grep -qE 'libcuda\.so\.1[[:space:]]*=>[[:space:]]*not found' <<< "${poly_ldd}"; then
+      cuda_stub_lib="${CUDA_STUB_LIB}"
+      if [[ "${cuda_stub_lib}" != /* ]]; then
+        cuda_stub_lib="$(cd -- "$(dirname -- "${cuda_stub_lib}")" && pwd)/$(basename -- "${cuda_stub_lib}")"
+      fi
+      smoke_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/polystrata-cuda-stub.XXXXXX")"
+      ln -s "${cuda_stub_lib}" "${smoke_stub_dir}/libcuda.so.1"
+      smoke_ld_path="${smoke_stub_dir}${smoke_ld_path:+:${smoke_ld_path}}"
+    fi
+  fi
+
   set +e
-  "${STAGE_DIR}/strata-poly" --help >/dev/null 2>&1
+  poly_err="$(LD_LIBRARY_PATH="${smoke_ld_path}" "${STAGE_DIR}/strata-poly" --help 2>&1 >/dev/null)"
   poly_rc=$?
   set -e
   if [[ "${poly_rc}" -ne 0 && "${poly_rc}" -ne 2 ]]; then
     printf 'FAIL: strata-poly --help exited with unexpected status %s\n' "${poly_rc}" >&2
+    if [[ -n "${poly_err}" ]]; then
+      printf '%s\n' "${poly_err}" >&2
+    fi
     exit 1
   fi
-  "${STAGE_DIR}/strata-vision" --version >/dev/null
+
+  set +e
+  vision_err="$(LD_LIBRARY_PATH="${smoke_ld_path}" "${STAGE_DIR}/strata-vision" --version 2>&1 >/dev/null)"
+  vision_rc=$?
+  set -e
+  if [[ "${vision_rc}" -ne 0 ]]; then
+    printf 'FAIL: strata-vision --version exited with unexpected status %s\n' "${vision_rc}" >&2
+    if [[ -n "${vision_err}" ]]; then
+      printf '%s\n' "${vision_err}" >&2
+    fi
+    exit 1
+  fi
+
+  cleanup_smoke_stub
+  smoke_stub_dir=""
   printf 'PASS: runtime smoke checks (strata-poly --help rc=%s, strata-vision --version rc=0)\n' "${poly_rc}"
 fi
 
