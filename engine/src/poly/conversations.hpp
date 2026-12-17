@@ -307,8 +307,9 @@ public:
                 if (i < skip_auto.size() && skip_auto[i]) continue;
                 const PinnedEntry& p = auto_prefixes_[i];
                 const int64_t c = common(p.slot.seq, ids);
-                const int64_t f = p.disk_lazy ? disk_auto_reach(p, c, n, allow_exact)
-                                              : marked(p.slot, c, n, allow_exact);
+                const bool disk_only = p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id));
+                const int64_t f = disk_only ? disk_auto_reach(p, c, n, allow_exact)
+                                            : marked(p.slot, c, n, allow_exact);
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
                      (c > best_auto_same ||
@@ -374,7 +375,9 @@ public:
 #if STRATA_POLY_HAVE_DISK_STORE
                 if (const int64_t got = try_bcs_disk(best_auto_far); got > 0) return resumed(got);
 #endif
-                if (auto_prefixes_[best_auto].disk_lazy) {
+                const bool disk_only = auto_prefixes_[best_auto].disk_lazy ||
+                    (auto_prefixes_[best_auto].cow_id != 0 && !cow_has(auto_prefixes_[best_auto].cow_id));
+                if (disk_only) {
                     size_t idx = best_auto;
                     const DiskPrefixLoad hr = hydrate_disk_auto_prefix(idx);
                     if (hr == DiskPrefixLoad::corrupt) {
