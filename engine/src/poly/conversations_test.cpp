@@ -3395,11 +3395,12 @@ struct CowFake : Fake {
     bool cow_enabled = true;
     bool fail_next_mount = false;
     uint64_t next_cow_id = 0;
-    std::unordered_map<uint64_t, CowSnap> snaps;
+    mutable std::unordered_map<uint64_t, CowSnap> snaps;
     int64_t cow_capture_calls = 0;
     int64_t cow_mount_calls = 0;
     int64_t cow_mount_fail_calls = 0;
     int64_t cow_release_calls = 0;
+    mutable bool evict_after_next_has = false;
     std::vector<uint64_t> released_ids;   // every release_cow_prefix() call, live id or not
 
     bool supports_cow_prefix() const { return cow_enabled; }
@@ -3434,7 +3435,15 @@ struct CowFake : Fake {
         at = n;
         return true;
     }
-    bool has_cow_prefix(uint64_t id) const { return snaps.find(id) != snaps.end(); }
+    bool has_cow_prefix(uint64_t id) const {
+        const auto it = snaps.find(id);
+        const bool found = it != snaps.end();
+        if (found && evict_after_next_has) {
+            snaps.erase(it);  // Simulate Tier-1 eviction between pruning and candidate selection.
+            evict_after_next_has = false;
+        }
+        return found;
+    }
     size_t cow_prefix_bytes(uint64_t id) const {
         auto it = snaps.find(id);
         return it != snaps.end() ? it->second.index_bytes : 0u;
@@ -3858,24 +3867,23 @@ void auto_shared_prefix_cow_disk_seam() {
         check(kept.max_reach(q_partial) == 300, "Test D: live CoW max_reach sees intermediate mark 300");
         check(kept.max_reach(q_full) == 600, "Test D: live CoW max_reach sees full 600");
 
-        // Evict CoW snapshot from BasinKV pool: resume() will dehydrate to lazy ({600, nullptr}).
+        // Simulate BasinKV Tier-1 evicting the snapshot after resume()'s initial prune check.
         const uint64_t cid = e.snaps.begin()->first;
-        e.evict_cow_id(cid);
-        check(!e.has_cow_prefix(cid), "Test D: CoW snapshot evicted");
-
-        // The disk index still exposes the indexed 300-token mark after CoW eviction.
-        // resume() must select that mark, hydrate the file, and report the same reach.
+        e.evict_after_next_has = true;
+        check(run_req(e, kept, q_partial, 300) == 300 && load_calls == 1 && e.cow_mount_calls == 0,
+              "Test D: candidate selection detects CoW eviction and hydrates from the indexed 300-token mark");
+        check(e.snaps.empty() && cid != 0, "Test D: simulated Tier-1 eviction removed the CoW snapshot");
         check(kept.max_reach(q_partial) == 300,
-              "Test D: evicted disk-backed CoW max_reach returns 300 for partial 350-token match");
+              "Test D: hydrated entry retains its 300-token partial reach");
         check(kept.max_reach(q_full) == 600,
-              "Test D: evicted disk-backed CoW max_reach returns 600 for full >600-token match");
+              "Test D: hydrated entry retains its 600-token endpoint reach");
         // Exact-length (n == 600) cannot resume at the endpoint, but can use the internal 300-token mark.
         check(kept.max_reach(sys600) == 300,
               "Test D: exact-length match falls back to the 300-token checkpoint");
 
-        // Confirm resume() agrees on the indexed partial mark and hydrates once.
+        // The first request checksum-verified the file; the next matching request stays in host memory.
         check(run_req(e, kept, q_partial, 300) == 300 && load_calls == 1,
-              "Test D: partial match hydrates and resumes at its 300-token disk checkpoint");
+              "Test D: subsequent partial match reuses the hydrated checkpoint");
         check(kept.auto_prefix_disk_lazy_count() == 0,
               "Test D: partial resume leaves the verified entry hydrated");
         check(run_req(e, kept, noise, -1) == 0, "Test D: wipe cur_ before full match");
