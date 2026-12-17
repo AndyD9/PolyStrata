@@ -1594,12 +1594,16 @@ struct Session {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
                         const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
-                        // Quantize RO-verify burst size to {12, 15} (matching Tier 3) so CUDA Graph capture never thrashes
-                        // across 9/10/11/13/14; shorter matches run inside the already-captured most=8 graph.
+                        // Quantize RO-verify burst size to tile-aligned buckets ({12, 15, 31, 63} on Metal wide-M RO,
+                        // {12, 15} otherwise) so graph capture never thrashes across intermediate lengths.
                         const int allowed = grammar && grammar->active()
                                                 ? 1 + grammar->prune_drafts(sam_buf.data(), burst_want - 1)
                                                 : burst_want;
+#if defined(STRATA_GPU_METAL)
+                        const int bt = allowed >= 63 ? 63 : (allowed >= 31 ? 31 : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0)));
+#else
                         const int bt = allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0);
+#endif
                         if (bt > most) {
                             w[0] = t;
                             std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);
@@ -4000,6 +4004,232 @@ int serve(Session& ss) {
             bdec_t0 = Clock::now();
             bdec_st0 = engine.stats();
         }
+#if defined(STRATA_GPU_METAL)
+        // Multi-slot batched DFlash2 concurrent speculation (Metal): draft k tokens per active slot in one
+        // batched drafter pass, verify all slots in one step_multi() pass (RO-GDN + grouped 256-expert MoE +
+        // batched sparse QSA), and commit accepted runs via keep_step_multi() with 100% T=0 bit-exact parity.
+        if (which.size() >= 2 && which.size() <= (size_t) strata::poly::DFlash2Drafter::kMaxBatchSlots &&
+            engine.batch_df2_active()) {
+            const int c = (int) which.size();
+            static const int env_batch_df2_k = [] {
+                const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
+                return (v && *v) ? std::atoi(v) : -1;
+            }();
+            const int max_row_k = std::max(0, (engine.step_rows_alone() / c) - 1);
+            const int max_blk_k = std::max(0, engine.draft_block_cap() - 1);
+            // Prefer native 1-layer --batch-mtp when active (keeps R <= 8 single-pass dense & LM head);
+            // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off or explicitly forced.
+            const int default_k = guessing ? 0 : ((c == 2) ? 3 : (c <= 5) ? 2 : 1);
+            const int k_want = env_batch_df2_k >= 0 ? env_batch_df2_k : default_k;
+            const int k_batch = std::min({k_want, max_row_k, max_blk_k, strata::poly::DFlash2Drafter::kMaxDrafts});
+            if (k_batch >= 1) {
+                constexpr int kStride = strata::poly::DFlash2Drafter::kMaxDrafts;
+                std::vector<int> multi_n_drafts(which.size(), 0);
+                std::vector<int32_t> multi_drafts(which.size() * (size_t) kStride, 0);
+                std::vector<int> d_seqs;
+                std::vector<int32_t> d_feed;
+                std::vector<size_t> d_idx;
+                int max_req_k = 0;
+                for (size_t i = 0; i < which.size(); ++i) {
+                    const Slot& sl = slots[which[i]];
+                    if (sl.stop) continue;
+                    const int64_t rem_new = sl.max_new - sl.produced - 1;
+                    const int64_t rem_ctx = (int64_t) engine.max_context() - (int64_t) sl.held.size() - 2;
+                    const int sk = (int) std::min<int64_t>({(int64_t) k_batch, rem_new, rem_ctx});
+                    if (sk >= 1) {
+                        multi_n_drafts[i] = sk;
+                        d_seqs.push_back(seqs[i]);
+                        d_feed.push_back(feed[i]);
+                        d_idx.push_back(i);
+                        if (sk > max_req_k) max_req_k = sk;
+                    }
+                }
+                if (max_req_k >= 1 && !d_seqs.empty()) {
+                    try {
+                        std::vector<int32_t> d_out(d_seqs.size() * (size_t) max_req_k, 0);
+                        engine.draft_batch_slots(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
+                                                 d_out.data(), nullptr);
+                        for (size_t j = 0; j < d_idx.size(); ++j) {
+                            const size_t idx = d_idx[j];
+                            int sk = multi_n_drafts[idx];
+                            int32_t* dst = multi_drafts.data() + idx * (size_t) kStride;
+                            std::memcpy(dst, d_out.data() + j * (size_t) max_req_k, (size_t) sk * sizeof(int32_t));
+                            Slot& sl = slots[which[idx]];
+                            if (sl.grammar && sl.grammar->active() && sk > 0) {
+                                sk = sl.grammar->prune_drafts(dst, sk);
+                                multi_n_drafts[idx] = sk;
+                            }
+                        }
+                        if (on_card) engine.step_picks(any_grammar);
+                        engine.step_multi(seqs.data(), feed.data(), (int) seqs.size(), multi_drafts.data(),
+                                          multi_n_drafts.data(), kStride);
+                    } catch (const strata::poly::KvFull& e) {
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s; the step's %zu answers end here\n",
+                                     e.what(), which.size());
+                        flush_batch_decode_window(true);
+                        for (size_t b : which) {
+                            Slot& sl = slots[b];
+                            emit_bdone(b, sl, "length");
+                            sl.active = false;
+                            sl.grammar.reset();
+                        }
+                        std::fflush(stdout);
+                        maybe_emit_cache();
+                        return true;
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        flush_batch_decode_window(true);
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                        std::printf("ERR %s\n", e.what());
+                        std::fflush(stdout);
+                        return false;
+                    }
+
+                    kept.assign(which.size(), 1);
+                    row_of.resize(which.size());
+                    for (size_t i = 0, row = 0; i < which.size(); ++i) {
+                        slots[which[i]].held.push_back(feed[i]);
+                        row_of[i] = (int) row;
+                        row += (size_t) (1 + multi_n_drafts[i]);
+                    }
+                    constexpr int kMaxEmit = kStride + 1;
+                    std::vector<int32_t> out_toks(which.size() * (size_t) kMaxEmit, -1);
+                    std::vector<int> out_cnt(which.size(), 0);
+                    std::vector<int> out_acc(which.size(), 0);
+                    std::exception_ptr pick_err;
+                    std::mutex pick_err_mu;
+                    engine.on_threads((int) which.size(), [&](int i) {
+                        try {
+                            Slot& sl = slots[which[(size_t) i]];
+                            Sampler& sp = samplers[which[(size_t) i]];
+                            const int r0 = row_of[(size_t) i];
+                            const int nd = multi_n_drafts[(size_t) i];
+                            const int32_t* dr = multi_drafts.data() + (size_t) i * (size_t) kStride;
+                            int32_t* dst = out_toks.data() + (size_t) i * (size_t) kMaxEmit;
+                            const auto pick_and_accept = [&](int row) -> int32_t {
+                                if (on_card) {
+                                    const int32_t g = engine.picked(row);
+                                    if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                                    const int32_t* m = sl.grammar->next_bitmask();
+                                    const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row),
+                                                                          engine.n_vocab(), sl.s, sl.held, sl.rng, m);
+                                    sl.grammar->accept(tok);
+                                    return tok;
+                                }
+                                const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                const int32_t tok = (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s,
+                                                                      sl.held, sl.rng, m);
+                                if (sl.grammar) sl.grammar->accept(tok);
+                                return tok;
+                            };
+                            const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f;
+                            int pushed = 0;
+                            int cnt = 0;
+                            int acc = 0;
+                            for (int j = 0; j <= nd; ++j) {
+                                int32_t t = 0;
+                                bool accepted = false;
+                                if (lev && j < nd) {
+                                    const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                    accepted = sp.verify_leviathan(engine.logits_of(r0 + j), engine.n_vocab(), sl.s,
+                                                                   sl.held, sl.rng, dr[j], nullptr, nullptr, 0, t, mask);
+                                    if (sl.grammar) sl.grammar->accept(t);
+                                } else {
+                                    t = pick_and_accept(r0 + j);
+                                    accepted = (j < nd && dr[j] == t);
+                                }
+                                dst[cnt++] = t;
+                                const bool ends_here = ss.is_eos(t) || sl.stop ||
+                                                       (sl.produced + (int64_t) cnt >= sl.max_new) ||
+                                                       ((long long) sl.held.size() + 2 > engine.max_context());
+                                if (accepted) ++acc;
+                                if (!accepted || ends_here || j >= nd) break;
+                                sl.held.push_back(t);
+                                ++pushed;
+                            }
+                            for (int p = 0; p < pushed; ++p) sl.held.pop_back();
+                            out_cnt[(size_t) i] = cnt;
+                            out_acc[(size_t) i] = acc;
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(pick_err_mu);
+                            if (!pick_err) pick_err = std::current_exception();
+                        }
+                    });
+                    if (pick_err) {
+                        engine.abandon_pending();
+                        flush_batch_decode_window(true);
+                        try {
+                            std::rethrow_exception(pick_err);
+                        } catch (const std::exception& e) {
+                            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                            std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                            std::printf("ERR %s\n", e.what());
+                        } catch (...) {
+                            std::fprintf(stderr, "strata-poly: batch-df2: unknown error during token pick\n");
+                            std::printf("ERR unknown error during token pick\n");
+                        }
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    for (size_t i = 0; i < which.size(); ++i) {
+                        Slot& sl = slots[which[i]];
+                        sl.drafts_off += (uint64_t) multi_n_drafts[i];
+                        const auto emit = [&](int32_t t) {
+                            ++sl.produced;
+                            std::printf("BT %zu %d\n", which[i], (int) t);
+                            const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel"
+                                            : sl.produced >= sl.max_new ? "length"
+                                            : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                            if (fin) {
+                                emit_bdone(which[i], sl, fin);
+                                sl.active = false;
+                                sl.grammar.reset();
+                            }
+                            return fin == nullptr;
+                        };
+                        const int cnt = out_cnt[i];
+                        const int32_t* src = out_toks.data() + i * (size_t) kMaxEmit;
+                        int32_t last_t = src[0];
+                        kept[i] = 1;
+                        for (int j = 0; j < cnt; ++j) {
+                            if (j > 0) {
+                                sl.held.push_back(src[j - 1]);
+                                kept[i] = j + 1;
+                                ++sl.drafts_acc;
+                            }
+                            last_t = src[j];
+                            if (!emit(last_t)) break;
+                        }
+                        sl.next = last_t;
+                    }
+                    if (ss.trace_events) {
+                        ++bdec_steps;
+                        bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+                        for (size_t i = 0; i < which.size(); ++i) {
+                            bdec_tokens += kept[i];
+                            bdec_drafts_off += (uint64_t) multi_n_drafts[i];
+                            bdec_drafts_acc += (uint64_t) out_acc[i];
+                        }
+                    }
+                    try {
+                        engine.keep_step_multi(kept.data());
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        flush_batch_decode_window(true);
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                        std::printf("ERR %s\n", e.what());
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    drain_lost(seq0_busy);
+                    if (ss.trace_events) flush_batch_decode_window(!writing());
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                }
+            }
+        }
+#endif
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;

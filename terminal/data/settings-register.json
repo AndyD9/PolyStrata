@@ -22268,6 +22268,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_DF2_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 4018,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1746,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Overrides Metal multi-slot batched DFlash2 draft count per active slot (0 disables; unset prefers native --batch-mtp when active and falls back to R<=16 multi-slot DFlash2 when native MTP is absent or off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"

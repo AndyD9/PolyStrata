@@ -787,7 +787,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               float eps, void* stream);
 #else
 struct Q4MetalKvSeqs {
-    static constexpr int kMax = 16;
+    static constexpr int kMax = 32;
     int n_rows = 0;
     int is_q8 = 0;
     void* k_data[kMax] = {};
@@ -796,7 +796,7 @@ struct Q4MetalKvSeqs {
     void* v_scales[kMax] = {};
 };
 
-/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 16 rows).
+/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 32 rows).
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
                             int kv_elems, void* stream);
 
@@ -804,6 +804,45 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
                               float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
                               void* stream);
+
+/// Single-launch multi-sequence QSA block scoring (up to 32 rows across sequences; per-row pool[t] and at[2*t]).
+void q4_qsa_score_seqs_metal(const float* idx_q, const float* const* pools, float* score, int score_stride,
+                             int max_blocks, int idx_heads, int idx_dim, int idx_block, const long long* at,
+                             int rows, void* stream);
+
+/// Single-launch multi-sequence exact radix top-K selection (reads per-row position from at[2*t]).
+void q4_qsa_topk_seqs_metal(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                            int top_blocks, int idx_block, const long long* at, int rows, void* stream);
+
+/// Single-launch multi-sequence vectorized GQA-4 split-K sparse/mixed QSA attention (head_dim == 256)
+/// + fused sigmoid output gate & optional Q8_1 quantization (up to 32 rows across sequences).
+bool q4_attend_seqs_256_qsa_metal(const float* q, const Q4MetalKvSeqs& seqs, const int32_t* sel_ids, int sel_cap,
+                                  const int32_t* sel_count, int max_sel, float* out, const float* qg, void* q8_out,
+                                  int n_head, int n_kv, float scale, void* stream);
+
+/// Multi-sequence read-only fused GDN verify (up to 16 sequences, total_rows <= gdn_ro_max_rows):
+/// 0-ULP identical math to q4_gdn_decode_fused_seqs, never mutates past/state, stashes raw_qkv/qkv/alpha/beta.
+void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const SeqStates& conv, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
+                                 float* ro_beta, const float* dt, const float* a, const SeqStates& delta,
+                                 const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads, int k_heads,
+                                 int total_rows, float eps, void* stream);
+
+/// Per-layer metadata for single-launch multi-sequence RO-GDN commit across all GDN layers and active sequences.
+struct Q4GdnRoSeqLayer {
+    uint64_t past_off = 0;   ///< float offset of S.past from sequence's state_ base
+    uint64_t state_off = 0;  ///< float offset of S.s from sequence's state_ base
+    float* raw_qkv = nullptr;
+    float* qkv = nullptr;
+    float* alpha = nullptr;
+    float* beta = nullptr;
+};
+
+/// Single-launch commit of all GDN layers' past & state across `n_seqs` active sequences (1..16),
+/// advancing sequence `si` by `keep[si]` accepted rows starting at stash row `first[si]`.
+void q4_gdn_commit_seqs_all_layers(const Q4GdnRoSeqLayer* h_layers, int n_layers, float* const* seq_states,
+                                   const int* first, const int* keep, int n_seqs,
+                                   int s_dim, int v_heads, int k_heads, void* stream);
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----

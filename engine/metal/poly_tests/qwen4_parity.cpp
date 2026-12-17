@@ -1033,21 +1033,24 @@ int test_qsa(g::Stream s) {
     const float theta_scale = std::pow(10000000.0f, -2.0f / float(n_rot));
     const float eps = 1e-6f;
 
-    // 1) q4_idx_store_pool: large batch (41 tokens -> 10 blocks + 1 tail) then small batch (5 tokens -> block 10,11 + 2 tail)
+    // 1) q4_idx_store_pool: large batch (133 tokens > kIdxRawRing-idx_block) then wide small (41) then small (5)
     {
-        const int total_rows = 46;
+        constexpr int kRing = 128;
+        const int total_rows = 179;
         auto kraw = values(total_rows * idx_dim, 0.6f);
         auto wn = values(idx_dim, 0.2f);
         for (auto& v : wn) v += 1.0f;
         const int max_b = total_rows / idx_block;
-        Buffer dkraw(kraw), dwn(wn), dring(32 * idx_dim * 4), dpool(max_b * idx_dim * 4);
-        ck(g::memset_async(dring.ptr, 0, 32 * idx_dim * 4, s));
+        Buffer dkraw(kraw), dwn(wn), dring(kRing * idx_dim * 4), dpool(max_b * idx_dim * 4);
+        ck(g::memset_async(dring.ptr, 0, kRing * idx_dim * 4, s));
         ck(g::memset_async(dpool.ptr, 0, max_b * idx_dim * 4, s));
 
         p::q4_idx_store_pool(dkraw.as(), dwn.as(), dring.as(), dpool.as(),
-                             idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 41, eps, s);
-        p::q4_idx_store_pool(dkraw.as() + 41 * idx_dim, dwn.as(), dring.as(), dpool.as(),
-                             idx_dim, idx_block, n_rot, theta_scale, sections, 41, 41, 5, eps, s);
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 133, eps, s);
+        p::q4_idx_store_pool(dkraw.as() + 133 * idx_dim, dwn.as(), dring.as(), dpool.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 133, 133, 41, eps, s);
+        p::q4_idx_store_pool(dkraw.as() + 174 * idx_dim, dwn.as(), dring.as(), dpool.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 174, 174, 5, eps, s);
         ck(g::stream_synchronize(s));
 
         std::vector<float> ref_pool(max_b * idx_dim, 0.0f);
@@ -2895,6 +2898,308 @@ int test_qsa_topk_small_and_attend_gated(g::Stream s) {
     return bad;
 }
 
+int test_multi_seq_qsa_and_ro_gdn(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    auto make_buf = [](const auto& vec) {
+        auto b = std::make_unique<Buffer>(vec.size() * sizeof(vec[0]));
+        b->put(vec.data(), vec.size() * sizeof(vec[0]));
+        return b;
+    };
+
+    // 1) q4_idx_store_pool_seqs: 3 sequences with m = {1, 5, 3} rows spanning block boundaries
+    {
+        const int idx_dim = 128, idx_block = 4, n_rot = 64, sections = 24;
+        const float theta_scale = std::pow(10000000.0f, -2.0f / float(n_rot));
+        const float eps = 1e-6f;
+        constexpr int kRing = 128;
+        const int seq_pos0[3] = {15, 22, 31};
+        const int seq_m[3] = {1, 5, 3};
+        const int total_rows = 9;
+        const int max_b = 12;
+
+        auto kraw = values(total_rows * idx_dim, 0.5f);
+        auto wn = values(idx_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+
+        std::vector<long long> h_at(total_rows * 2);
+        std::vector<std::unique_ptr<Buffer>> rings_ref, rings_got, pools_ref, pools_got;
+        for (int si = 0; si < 3; ++si) {
+            auto rinit = values(kRing * idx_dim, 0.4f + 0.1f * si);
+            auto pinit = std::vector<float>(max_b * idx_dim, 0.0f);
+            rings_ref.push_back(make_buf(rinit));
+            rings_got.push_back(make_buf(rinit));
+            pools_ref.push_back(make_buf(pinit));
+            pools_got.push_back(make_buf(pinit));
+        }
+        Buffer dkraw(kraw), dwn(wn);
+        p::Q4IdxSeqs iseq{};
+        int row = 0;
+        for (int si = 0; si < 3; ++si) {
+            for (int j = 0; j < seq_m[si]; ++j) {
+                h_at[2 * row] = seq_pos0[si] + j;
+                h_at[2 * row + 1] = seq_pos0[si] + j;
+                iseq.raw_ring[row] = rings_got[si]->as();
+                iseq.pool[row] = pools_got[si]->as();
+                ++row;
+            }
+        }
+        auto dat = make_buf(h_at);
+        p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), iseq, dat->as<long long>(),
+                                  idx_dim, idx_block, n_rot, theta_scale, sections, total_rows, eps, s);
+        row = 0;
+        for (int si = 0; si < 3; ++si) {
+            p::q4_idx_store_pool(dkraw.as() + size_t(row) * idx_dim, dwn.as(),
+                                 rings_ref[si]->as(), pools_ref[si]->as(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections,
+                                 seq_pos0[si], seq_pos0[si], seq_m[si], eps, s);
+            row += seq_m[si];
+        }
+        ck(g::stream_synchronize(s));
+        for (int si = 0; si < 3; ++si) {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "q4_idx_store_pool_seqs pool[%d]", si);
+            bad += compare(pools_got[si]->read(max_b * idx_dim), pools_ref[si]->read(max_b * idx_dim), lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "q4_idx_store_pool_seqs ring[%d]", si);
+            bad += compare(rings_got[si]->read(kRing * idx_dim), rings_ref[si]->read(kRing * idx_dim), lbl, 0.0f);
+        }
+    }
+
+    // 2) q4_qsa_score_seqs_metal + q4_qsa_topk_seqs_metal + q4_attend_seqs_256_qsa_metal (FP16 + Q8_0, mixed dense+sparse)
+    for (int is_q8 : {0, 1}) {
+        const int dim = 256, n_head = 16, n_kv = 2, idx_heads = 4, idx_dim = 128, idx_block = 4;
+        const int top_blocks = 512;
+        const int sel_cap = top_blocks * idx_block + idx_block - 1;
+        const float scale = 1.0f / std::sqrt(float(dim));
+        // Seq 0: dense (pos 600..601, nv=150 <= 512), Seq 1: sparse (pos 2600..2603, nv=650 > 512), Seq 2: sparse (pos 2400)
+        const int seq_pos0[3] = {600, 2600, 2400};
+        const int seq_m[3] = {2, 4, 1};
+        const int rows = 7;
+        const int max_kv_len = 2610;
+        const int max_blocks = max_kv_len / idx_block;
+
+        auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.4f);
+        auto q = values(size_t(rows) * n_head * dim, 0.35f);
+        auto qg = values(size_t(rows) * n_head * (2 * dim), 0.5f);
+        std::vector<long long> h_at(size_t(rows) * 2);
+
+        std::vector<std::unique_ptr<Buffer>> pools, kf16, vf16, kq8c, kq8s, vq8c, vq8s;
+        for (int si = 0; si < 3; ++si) {
+            const int nb = (seq_pos0[si] + seq_m[si]) / idx_block + 2;
+            pools.push_back(make_buf(values(size_t(nb) * idx_dim, 0.45f + 0.05f * si)));
+            const int kv_len = seq_pos0[si] + seq_m[si] + 4;
+            if (!is_q8) {
+                auto kf = values(size_t(kv_len) * n_kv * dim, 0.3f + 0.05f * si);
+                auto vf = values(size_t(kv_len) * n_kv * dim, 0.3f + 0.07f * si);
+                std::vector<uint16_t> kh(kf.size()), vh(vf.size());
+                for (size_t i = 0; i < kf.size(); ++i) { kh[i] = ggml_fp32_to_fp16(kf[i]); vh[i] = ggml_fp32_to_fp16(vf[i]); }
+                kf16.push_back(make_buf(kh));
+                vf16.push_back(make_buf(vh));
+            } else {
+                const size_t n_el = size_t(kv_len) * n_kv * dim;
+                std::vector<int8_t> kc(n_el), vc(n_el);
+                std::vector<uint16_t> ks(n_el / 32), vs(n_el / 32);
+                for (size_t i = 0; i < n_el; ++i) {
+                    kc[i] = int8_t(((int(i * 17 + si * 31) % 201) - 100));
+                    vc[i] = int8_t(((int(i * 23 + si * 13) % 201) - 100));
+                }
+                for (size_t i = 0; i < n_el / 32; ++i) {
+                    ks[i] = ggml_fp32_to_fp16(0.004f + 0.001f * float((i + si) % 5));
+                    vs[i] = ggml_fp32_to_fp16(0.005f + 0.001f * float((i + si) % 7));
+                }
+                kq8c.push_back(make_buf(kc)); kq8s.push_back(make_buf(ks));
+                vq8c.push_back(make_buf(vc)); vq8s.push_back(make_buf(vs));
+            }
+        }
+
+        const float* pool_ptrs[32]{};
+        p::Q4MetalKvSeqs kv_seqs{};
+        kv_seqs.n_rows = rows;
+        kv_seqs.is_q8 = is_q8;
+        int r = 0;
+        for (int si = 0; si < 3; ++si) {
+            for (int j = 0; j < seq_m[si]; ++j) {
+                h_at[2 * r] = seq_pos0[si] + j;
+                h_at[2 * r + 1] = seq_pos0[si] + j;
+                pool_ptrs[r] = pools[si]->as();
+                if (!is_q8) {
+                    kv_seqs.k_data[r] = kf16[si]->ptr;
+                    kv_seqs.v_data[r] = vf16[si]->ptr;
+                } else {
+                    kv_seqs.k_data[r] = kq8c[si]->ptr;
+                    kv_seqs.k_scales[r] = kq8s[si]->ptr;
+                    kv_seqs.v_data[r] = vq8c[si]->ptr;
+                    kv_seqs.v_scales[r] = vq8s[si]->ptr;
+                }
+                ++r;
+            }
+        }
+
+        Buffer diq(iq), dq(q), dqg(qg);
+        auto dat = make_buf(h_at);
+        Buffer dscore(size_t(rows) * max_blocks * 4);
+        Buffer dids(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4);
+        Buffer dout_got(size_t(rows) * n_head * dim * 4), dout_ref(size_t(rows) * n_head * dim * 4);
+        const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+        Buffer dq8_got(q8_b), dq8_ref(q8_b);
+
+        p::q4_qsa_score_seqs_metal(diq.as(), pool_ptrs, dscore.as(), max_blocks, max_blocks,
+                                   idx_heads, idx_dim, idx_block, dat->as<long long>(), rows, s);
+        p::q4_qsa_topk_seqs_metal(dscore.as(), max_blocks, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                                  top_blocks, idx_block, dat->as<long long>(), rows, s);
+        bool ok_att = p::q4_attend_seqs_256_qsa_metal(dq.as(), kv_seqs, dids.as<int32_t>(), sel_cap,
+                                                      dcnt.as<int32_t>(), sel_cap, dout_got.as(), nullptr, nullptr,
+                                                      n_head, n_kv, scale, s);
+        bool ok_att_q8 = p::q4_attend_seqs_256_qsa_metal(dq.as(), kv_seqs, dids.as<int32_t>(), sel_cap,
+                                                         dcnt.as<int32_t>(), sel_cap, nullptr, dqg.as(), dq8_got.ptr,
+                                                         n_head, n_kv, scale, s);
+        if (!ok_att || !ok_att_q8) { std::printf("q4_attend_seqs_256_qsa_metal(%s) returned false!\n", is_q8 ? "q8" : "f16"); ++bad; }
+
+        const size_t part_floats = size_t(4) * n_head * 64 * (dim + 2);
+        Buffer dpart(part_floats * 4), dscore_r(size_t(4) * max_blocks * 4);
+        Buffer dids_r(size_t(4) * sel_cap * 4), dcnt_r(size_t(4) * 4);
+        r = 0;
+        for (int si = 0; si < 3; ++si) {
+            const int m = seq_m[si];
+            const int nb = (seq_pos0[si] + m) / idx_block;
+            p::q4_qsa_score(diq.as() + size_t(r) * idx_heads * idx_dim, pools[si]->as(), dscore_r.as(), nb, nb,
+                            idx_heads, idx_dim, idx_block, seq_pos0[si], m, s);
+            p::q4_qsa_topk(dscore_r.as(), nb, dids_r.as<int32_t>(), sel_cap, dcnt_r.as<int32_t>(),
+                           top_blocks, idx_block, seq_pos0[si], m, s);
+            p::Kvq8 kq{}, vq{};
+            const uint16_t *kp = nullptr, *vp = nullptr;
+            if (is_q8) {
+                kq = {kq8c[si]->as<int8_t>(), kq8s[si]->as<uint16_t>(), size_t(n_kv * dim)};
+                vq = {vq8c[si]->as<int8_t>(), vq8s[si]->as<uint16_t>(), size_t(n_kv * dim)};
+            } else {
+                kp = kf16[si]->as<uint16_t>();
+                vp = vf16[si]->as<uint16_t>();
+            }
+            p::q4_qsa_attend(dq.as() + size_t(r) * n_head * dim, kp, vp, kq, vq,
+                             dids_r.as<int32_t>(), sel_cap, dcnt_r.as<int32_t>(),
+                             dout_ref.as() + size_t(r) * n_head * dim, dpart.as(), part_floats,
+                             dim, n_head, n_kv, m, scale, 0, s);
+            r += m;
+        }
+        // Fused gate + Q8_1 parity vs unfused q4_mul_sigmoid_q8_1 on the exact same dout_got
+        p::q4_mul_sigmoid_q8_1(dout_got.as(), dqg.as(), dq8_ref.ptr, dim, n_head, rows, s);
+        ck(g::stream_synchronize(s));
+        bad += compare(dout_got.read(size_t(rows) * n_head * dim), dout_ref.read(size_t(rows) * n_head * dim),
+                       is_q8 ? "q4_attend_seqs_256_qsa f32 q8" : "q4_attend_seqs_256_qsa f32 f16", 1e-4f);
+        bad += compare_q8_bytes(dq8_got, dq8_ref, q8_b,
+                                is_q8 ? "q4_attend_seqs_256_qsa fused_q8 q8" : "q4_attend_seqs_256_qsa fused_q8 f16");
+    }
+
+    // 3) q4_gdn_decode_fused_seqs_ro + q4_gdn_commit_seqs_all_layers: 3 seqs, m={4,5,2}, keep={2,5,1}, 2 layers
+    {
+        const int s_dim = 128, v_heads = 4, k_heads = 2, n_layers = 2;
+        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+        const int d_inner = v_heads * s_dim;
+        const int seq_m[3] = {4, 5, 2};
+        const int seq_first[3] = {0, 4, 9};
+        const int seq_keep[3] = {2, 5, 1};
+        const int total_rows = 11;
+        const float eps = 1e-6f;
+
+        const size_t past_f = size_t(conv_dim) * 3;
+        const size_t st_f = size_t(v_heads) * s_dim * s_dim;
+        const size_t layer_f = past_f + st_f;
+        const size_t seq_state_f = size_t(n_layers) * layer_f;
+
+        std::vector<std::unique_ptr<Buffer>> seq_got, seq_ref;
+        for (int si = 0; si < 3; ++si) {
+            auto init = values(seq_state_f, 0.25f + 0.05f * si);
+            seq_got.push_back(make_buf(init));
+            seq_ref.push_back(make_buf(init));
+        }
+
+        std::vector<std::unique_ptr<Buffer>> ro_raw, ro_qkv, ro_a, ro_b;
+        std::vector<p::Q4GdnRoSeqLayer> h_ro_layers(n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            ro_raw.push_back(std::make_unique<Buffer>(size_t(total_rows) * conv_dim * 4));
+            ro_qkv.push_back(std::make_unique<Buffer>(size_t(total_rows) * conv_dim * 4));
+            ro_a.push_back(std::make_unique<Buffer>(size_t(total_rows) * v_heads * 4));
+            ro_b.push_back(std::make_unique<Buffer>(size_t(total_rows) * v_heads * 4));
+            h_ro_layers[l].past_off = uint64_t(l) * layer_f;
+            h_ro_layers[l].state_off = uint64_t(l) * layer_f + past_f;
+            h_ro_layers[l].raw_qkv = ro_raw[l]->as();
+            h_ro_layers[l].qkv = ro_qkv[l]->as();
+            h_ro_layers[l].alpha = ro_a[l]->as();
+            h_ro_layers[l].beta = ro_b[l]->as();
+        }
+
+        auto qg_h = values(size_t(total_rows) * (conv_dim + d_inner), 0.35f);
+        auto ba_h = values(size_t(total_rows) * (2 * v_heads), 0.4f);
+        auto cw_h = values(size_t(conv_dim) * 4, 0.2f);
+        auto dt_h = values(v_heads, 0.1f);
+        auto av_h = values(v_heads, -0.5f);
+        for (auto& v : av_h) v = -std::abs(v) - 0.1f;
+        auto on_h = values(s_dim, 0.2f);
+        for (auto& v : on_h) v += 1.0f;
+        Buffer dqg(qg_h), dba(ba_h), dcw(cw_h), ddt(dt_h), dav(av_h), don(on_h);
+
+        Buffer dout_ro(size_t(total_rows) * d_inner * 4), dout_ref(size_t(total_rows) * d_inner * 4);
+        Buffer dqkv_tmp(size_t(total_rows) * conv_dim * 4);
+        Buffer da_tmp(size_t(total_rows) * v_heads * 4), db_tmp(size_t(total_rows) * v_heads * 4);
+        const size_t xq_b = k::native_q8_1_bytes(d_inner, total_rows);
+        Buffer dxq_ro(xq_b), dxq_ref(xq_b);
+
+        for (int l = 0; l < n_layers; ++l) {
+            p::SeqStates conv{}, delta{};
+            conv.n = delta.n = 3;
+            for (int si = 0; si < 3; ++si) {
+                conv.first[si] = delta.first[si] = seq_first[si];
+                conv.rows[si] = delta.rows[si] = seq_m[si];
+                conv.state[si] = seq_got[si]->as() + h_ro_layers[l].past_off;
+                delta.state[si] = seq_got[si]->as() + h_ro_layers[l].state_off;
+            }
+            p::q4_gdn_decode_fused_seqs_ro(dqg.as(), dba.as(), dcw.as(), conv,
+                                           h_ro_layers[l].raw_qkv, h_ro_layers[l].qkv,
+                                           h_ro_layers[l].alpha, h_ro_layers[l].beta,
+                                           ddt.as(), dav.as(), delta, don.as(),
+                                           dout_ro.as(), dxq_ro.ptr, s_dim, v_heads, k_heads, total_rows, eps, s);
+            for (int si = 0; si < 3; ++si) {
+                const int f = seq_first[si];
+                Buffer tmp_st(seq_ref[si]->read(seq_state_f));
+                p::q4_gdn_decode_fused(dqg.as() + size_t(f) * (conv_dim + d_inner),
+                                       dba.as() + size_t(f) * (2 * v_heads), dcw.as(),
+                                       tmp_st.as() + h_ro_layers[l].past_off,
+                                       dqkv_tmp.as(), da_tmp.as(), db_tmp.as(),
+                                       ddt.as(), dav.as(), tmp_st.as() + h_ro_layers[l].state_off,
+                                       don.as(), dout_ref.as() + size_t(f) * d_inner,
+                                       static_cast<uint8_t*>(dxq_ref.ptr) + size_t(f) * k::native_q8_1_bytes(d_inner, 1),
+                                       s_dim, v_heads, k_heads, seq_m[si], eps, s);
+                p::q4_gdn_decode_fused(dqg.as() + size_t(f) * (conv_dim + d_inner),
+                                       dba.as() + size_t(f) * (2 * v_heads), dcw.as(),
+                                       seq_ref[si]->as() + h_ro_layers[l].past_off,
+                                       dqkv_tmp.as(), da_tmp.as(), db_tmp.as(),
+                                       ddt.as(), dav.as(), seq_ref[si]->as() + h_ro_layers[l].state_off,
+                                       don.as(), dout_ref.as() + size_t(f) * d_inner, nullptr,
+                                       s_dim, v_heads, k_heads, seq_keep[si], eps, s);
+            }
+            ck(g::stream_synchronize(s));
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs_ro layer=%d xq", l);
+            bad += compare_q8_bytes(dxq_ro, dxq_ref, xq_b, lbl);
+        }
+
+        float* seq_ptrs[3] = {seq_got[0]->as(), seq_got[1]->as(), seq_got[2]->as()};
+        p::q4_gdn_commit_seqs_all_layers(h_ro_layers.data(), n_layers, seq_ptrs, seq_first, seq_keep, 3,
+                                         s_dim, v_heads, k_heads, s);
+        ck(g::stream_synchronize(s));
+        for (int si = 0; si < 3; ++si) {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "q4_gdn_commit_seqs_all_layers seq=%d", si);
+            bad += compare(seq_got[si]->read(seq_state_f), seq_ref[si]->read(seq_state_f), lbl, 1e-6f);
+        }
+    }
+
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2910,6 +3215,7 @@ int main() {
     bad += test_gdn_wy_mpp_parity(s);
     bad += test_qsa_union_mpp_parity(s);
     bad += test_qsa_topk_small_and_attend_gated(s);
+    bad += test_multi_seq_qsa_and_ro_gdn(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

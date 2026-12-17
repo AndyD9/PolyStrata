@@ -411,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 35;
+constexpr uint32_t kPolyEngineAbiRev = 36;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -901,6 +901,25 @@ public:
     /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
     /// guesses for step() with guesses.
     void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    /// True when batched multi-slot DFlash2 concurrent speculation (draft_batch_slots + step_multi) is active.
+    virtual bool batch_df2_active() const { return false; }
+    /// Draft up to `max_drafts` speculative tokens per sequence in `seqs[0..n)` in one batched drafter pass.
+    virtual void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
+                                   int32_t* out_toks, float* out_probs) {
+        (void) seqs;
+        (void) anchors;
+        (void) n;
+        (void) max_drafts;
+        (void) out_toks;
+        (void) out_probs;
+    }
+    /// Concurrent multi-draft verify step: each sequence `seqs[i]` submits `tokens[i]` followed by `n_drafts[i]`
+    /// draft tokens (`drafts_flat[i * draft_stride + 0..n_drafts[i]-1]`) using read-only recurrent verification.
+    /// Settle with keep_step_multi().
+    void step_multi(const int* seqs, const int32_t* tokens, int n, const int32_t* drafts_flat,
+                    const int* n_drafts, int draft_stride);
+    /// Settle a pending step_multi() call: sequence `i` keeps `kept[i]` rows (`1..1+n_drafts[i]`).
+    void keep_step_multi(const int* kept);
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
@@ -1550,6 +1569,26 @@ protected:
         (void) n;
         (void) path;
     }
+    virtual bool ro_verify_seqs_active(int total_rows) const {
+        (void) total_rows;
+        return false;
+    }
+    virtual void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) {
+        (void) seqs;
+        (void) first;
+        (void) keep;
+        (void) n_seqs;
+    }
+    virtual void on_before_step_multi() {}
+    virtual void on_keep_step_multi(const int* seqs, const int64_t* pos0, const int* first,
+                                    const int* kept, const int* rows, int n_seqs) {
+        (void) seqs;
+        (void) pos0;
+        (void) first;
+        (void) kept;
+        (void) rows;
+        (void) n_seqs;
+    }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
@@ -1806,7 +1845,10 @@ protected:
     void clear_tracked_dev_allocs();
     uint64_t engine_ledger_vram_bytes() const;
     uint64_t engine_vram_used_bytes(const VramBudgetSnapshot* snap = nullptr) const;
-    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
+    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses,
+                                   const int* multi_n_drafts = nullptr) const;
+    void step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
+                   const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
@@ -2338,6 +2380,9 @@ protected:
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
+    std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
+    std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
+    bool step_ro_verify_ = false;                              ///< pending step_multi() awaits keep_step_multi()
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
