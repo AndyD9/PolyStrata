@@ -610,6 +610,9 @@ void Qwen4::load_geometry() {
             const uintptr_t a = (uintptr_t) ple_table_ & ~(uintptr_t) 4095;
             const uintptr_t b = ((uintptr_t) (ple_table_ + payload) + 4095) & ~(uintptr_t) 4095;
             const int r = b > a ? madvise((void*) a, b - a, MADV_RANDOM) : 0;
+#if defined(MADV_NOHUGEPAGE)
+            if (b > a) (void) madvise((void*) a, b - a, MADV_NOHUGEPAGE);
+#endif
             std::fprintf(stderr, "strata-poly: Qwen4 PLE table %zu MiB: madvise(MADV_RANDOM) %s\n", payload >> 20,
                          r == 0 ? "applied" : "failed");
         }

@@ -1687,10 +1687,12 @@ struct Session {
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const int64_t round_swaps0 = engine.stats().swapped_experts;
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
                 const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
                                              prefetched_pos == draft_pos && engine.fused_draft_ready();
@@ -2277,8 +2279,10 @@ struct Session {
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
+                const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
                 policy.observe(use.lookup, use.t, right, match,
-                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready()));
+                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
+                                           win_warmup));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
@@ -3818,9 +3822,11 @@ int serve(Session& ss) {
                     int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
                     float dp[strata::spec::DraftPolicy::kMaxT];
                     const bool use_dcut = Guesses::dcut_enabled();
+                    const int64_t solo_swaps0 = engine.stats().swapped_experts;
                     const bool ask = solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
                     const auto count = [&](int in, int n, bool fused = false) {
-                        return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                        const bool warmup = engine.stats().swapped_experts > solo_swaps0;
+                        return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                     };
                     const bool have_prefetched = solo_df2.prefetched && solo_df2.prefetched_anchor == sl.next &&
                                                  solo_df2.prefetched_pos == engine.pos() && engine.fused_draft_ready();

@@ -872,7 +872,11 @@ uint8_t* host_alloc(size_t bytes) {
 #ifdef _WIN32
     return (uint8_t*) _aligned_malloc(n, kAlign);
 #else
-    return (uint8_t*) std::aligned_alloc(kAlign, n);
+    void* p = std::aligned_alloc(kAlign, n);
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+    if (p) (void) madvise(p, n, MADV_NOHUGEPAGE);
+#endif
+    return (uint8_t*) p;
 #endif
 }
 
