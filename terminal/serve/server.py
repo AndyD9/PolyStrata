@@ -346,7 +346,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, LFM2_CALL, THINK_END,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
@@ -7907,6 +7907,16 @@ class Service:
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
+        # Prefix-preserving restore for reasoning_content dropped by OpenAI/Anthropic clients on follow-up turns.
+        # Keyed by SHA-256 of (preceding canonical conversation prefix, normalized assistant answer + tool calls)
+        # so unrelated conversations and edited turns never collide. STRATA_RESTORE_REASONING=0 opts out.
+        self._reasoning_lock = threading.Lock()
+        self.restore_reasoning_enabled: bool = (
+            os.environ.get("STRATA_RESTORE_REASONING", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        self.recent_reasoning_max: int = 4096
+        self.recent_reasoning: collections.OrderedDict[bytes, str] = collections.OrderedDict()
+        self._prompt_conv_digests: collections.OrderedDict[bytes, bytes] = collections.OrderedDict()
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -11072,6 +11082,12 @@ class Service:
         )
         raw_bps = (anthropic_cache_breakpoints(anthropic_req, messages, has_tools=bool(tools))
                    if want_anthropic_marks else [])
+        conv_digest = b""
+        if getattr(self, "restore_reasoning_enabled", True) and hasattr(self, "_reasoning_lock"):
+            if kwargs.get("preserve_thinking") is False:
+                conv_digest = self._conv_digest(messages)
+            else:
+                messages, conv_digest = self._restore_reasoning_and_digest(messages)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
@@ -11278,6 +11294,8 @@ class Service:
                         has_images=False, breakpoints=raw_bps,
                     )
                 )
+        if conv_digest:
+            self._record_prompt_digest(ids, conv_digest)
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -12005,20 +12023,210 @@ class Service:
         if ka is not None:
             ka.acquire()
         try:
-            if not self.preserve_thinking:
+            capture_recent = bool(getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
+            capture_legacy = bool(self.preserve_thinking)
+            if not capture_recent and not capture_legacy:
                 yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                      suppress_tools=suppress_tools, cache_marks=cache_marks)
                 return
-            reasoning, text = [], []
+            reasoning, text, calls = [], [], []
+            legacy_saved = False
             for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                            suppress_tools=suppress_tools, cache_marks=cache_marks):
-                if kind == "event" and payload.kind in ("reasoning", "content"):
-                    (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
+                if kind == "event":
+                    if payload.kind == "reasoning":
+                        reasoning.append(payload.text or "")
+                    elif payload.kind == "content":
+                        text.append(payload.text or "")
+                    elif payload.kind == "tool_call" and payload.call is not None:
+                        calls.append(payload.call)
+                elif kind == "sse_batch":
+                    field, _sse_bytes, joined = payload
+                    if field == "reasoning_content":
+                        reasoning.append(joined or "")
+                    elif field == "content":
+                        text.append(joined or "")
+                elif kind == "done":
+                    finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
+                    if finished_ok:
+                        joined_text = "".join(text)
+                        joined_reasoning = "".join(reasoning)
+                        if capture_recent:
+                            self._remember_reasoning(ids, joined_text, calls, joined_reasoning)
+                        if capture_legacy:
+                            self.remember_reasoning(joined_text, joined_reasoning)
+                            legacy_saved = True
                 yield kind, payload
-            self.remember_reasoning("".join(text), "".join(reasoning))
+            if capture_legacy and not legacy_saved and not cancel.is_set():
+                self.remember_reasoning("".join(text), "".join(reasoning))
         finally:
             if ka is not None:
                 ka.release()
+
+    @staticmethod
+    def _normalize_msg_content(content) -> str:
+        """Canonical text and image-source representation of a message's content for exact prefix matching."""
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            texts: list[str] = []
+            images: list[str] = []
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                ptype = p.get("type")
+                if ptype in TEXT_PARTS:
+                    t = p.get("text")
+                    if isinstance(t, str):
+                        texts.append(t)
+                elif ptype in IMAGE_PARTS:
+                    src = p.get("source")
+                    if src is None:
+                        iu = p.get("image_url")
+                        src = iu.get("url") if isinstance(iu, dict) else iu
+                    images.append(str(src or ""))
+            base = "".join(texts).strip()
+            return base + ("\n\x01" + "\x01".join(images) if images else "")
+        return ""
+
+    @classmethod
+    def _answer_key(cls, content, calls=()) -> str:
+        """An assistant turn's canonical answer text and normalized tool calls (ignoring client call IDs)."""
+        text = cls._normalize_msg_content(content)
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if args is None or (isinstance(args, str) and not args.strip()):
+                args = {}
+            elif isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = args.strip()
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+                       if norm else "")
+
+    @classmethod
+    def _step_conv_digest(cls, prev: bytes, msg: dict) -> bytes:
+        """Advance the rolling SHA-256 conversation digest by one message, excluding reasoning_content so the
+        prefix hash is invariant to whether a client kept or stripped earlier reasoning."""
+        role = msg.get("role") or ""
+        if role == "developer":
+            role = "system"
+        if role == "assistant":
+            body = cls._answer_key(msg.get("content"), msg.get("tool_calls"))
+        else:
+            body = cls._normalize_msg_content(msg.get("content"))
+        h = hashlib.sha256()
+        h.update(prev)
+        h.update(b"\x1e")
+        h.update(role.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x1f")
+        h.update(body.encode("utf-8", errors="surrogatepass"))
+        return h.digest()
+
+    @classmethod
+    def _conv_digest(cls, messages) -> bytes:
+        h = b""
+        for m in messages:
+            if isinstance(m, dict):
+                h = cls._step_conv_digest(h, m)
+        return h
+
+    @staticmethod
+    def _reasoning_cache_key(prefix_digest: bytes, answer_key: str) -> bytes:
+        h = hashlib.sha256()
+        h.update(prefix_digest)
+        h.update(b"\x00")
+        h.update(answer_key.encode("utf-8", errors="surrogatepass"))
+        return h.digest()
+
+    @staticmethod
+    def _ids_digest(ids) -> bytes:
+        return hashlib.sha256(array.array("q", ids).tobytes()).digest()
+
+    def _record_prompt_digest(self, ids, conv_digest: bytes) -> None:
+        if not conv_digest or not hasattr(self, "_reasoning_lock"):
+            return
+        ids_key = self._ids_digest(ids)
+        with self._reasoning_lock:
+            self._prompt_conv_digests[ids_key] = conv_digest
+            self._prompt_conv_digests.move_to_end(ids_key)
+            while len(self._prompt_conv_digests) > 512:
+                self._prompt_conv_digests.popitem(last=False)
+
+    def _remember_reasoning(self, ids, content: str, calls, reasoning: str) -> None:
+        """Remember a finished reply's reasoning keyed by exact (preceding conversation digest, answer/tool-call key)."""
+        if not hasattr(self, "_reasoning_lock") or not getattr(self, "restore_reasoning_enabled", True):
+            return
+        max_entries = int(getattr(self, "recent_reasoning_max", 4096) or 0)
+        if max_entries <= 0:
+            return
+        reasoning = (reasoning or "").strip()
+        answer_key = self._answer_key(content, calls)
+        if not answer_key or not reasoning:
+            return
+        ids_key = self._ids_digest(ids)
+        with self._reasoning_lock:
+            prefix_digest = self._prompt_conv_digests.get(ids_key)
+            if prefix_digest is None:
+                return
+            self._prompt_conv_digests.move_to_end(ids_key)
+            cache_key = self._reasoning_cache_key(prefix_digest, answer_key)
+            self.recent_reasoning[cache_key] = reasoning
+            self.recent_reasoning.move_to_end(cache_key)
+            while len(self.recent_reasoning) > max_entries:
+                self.recent_reasoning.popitem(last=False)
+
+    def _restore_reasoning_and_digest(self, messages) -> tuple[list[dict], bytes]:
+        """Restore dropped reasoning_content for assistant turns matching this server's exact prior conversation
+        prefix and answer/tool calls, without mutating input dicts or overwriting client-supplied reasoning."""
+        if not hasattr(self, "_reasoning_lock") or not getattr(self, "restore_reasoning_enabled", True):
+            return messages, b""
+        out: list[dict] | None = None
+        prefix = b""
+        for i, m in enumerate(messages):
+            if not isinstance(m, dict):
+                if out is not None:
+                    out.append(m)
+                continue
+            restored_m = m
+            if m.get("role") == "assistant":
+                raw_content = m.get("content")
+                has_inline_think = isinstance(raw_content, str) and THINK_END in raw_content
+                has_reasoning = bool((m.get("reasoning_content") or "").strip()
+                                     or (m.get("reasoning") or "").strip()
+                                     or has_inline_think)
+                if not has_reasoning:
+                    answer_key = self._answer_key(raw_content, m.get("tool_calls"))
+                    if answer_key:
+                        cache_key = self._reasoning_cache_key(prefix, answer_key)
+                        with self._reasoning_lock:
+                            r = self.recent_reasoning.get(cache_key)
+                            if r:
+                                self.recent_reasoning.move_to_end(cache_key)
+                        if r:
+                            if out is None:
+                                out = list(messages[:i])
+                            restored_m = {**m, "reasoning_content": r}
+            if out is not None:
+                out.append(restored_m)
+            prefix = self._step_conv_digest(prefix, restored_m)
+        return (out if out is not None else messages), prefix
+
+    def _restore_reasoning(self, messages) -> list[dict]:
+        """Restore dropped reasoning_content onto matching assistant turns without mutating caller dicts."""
+        restored, _ = self._restore_reasoning_and_digest(messages)
+        return restored
 
     def remember_reasoning(self, text: str, reasoning: str):
         """#25: an answer's thinking, by its text, for a client that sends the answer back without it (the chat page,
@@ -12026,20 +12234,28 @@ class Service:
         key, reasoning = text.strip(), reasoning.strip()
         if not key or not reasoning:
             return
-        self.reasoning_memory[key] = reasoning
-        self.reasoning_memory.move_to_end(key)
-        while len(self.reasoning_memory) > 512:
-            self.reasoning_memory.popitem(last=False)
+        lock = getattr(self, "_reasoning_lock", None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            self.reasoning_memory[key] = reasoning
+            self.reasoning_memory.move_to_end(key)
+            while len(self.reasoning_memory) > 512:
+                self.reasoning_memory.popitem(last=False)
 
     def restore_reasoning(self, messages):
         """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
         them (remember_reasoning())."""
+        lock = getattr(self, "_reasoning_lock", None)
         out = []
         for m in messages:
             text = m.get("content") if m.get("role") == "assistant" else None
-            if (isinstance(text, str) and not m.get("reasoning_content") and "</think>" not in text
-                    and text.strip() in self.reasoning_memory):
-                m = {**m, "reasoning_content": self.reasoning_memory[text.strip()]}
+            if isinstance(text, str) and not m.get("reasoning_content") and "</think>" not in text:
+                k = text.strip()
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    r = self.reasoning_memory.get(k)
+                    if r is not None:
+                        self.reasoning_memory.move_to_end(k)
+                if r is not None:
+                    m = {**m, "reasoning_content": r}
             out.append(m)
         return out
 
