@@ -4293,7 +4293,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         }
     }
 #elif defined(STRATA_GPU_METAL)
-    if (rows_of_ && opt_.metal_optimize && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n <= 32) {
+    if (rows_of_ && (opt_.metal_optimize || ro_verify_) && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n <= 32) {
         SeqStates conv, delta;
         conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
         conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
@@ -7561,6 +7561,9 @@ void Qwen4::flush_df2_pending() {
     const int target_slot = (batch_df2_on_ && df2_owner_seq_ >= 0 && df2_owner_seq_ < df2_->num_slot_rings())
                                 ? df2_owner_seq_
                                 : 0;
+    if (batch_df2_on_ && df2_owner_seq_ >= 0 && df2_owner_seq_ < df2_->num_slot_rings()) {
+        df2_->set_active_slot(df2_owner_seq_);
+    }
     const bool ok = batch_df2_on_ ? df2_->context_slot(target_slot, df2_->landing(), df2_pending_n_, df2_pending_pos0_, err)
                                   : df2_->context(df2_->landing(), df2_pending_n_, df2_pending_pos0_, err);
     if (!ok) throw std::runtime_error("DFlash2 context flush failed: " + err);
@@ -7996,6 +7999,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
     df2_warm_tokens_ += n;
     if (batch_df2_on_ && bound_ >= 0 && (size_t) bound_ < df2_slot_synced_pos_.size()) {
         df2_owner_seq_ = bound_;
+        flush_df2_pending();
         df2_slot_synced_pos_[(size_t) bound_] = pos0 + n;
         df2_slot_warm_tokens_[(size_t) bound_] += n;
     }
@@ -8913,6 +8917,7 @@ void Qwen4::guess_block(int32_t token) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     clear_fused_draft();
 #endif
+    if (batch_df2_on_ && df2_pending_n_ > 0 && df2_owner_seq_ != bound_) flush_df2_pending();
     if (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) {
         df2_->set_active_slot(bound_);
     }
@@ -10279,7 +10284,9 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
             df2_ring_end_ = 0;
         } else
 #endif
-        {
+        if (batch_df2_on_) {
+            // restore_extra_only() already reset only bound_'s slot ring and owner state.
+        } else {
             df2_->reset();
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
