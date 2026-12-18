@@ -20,6 +20,7 @@
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
 #include "vram_physical.hpp"
+#include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
 #include "poly_stack_limit_decl.hpp"
 
@@ -5896,10 +5897,11 @@ int main() {
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
     }
 
-    // 21. Runtime regressions for all_cached() expert cache lifecycle:
+    // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:
     //   21a. all_cached() resize_cache() fast path preserves exp_/handles without unmap/re-upload when reserve is met.
     //   21b. all_cached() skips start_swaps() and follow() ranker spin (zero async_rank_misses_), and grow_cache()
     //        lazily starts swaps after a full eviction into a partial cache.
+    //   21c. Engine::gpu_pci_bus_ids() returns normalized PCI BDF(s) on CUDA/HIP and empty on Metal/SYCL.
     {
         const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
         if (fs::exists(q4_sn_path)) {
@@ -5926,6 +5928,21 @@ int main() {
                 expect(StageNextTestAccess::check_grow_cache_starts_swaps_after_full_evict(*eng_evict),
                        "poly: grow_cache() lazily starts swaps after full eviction (cached_ == 0) into partial cache");
             }
+            const std::string pci = eng->gpu_pci_bus_ids();
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+            expect(pci.empty(), "poly: gpu_pci_bus_ids() returns empty string on Metal/SYCL");
+#else
+            bool pci_ok = !pci.empty();
+            size_t pos = 0;
+            while (pci_ok && pos < pci.size()) {
+                const size_t comma = pci.find(',', pos);
+                const std::string item = pci.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (item.empty() || normalize_pci_sysfs_bdf(item.c_str()) != item) pci_ok = false;
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            expect(pci_ok, "poly: gpu_pci_bus_ids() returns normalized PCI BDF list on CUDA/HIP");
+#endif
         }
     }
 
