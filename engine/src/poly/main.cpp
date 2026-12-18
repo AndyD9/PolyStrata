@@ -5625,20 +5625,29 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
-        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
-        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // FLUSH_CACHE [timeout_ms=N] [evict_ram=0|1] (or alias FLUSH_CONV): persist all completed conversations
+        // resident in VRAM (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier
+        // (`.bcs` DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // When `evict_ram=1` is passed, also release RAM parked slots that are durably persisted on disk after drain.
         // Never touches actively decoding `--batch` slots (skips them).
         if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
             line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             int64_t timeout_ms = 2500;
+            bool evict_ram = false;
             const size_t sp = line.find(' ');
             if (sp != std::string::npos) {
-                const std::string opt = line.substr(sp + 1);
-                if (opt.rfind("timeout_ms=", 0) == 0) {
-                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
-                    timeout_ms = parsed > 0 ? parsed : 2500;
+                std::istringstream iss(line.substr(sp + 1));
+                std::string opt;
+                while (iss >> opt) {
+                    if (opt.rfind("timeout_ms=", 0) == 0) {
+                        const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                        timeout_ms = parsed > 0 ? parsed : 2500;
+                    } else if (opt == "evict_ram=1" || opt == "evict_ram=true") {
+                        evict_ram = true;
+                    } else if (opt == "evict_ram=0" || opt == "evict_ram=false") {
+                        evict_ram = false;
+                    }
                 }
             }
             const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
@@ -5724,7 +5733,14 @@ int serve(Session& ss) {
                 if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
             }
 #endif
-            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            if (evict_ram) {
+                const auto er = ss.kept.evict_persisted_parked_ram();
+                const double freed_mib = (double) er.freed_bytes / (1024.0 * 1024.0);
+                std::printf("FLUSHED %zu %zu %d %.1f evicted=%zu freed_mib=%.1f\n", total_flushed, total_skipped,
+                            timed_out ? 1 : 0, ms_since(t0), er.evicted, freed_mib);
+            } else {
+                std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            }
             std::fflush(stdout);
             continue;
         }

@@ -5714,28 +5714,32 @@ class StrataEngine:
         arg = "" if not name else (f"{name} unlink=1" if unlink else name)
         return self.session_file("unpin", arg)
 
-    def flush_cache(self, timeout_ms: int = 2500) -> dict:
+    def flush_cache(self, timeout_ms: int = 2500, evict_ram: bool = False) -> dict:
         """Persist completed conversations resident in VRAM/RAM to disk and drain async writers.
 
         Works in both solo and `--batch` modes; actively decoding `--batch` slots are skipped by
-        the engine rather than interrupted. Older engines without `cache_flush=1` in INFO return
-        `status="unsupported"` cleanly.
+        the engine rather than interrupted. When `evict_ram=True`, also releases RAM parked slots
+        that are durably persisted on disk after draining. Older engines without `cache_flush=1`
+        in INFO return `status="unsupported"` cleanly.
         """
+        extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
         if not self.alive():
-            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         if not int((self.info or {}).get("cache_flush") or 0):
-            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         budget_ms = max(100, min(30000, int(timeout_ms)))
         with self._exclusive_control():
-            return self._flush_cache(budget_ms)
+            return self._flush_cache(budget_ms, evict_ram=evict_ram)
 
-    def _flush_cache(self, timeout_ms: int) -> dict:
+    def _flush_cache(self, timeout_ms: int, evict_ram: bool = False) -> dict:
+        extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
         if not self.alive():
-            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         wlock = getattr(self, "wlock", None)
+        cmd = f"FLUSH_CACHE timeout_ms={int(timeout_ms)} evict_ram=1\n" if evict_ram else f"FLUSH_CACHE timeout_ms={int(timeout_ms)}\n"
         try:
             with (wlock if wlock is not None else contextlib.nullcontext()):
-                self.proc.stdin.write(f"FLUSH_CACHE timeout_ms={int(timeout_ms)}\n")
+                self.proc.stdin.write(cmd)
                 self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
@@ -5758,22 +5762,36 @@ class StrataEngine:
                 raise ValueError(text[4:].strip() or "the engine refused FLUSH_CACHE")
             if text.startswith("FLUSHED "):
                 parts = text.split()
-                if len(parts) != 5:
+                if len(parts) < 5:
                     raise EngineDied(f"the engine answered FLUSH_CACHE with malformed {text[:120]!r}")
                 try:
                     flushed = int(parts[1])
                     skipped = int(parts[2])
                     timed_out = int(parts[3]) != 0
                     ms = float(parts[4])
+                    evicted = 0
+                    freed_mib = 0.0
+                    for tok in parts[5:]:
+                        k, sep, v = tok.partition("=")
+                        if not sep:
+                            raise ValueError(tok)
+                        if k == "evicted":
+                            evicted = int(v)
+                        elif k == "freed_mib":
+                            freed_mib = float(v)
                 except ValueError:
                     raise EngineDied(f"the engine answered FLUSH_CACHE with malformed {text[:120]!r}") from None
-                return {
+                out = {
                     "status": "partial" if timed_out else "ok",
                     "flushed": flushed,
                     "skipped": skipped,
                     "timed_out": timed_out,
                     "ms": round(ms, 1),
                 }
+                if evict_ram:
+                    out["evicted"] = evicted
+                    out["freed_mib"] = round(freed_mib, 1)
+                return out
 
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions and named host-RAM pins (`SAVE`, `RESTORE`, `PIN`, `PIN_CUR`, `PIN_LOAD`, `UNPIN`)."""
@@ -9849,30 +9867,32 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
-    def _flush_one_engine(self, eng, solo_lock, t0: float, budget_ms: int, wait_s: float | None = None) -> dict:
+    def _flush_one_engine(self, eng, solo_lock, t0: float, budget_ms: int, wait_s: float | None = None,
+                          evict_ram: bool = False) -> dict:
         """Flush a single engine instance under its bounded solo or `--batch` control lock."""
+        extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
         if not hasattr(eng, "flush_cache"):
-            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         if not eng.alive():
-            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         if not int((getattr(eng, "info", None) or {}).get("cache_flush") or 0):
-            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         rem_ms = budget_ms - int((time.perf_counter() - t0) * 1000.0)
         if rem_ms <= 0 and (wait_s is None or wait_s > 0.0):
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms}
+            return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms, **extra}
         is_batch = bool(getattr(eng, "batch", 0))
         eff_wait = max(0.05, min(rem_ms / 1000.0, 2.0)) if wait_s is None else max(0.0, wait_s)
         if not is_batch:
             acquired = solo_lock.acquire(blocking=False) if eff_wait <= 0.0 else solo_lock.acquire(timeout=eff_wait)
             if not acquired:
                 ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms}
+                return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms, **extra}
             try:
                 if not eng.alive():
-                    return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+                    return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
                 call_rem = max(100, budget_ms - int((time.perf_counter() - t0) * 1000.0))
-                return eng.flush_cache(call_rem)
+                return eng.flush_cache(call_rem, evict_ram=evict_ram) if evict_ram else eng.flush_cache(call_rem)
             finally:
                 solo_lock.release()
         ctl = getattr(eng, "ctl", None)
@@ -9880,36 +9900,39 @@ class Service:
             acquired = ctl.acquire(blocking=False) if eff_wait <= 0.0 else ctl.acquire(timeout=eff_wait)
             if not acquired:
                 ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms}
+                return {"status": "busy", "flushed": 0, "skipped": 1, "timed_out": True, "ms": ms, **extra}
             eng._ctl_held = True
         try:
             if not eng.alive():
-                return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+                return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
             call_rem = max(100, budget_ms - int((time.perf_counter() - t0) * 1000.0))
-            return eng.flush_cache(call_rem)
+            return eng.flush_cache(call_rem, evict_ram=evict_ram) if evict_ram else eng.flush_cache(call_rem)
         finally:
             if ctl is not None:
                 eng._ctl_held = False
                 ctl.release()
 
-    def flush_cache(self, timeout_ms: int = 2500) -> dict:
+    def flush_cache(self, timeout_ms: int = 2500, evict_ram: bool = False) -> dict:
         """POST /v1/cache/flush: flush completed VRAM/RAM conversations and async prefix/conv
-        disk writers within `timeout_ms`. Never interrupts active inference; skips active slots."""
+        disk writers within `timeout_ms`. Never interrupts active inference; skips active slots.
+        When `evict_ram=True`, also releases RAM parked slots already persisted on disk."""
         budget_ms = max(100, min(30000, int(timeout_ms)))
         t0 = time.perf_counter()
+        extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
         if not self.loaded():
-            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0}
+            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
         engines = getattr(self.engine, "engines", None)
         if engines is not None:
             run_locks = getattr(self.engine, "run_locks", None)
             total_flushed, total_skipped, timed_out = 0, 0, False
+            total_evicted, total_freed_mib = 0, 0.0
             any_supported, any_busy = False, False
             deferred: list[tuple[object, object]] = []
             # Pass 1: flush immediately-idle replicas without blocking behind any busy sibling replica.
             for idx, eng in enumerate(engines):
                 lock = run_locks[idx] if (run_locks is not None and idx < len(run_locks)) else self.fifo
                 try:
-                    res = self._flush_one_engine(eng, lock, t0, budget_ms, wait_s=0.0)
+                    res = self._flush_one_engine(eng, lock, t0, budget_ms, wait_s=0.0, evict_ram=evict_ram)
                 except (ValueError, EngineDied, RuntimeError):
                     any_supported = True
                     total_skipped += 1
@@ -9923,6 +9946,8 @@ class Service:
                     any_supported = True
                 total_flushed += int(res.get("flushed") or 0)
                 total_skipped += int(res.get("skipped") or 0)
+                total_evicted += int(res.get("evicted") or 0)
+                total_freed_mib += float(res.get("freed_mib") or 0.0)
                 timed_out = timed_out or bool(res.get("timed_out"))
             # Pass 2: share remaining budget across replicas that were busy in pass 1.
             for pos, (eng, lock) in enumerate(deferred):
@@ -9936,7 +9961,7 @@ class Service:
                     continue
                 per_wait = max(0.05, min((rem_ms / 1000.0) / left_n, 2.0))
                 try:
-                    res = self._flush_one_engine(eng, lock, t0, budget_ms, wait_s=per_wait)
+                    res = self._flush_one_engine(eng, lock, t0, budget_ms, wait_s=per_wait, evict_ram=evict_ram)
                 except (ValueError, EngineDied, RuntimeError):
                     any_supported = True
                     total_skipped += 1
@@ -9949,24 +9974,30 @@ class Service:
                     any_busy = True
                 total_flushed += int(res.get("flushed") or 0)
                 total_skipped += int(res.get("skipped") or 0)
+                total_evicted += int(res.get("evicted") or 0)
+                total_freed_mib += float(res.get("freed_mib") or 0.0)
                 timed_out = timed_out or bool(res.get("timed_out"))
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if not any_supported:
-                return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": ms}
+                return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": ms, **extra}
             if any_busy and total_flushed == 0:
                 status = "busy"
             elif timed_out or total_skipped > 0:
                 status = "partial"
             else:
                 status = "ok"
-            return {
+            out = {
                 "status": status,
                 "flushed": total_flushed,
                 "skipped": total_skipped,
                 "timed_out": timed_out,
                 "ms": ms,
             }
-        return self._flush_one_engine(self.engine, self.fifo, t0, budget_ms)
+            if evict_ram:
+                out["evicted"] = total_evicted
+                out["freed_mib"] = round(total_freed_mib, 1)
+            return out
+        return self._flush_one_engine(self.engine, self.fifo, t0, budget_ms, evict_ram=evict_ram)
 
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
@@ -15092,8 +15123,25 @@ def make_handler(svc: Service):
                         raise ValueError("timeout_ms: a whole number of milliseconds in 100..30000")
                     else:
                         timeout_ms = raw_timeout
+                    raw_evict = req.get("evict_ram")
+                    if raw_evict is not None:
+                        if not isinstance(raw_evict, bool):
+                            raise ValueError("evict_ram: must be a boolean")
+                        evict_ram = raw_evict
+                    else:
+                        q_evict = parse_qs(urlsplit(self.path).query).get("evict_ram")
+                        if q_evict:
+                            val = (q_evict[0] or "").strip().lower()
+                            if val in ("1", "true", "yes", "on"):
+                                evict_ram = True
+                            elif val in ("0", "false", "no", "off", ""):
+                                evict_ram = False
+                            else:
+                                raise ValueError("evict_ram: query parameter must be 0/1 or true/false")
+                        else:
+                            evict_ram = False
                     try:
-                        self._json(200, svc.flush_cache(timeout_ms=timeout_ms))
+                        self._json(200, svc.flush_cache(timeout_ms=timeout_ms, evict_ram=evict_ram))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
