@@ -16,8 +16,13 @@ namespace strata::poly {
 
 /// Per-stream RMSNorm over [rows, hc, n_embd] with weights w_norm [hc * n_embd].
 /// When xq != nullptr (requires n_embd % 32 == 0), also quantizes xn to Q8_1 blocks in the same launch.
+/// When i8m_xq != nullptr (and xq == nullptr, n_embd == 2048), also writes i8m_quantize4-format activations into i8m_xq.
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream);
+                      int n_embd, int hc, int rows, float eps, void* stream
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                      , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+#endif
+);
 
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
 /// The byte offset of the halves Mmq::quantize() writes in its buffer for rows x cols.
@@ -50,11 +55,15 @@ void bell_add_q4_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_im
                        int n_embd, int hc, int rows, void* stream);
 #endif
 
-/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 quant.
+/// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 or i8m quant.
 /// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream);
+                            int n_embd, int hc, int rows, float eps, void* stream
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                            , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+#endif
+);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
@@ -467,22 +476,6 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 #else
-/// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
-/// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
-void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
-                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
-                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
-                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                              float eps, void* stream);
-
-// ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
-
-/// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
-/// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
-void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
-
-
-
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
 void q4_gr_fast_override(int mode);
@@ -546,8 +539,8 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 
 /// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
 size_t q4_head2_bytes(int64_t n_rows);
-/// Bytes of the scratch q4_head2_pick() takes.
-size_t q4_head2_scratch_bytes(int64_t n_rows);
+/// Bytes of the scratch q4_head2_pick() / q4_head2_pick_batch() takes for up to `max_rows` batched queries.
+size_t q4_head2_scratch_bytes(int64_t n_rows, int max_rows = 1);
 /// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
 void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
 /// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
@@ -555,6 +548,9 @@ void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, v
 /// their copy's scores.  *out may be mapped host memory.
 void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
                    Likeliest* out, void* stream);
+/// Batched variant: reads the 2-bit table ONCE across `n_batch` (1..8) input vectors x[n_batch, 2048].
+void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, int n_batch,
+                         void* scratch, Likeliest* out, void* stream);
 #endif
 
 // ---- 8. Native Unrotated NVFP4-G16 KV Cache Kernels (--kv nvfp4, SM80+ CUDA & Metal; qwen4.cu / metal qwen4.cpp) ----
@@ -712,6 +708,49 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
 bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
                     const long long* at = nullptr);
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+// ---- 9. AMD RDNA3 / RDNA3.5 / RDNA4 (gfx11/gfx12) Wave32 WMMA QSA & GDN Prompt Kernels ----
+
+/// True when gfx11/gfx12 WMMA QSA kernels are active (default ON on gfx11/gfx12, opt-out STRATA_QSA_HIP_WMMA=0).
+bool q4_qsa_hip_wmma_enabled();
+void q4_qsa_hip_wmma_override(int mode);
+
+/// 3-way BF16 split WMMA QSA block scorer (idx_dim=128, idx_heads=4|8, rows>=16).
+bool q4_qsa_score_hip(const float* idx_q, const float* idx_pool, float* score, int score_stride,
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// FP16 WMMA sparse GQA prompt attention (dim=256, G=8, rows>16) over FP16 or Q8_0 (g32) KV caches.
+bool q4_qsa_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                       float* out, int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// 4-query x 8-head packed FP16 WMMA sparse QSA attention (idx_block=32, dim=256, G=8, FP16 or Q8_0 KV)
+/// with optional fused output gate (att *= sigmoid(qg_gate)).
+bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                              float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
+                              const float* qg_gate, void* stream);
+
+/// 4-query x 8-head packed FP16 WMMA dense causal prompt attention (dim=256, G=8, FP16 or Q8_0 KV)
+/// with optional fused output gate (att *= sigmoid(qg_gate)); replaces rocBLAS attend_batch on gfx11.
+bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                         int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
+                         const float* qg_gate, void* stream);
+
+/// True when gfx11/gfx12 WMMA chunk-16 GDN prompt recurrence is active (default ON, opt-out STRATA_POLY_GDN_PROMPT=0).
+bool q4_gdn_prompt_enabled();
+void q4_gdn_prompt_override(int mode);
+size_t q4_gdn_prompt_work_bytes(int rows, int v_heads);
+
+/// Fused chunk-16 WMMA GDN prompt recurrence on gfx11/gfx12 (reuses dead qkv_ as scratch, 0 extra VRAM).
+bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                         const float* alpha_in, const float* beta_in, int ab_stride,
+                         const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                         float* state, const float* o_norm, float* out,
+                         float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                         int s_dim, int v_heads, int k_heads, int rows, float eps,
+                         bool sigmoid_gate, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)

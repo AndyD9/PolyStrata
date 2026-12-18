@@ -344,6 +344,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_OWN=1)
     target_link_libraries(strata_poly_mmq PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     if(STRATA_ENABLE_HIP)
+      target_sources(strata_poly_mmq PRIVATE src/poly/mmq_hip_wmma.cu src/poly/mmq_hip_f16_wmma.cu)
+      set_source_files_properties(src/poly/mmq_hip_f16_wmma.cu PROPERTIES
+        COMPILE_OPTIONS "-ffast-math;-fno-finite-math-only")
+      target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_HIP_K128=1 STRATA_POLY_HIP_F16_WMMA=1)
       target_compile_definitions(strata_poly_mmq PRIVATE GGML_USE_HIP=1)   # fattn.cu: no kernel of either kind on HIP
     else()
       # fattn.cu with the arithmetic the llama.cpp build compiles it with (expf as __expf, approximate division,
@@ -424,6 +428,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                              ${_strata_gpu_include_directories})
     target_link_libraries(strata_poly_qwen4_opt PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
+  elseif(STRATA_ENABLE_HIP)
+    # AMD RDNA3 / RDNA3.5 / RDNA4 (gfx11 / gfx12) Wave32 WMMA QSA & GDN prompt kernels.
+    add_library(strata_poly_qwen4_opt STATIC src/poly/qwen4_qsa_hip.cu src/poly/qwen4_gdn_hip.cu)
+    target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(strata_poly_qwen4_opt PUBLIC strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   endif()
 
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
@@ -444,6 +455,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(strata_poly_kernels PUBLIC strata_poly_qwen4_opt)
+  endif()
+  if(TARGET strata_poly_mmq AND STRATA_ENABLE_HIP)
+    target_link_libraries(strata_poly_kernels PUBLIC strata_poly_mmq)
   endif()
 
   set(_strata_poly_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/poly/$<CONFIG>")
@@ -811,6 +825,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_qsa_gdn_opt_test COMMAND poly_qsa_gdn_opt_test)
     set_tests_properties(poly_qsa_gdn_opt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  elseif(STRATA_ENABLE_HIP AND TARGET strata_poly_qwen4_opt)
+    add_executable(poly_qwen4_hip_wmma_test src/poly/qwen4_hip_wmma_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+    target_include_directories(poly_qwen4_hip_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qwen4_hip_wmma_test PRIVATE strata_poly_mmq strata_poly_qwen4_opt strata_kernels
+                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_qwen4_hip_wmma_test COMMAND poly_qwen4_hip_wmma_test)
+    set_tests_properties(poly_qwen4_hip_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # Opt-in fused Qwen4 HC/GR kernels (STRATA_POLY_GR_FUSED=1): FP64 + stock parity, CUDA graph parity, and --bench
   add_executable(poly_qwen4_gr_fused_test src/poly/qwen4_gr_fused_test.cu src/poly/qwen4_gr_fused.cu src/poly/qwen4.cu src/poly/kernels.cu)
@@ -830,6 +853,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                       ${_strata_gpu_include_directories})
   target_link_libraries(poly_dflash2_test PRIVATE ${_strata_poly_upstream_lib} strata_quant ${_strata_gpu_blas_target}
                                                   ${_strata_gpu_runtime_target} Threads::Threads)
+  if(TARGET strata_poly_mmq AND STRATA_ENABLE_HIP)
+    target_link_libraries(poly_dflash2_test PRIVATE strata_poly_mmq)
+  endif()
   add_test(NAME poly_dflash2_test COMMAND poly_dflash2_test)
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   add_executable(poly_batch_df2_buckets_test src/poly/batch_df2_buckets_test.cpp)
@@ -887,14 +913,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_iq_slot_lanes_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq_slot_lanes_test COMMAND poly_iq_slot_lanes_test)
     set_tests_properties(poly_iq_slot_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
-
     add_executable(poly_draft_head_indexed_test src/poly/draft_head_indexed_test.cu)
     target_include_directories(poly_draft_head_indexed_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(poly_draft_head_indexed_test PRIVATE strata_poly_kernels)
     add_test(NAME poly_draft_head_indexed_test COMMAND poly_draft_head_indexed_test)
     set_tests_properties(poly_draft_head_indexed_test PROPERTIES SKIP_RETURN_CODE 77)
-
-    # Opt-in sm_120 (and sm_80+) 0-ULP 4-bit bit-plane LM head parity (Q8_0, Q4_K, Q5_K, Q6_K) + --bench mode
+  endif()
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    # Opt-in 0-ULP 4-bit bit-plane LM head parity (Q8_0, Q4_K, Q5_K, Q6_K) + --bench mode
     add_executable(poly_qwen4_lm_head_sm120_test src/poly/qwen4_lm_head_sm120_test.cu
                                                  src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
     target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

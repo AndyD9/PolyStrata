@@ -998,13 +998,20 @@ STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "
 ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
 # --batch: new requests take the control lines (one prompt read at a time) short prompts first: a prompt of at most
 # STRATA_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a
-# longer one that waited STRATA_ADMIT_MAX_WAIT_S (default 30) counts as short.  A chat question then waits for the one
-# read in progress, not for every agent read that came before it.
+# longer one that waited STRATA_ADMIT_MAX_WAIT_S (default 30) is promoted to top priority so long prompts never starve.
+# A chat question then waits for the one read in progress, not for every agent read that came before it.
 try:
     ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+# --batch: opt-in cap on coalesced prefill tokens while decode streams are active (0 = off, upstream COALESCE_TOKENS).
+# When > 0 (e.g. STRATA_COALESCE_DECODE_CAP=512 on iGPUs), caps coalesced prefill budget to min(COALESCE_TOKENS, cap)
+# and skips coalescing when lead_prompt >= cap // 2 so active decode tail latency stays low.
+try:
+    COALESCE_DECODE_CAP = max(0, int(os.environ.get("STRATA_COALESCE_DECODE_CAP") or 0))
+except ValueError:
+    COALESCE_DECODE_CAP = 0
 
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -3840,6 +3847,16 @@ class StrataEngine:
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         co_n = self._co_n()
+        if co_n <= 1:
+            return
+        co_tok_lim = COALESCE_TOKENS
+        if COALESCE_DECODE_CAP > 0:
+            with self.slot_cv:
+                has_active_decode = any(self.slot_busy)
+            if has_active_decode:
+                co_tok_lim = min(COALESCE_TOKENS, COALESCE_DECODE_CAP)
+                if len(lead_prompt) >= COALESCE_DECODE_CAP // 2:
+                    return
         picked = []
         total = len(lead_prompt)
         def seen() -> int:
@@ -3866,7 +3883,7 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > co_tok_lim:
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
@@ -3898,15 +3915,17 @@ class StrataEngine:
                   f"request's {len(lead_prompt)}", flush=True)
 
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
-        next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
-        each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
+        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): opt-in SRTF + Aging admission for new requests.
+        Aged waiters (>= ADMIT_MAX_WAIT_S) go first to prevent starvation, then short prompts (<= ADMIT_SHORT_FIRST)
+        before long ones (shortest-prompt-first among short prompts, arrival order among long ones).
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+        return min(ordered, key=lambda e: (0 if (ADMIT_MAX_WAIT_S > 0 and now - e[1] >= ADMIT_MAX_WAIT_S) else 1,
+                                           0 if e[0] <= ADMIT_SHORT_FIRST else 1,
+                                           e[0] if e[0] <= ADMIT_SHORT_FIRST else 0,
                                            e[1]))
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path

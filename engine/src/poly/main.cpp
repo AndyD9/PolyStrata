@@ -1452,8 +1452,8 @@ struct Session {
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
         // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
+                                (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -4283,8 +4283,13 @@ int serve(Session& ss) {
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
         if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
             (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
-            static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg =
-                strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
+            static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg = [] {
+                const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+                if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+                return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+            }();
             const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
             const int n_act = (int) which.size();
             std::vector<size_t> idle_pad;
@@ -6334,8 +6339,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     // Native batched DFlash2: multi-slot draft_slots() + fixed-graph {2,4,6,8} bucketing + RO verify.
     const bool guessing = engine.steps_guesses();
     const bool use_batch_df2 = !guessing && engine.batch_df2_active();
-    const strata::poly::PolyDf2BucketConfig df2_cfg =
-        strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
+    const strata::poly::PolyDf2BucketConfig df2_cfg = [] {
+        const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+        if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+        return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+    }();
     const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
     long long steps = 0, offered = 0, right = 0;
     std::vector<int> live, kept, draft_live;
