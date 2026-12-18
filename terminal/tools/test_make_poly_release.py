@@ -492,7 +492,7 @@ class ZeroDiffBinaryReuseTests(unittest.TestCase):
             out_partial = root / "out-partial"
             built_targets: list[str] = []
 
-            def fake_cmake(src, bdir, target, defs, vcvars, bat):
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
                 built_targets.append(target)
                 Path(bdir).mkdir(parents=True, exist_ok=True)
                 (Path(bdir) / "strata-poly").write_bytes(b"\x7fELFnewpoly")

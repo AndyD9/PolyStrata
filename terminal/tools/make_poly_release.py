@@ -40,17 +40,21 @@ import zipfile
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
-ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+ROOT = TOOLS_DIR.parent
 REPO_ROOT = ROOT.parent
 PACKAGING_DIR = REPO_ROOT / "tools" / "packaging"
 CUDA13_0_CONSTRAINTS = PACKAGING_DIR / "constraints-cuda13.0.txt"
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 if str(PACKAGING_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGING_DIR))
 
 import binary_deps  # noqa: E402
+import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
 
 ARCHS = [75, 80, 86, 89, 120]   # RTX 20, A100/A-series, RTX 30, RTX 40, RTX 50
@@ -542,6 +546,20 @@ def compiler_launcher_cmake_defs(
     if is_windows and is_engine and use_z7:
         defs.append("-DSTRATA_POLY_MSVC_Z7=ON")
     return defs
+
+
+def engine_speedup_cmake_defs(
+    *,
+    minimal_upstream: bool = True,
+    nvcc_threads: int = 0,
+    gpu_job_pool: int = 0,
+) -> list[str]:
+    """Return explicit CMake `-D` cache overrides for strata-poly build speedups (minimal upstream lib and GPU parallelism)."""
+    return [
+        f"-DSTRATA_POLY_MINIMAL_UPSTREAM={'ON' if minimal_upstream else 'OFF'}",
+        f"-DSTRATA_POLY_NVCC_THREADS={max(0, int(nvcc_threads))}",
+        f"-DSTRATA_POLY_GPU_JOB_POOL={max(0, int(gpu_job_pool))}",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1374,6 +1392,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="enable opt-in -DSTRATA_POLY_MSVC_Z7=ON on Windows MSVC Release builds")
     ap.add_argument("--no-msvc-z7", dest="msvc_z7", action="store_false",
                     help="disable -DSTRATA_POLY_MSVC_Z7=ON even when a compiler launcher is active")
+    ap.add_argument("--minimal-upstream", action=argparse.BooleanOptionalAction, default=True,
+                    help="build strata-poly against minimal upstream kernels (default: on)")
+    ap.add_argument("--jobs", type=int, default=None,
+                    help="Ninja parallel build jobs -j (default: logical CPU count)")
+    ap.add_argument("--nvcc-threads", type=int, default=None,
+                    help="nvcc --threads=N for multi-arch CUDA targets; 0 disables (default: auto)")
+    ap.add_argument("--gpu-job-pool", type=int, default=None,
+                    help="Ninja compile job pool size for heavy GPU targets; 0 disables (default: auto)")
     ap.add_argument("--reuse-engine-from", type=Path, default=None,
                     help="previous release archive or stage dir to reuse strata-poly from if hashes/platform match")
     ap.add_argument("--reuse-vision-from", type=Path, default=None,
@@ -1427,6 +1453,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("out_dir is required unless --source-archive-only is set")
 
     platform_key, backend = detect_target_platform()
+    build_jobs, nvcc_threads, gpu_job_pool = pbc.resolve_build_parallelism(
+        os.cpu_count(),
+        backend=backend,
+        arch_count=len(ARCHS) if backend == "cuda" else 0,
+        jobs=args.jobs,
+        gpu_threads=args.nvcc_threads,
+        gpu_job_pool=args.gpu_job_pool,
+    )
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1564,6 +1598,11 @@ def main(argv: list[str] | None = None) -> int:
                         msvc_z7=args.msvc_z7,
                         is_engine=True,
                     ),
+                    *engine_speedup_cmake_defs(
+                        minimal_upstream=args.minimal_upstream,
+                        nvcc_threads=nvcc_threads,
+                        gpu_job_pool=gpu_job_pool,
+                    ),
                 ]
                 poly_fp = compute_build_fingerprint(
                     target="strata-poly",
@@ -1580,7 +1619,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(f"build-poly: {'reusing incremental build dir' if reused_dir else 'clean configure/build'} (fp={poly_fp['digest'][:12]})")
                 setup.cmake_build(
-                    setup.engine_src(), poly_dir, "strata-poly", poly_defs, vcvars, poly_dir / "build.bat"
+                    setup.engine_src(), poly_dir, "strata-poly", poly_defs, vcvars, poly_dir / "build.bat",
+                    jobs=build_jobs,
                 )
                 write_build_fingerprint(poly_dir, poly_fp)
             else:
@@ -1609,7 +1649,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(f"build-poly: {'reusing incremental build dir' if reused_dir else 'clean configure/build'} (fp={poly_fp['digest'][:12]})")
                 setup.cmake_build(
-                    setup.engine_src() / "metal", poly_dir, "strata-poly", poly_defs, None, ""
+                    setup.engine_src() / "metal", poly_dir, "strata-poly", poly_defs, None, "",
+                    jobs=build_jobs,
                 )
                 write_build_fingerprint(poly_dir, poly_fp)
             built_poly = poly_dir / poly_name
@@ -1663,7 +1704,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"build-vision: {'reusing incremental build dir' if reused_vdir else 'clean configure/build'} (fp={vis_fp['digest'][:12]})")
             setup.cmake_build(
-                ROOT / "tools" / "vision", vis_dir, "strata-vision", vis_defs, vcvars, vis_dir / "build.bat"
+                ROOT / "tools" / "vision", vis_dir, "strata-vision", vis_defs, vcvars, vis_dir / "build.bat",
+                jobs=build_jobs,
             )
             write_build_fingerprint(vis_dir, vis_fp)
             built_vision = vis_dir / "bin" / vision_name
