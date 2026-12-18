@@ -1173,6 +1173,7 @@ struct Session {
         int64_t guessed = 0, guessed_right = 0;
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
+        bool ephemeral_refused = false;
     };
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
@@ -1188,13 +1189,27 @@ struct Session {
                     const std::function<void()>* on_flush = nullptr,
                     const std::function<void()>* on_cache_change = nullptr,
                     const std::vector<int64_t>* extra_marks = nullptr,
-                    PolyGrammarState* grammar = nullptr) {
+                    PolyGrammarState* grammar = nullptr,
+                    bool ephemeral = false) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids, prefill_only);
+        r.resume = kept.resume(ids, prefill_only, ephemeral);
+        if (r.resume < 0) {
+            r.ephemeral_refused = true;
+            r.finish = "ephemeral_would_evict";
+            return r;
+        }
+        if (prefill_only && ephemeral && r.resume == n) {
+            asked += n;
+            reused += r.resume;
+            on_progress(r.resume, n, 0.0, true);
+            r.prompt_ms = ms_since(t0);
+            r.finish = "stop";
+            return r;
+        }
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -1205,7 +1220,7 @@ struct Session {
             std::fflush(stdout);
         }
         if (const size_t freed = engine.trim_kv(n)) {
-            maybe_shrink_host_ram(false);
+            if (!ephemeral) maybe_shrink_host_ram(false);
             const int had = engine.cached_experts();
 #if defined(STRATA_GPU_METAL)
             engine.mind_vram(/*allow_grow=*/false);
@@ -1311,7 +1326,7 @@ struct Session {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
             }
-            maybe_shrink_host_ram(false);
+            if (!ephemeral) maybe_shrink_host_ram(false);
             if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
                 sync_policy_all_cached();
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
@@ -3505,9 +3520,9 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
-                (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
+                (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
@@ -3557,7 +3572,7 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         std::printf("CSTAT expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                     "vram_free_mib=%lld vram_used_mib=%lld\n",
-                    cur_exp, tot, (tot > 0 && cur_exp >= tot) ? 1 : 0, cur_mib,
+                    cur_exp, tot, (tot == 0 || cur_exp >= tot) ? 1 : 0, cur_mib,
                     (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib());
         std::fflush(stdout);
     };
@@ -5271,7 +5286,7 @@ int serve(Session& ss) {
                 std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                             "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
                             engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
-                            (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
+                            (total_exp == 0 || cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
                 sync_cstat_seen();
@@ -5742,11 +5757,6 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        if (req_ephemeral && !ss.kept.can_park_cur_without_eviction()) {
-            std::printf("ERR ephemeral_would_evict\n");
-            std::fflush(stdout);
-            continue;
-        }
         const long long n = (long long) ids.size();
         if (n + max_new > engine.max_context()) {
             std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%d)\n", n, max_new,
@@ -5823,6 +5833,12 @@ int serve(Session& ss) {
         // call it on a change (between requests, never inside a graph).
         const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec != 0) : true;
         if (want_cvec != cvec_cached) {
+            if (req_ephemeral) {
+                pictures.release_views();
+                std::printf("ERR ephemeral_would_evict\n");
+                std::fflush(stdout);
+                continue;
+            }
             // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
             // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
             // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
@@ -5865,7 +5881,7 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
+                if (!req_ephemeral) from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
@@ -5899,7 +5915,7 @@ int serve(Session& ss) {
                 ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
-                ss.maybe_shrink_host_ram(false);
+                if (!req_ephemeral) ss.maybe_shrink_host_ram(false);
                 const int had = engine.cached_experts();
 #if defined(STRATA_GPU_METAL)
                 const bool vram_changed = engine.mind_vram(/*allow_grow=*/false);
@@ -5999,9 +6015,15 @@ int serve(Session& ss) {
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
-                    &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get());
+                    &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
+                if (r.ephemeral_refused) {
+                    pictures.release_views();
+                    std::printf("ERR ephemeral_would_evict\n");
+                    std::fflush(stdout);
+                    continue;
+                }
                 ss.kept.mark_cur_ephemeral(req_ephemeral);
                 if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
