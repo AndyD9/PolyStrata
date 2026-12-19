@@ -645,6 +645,8 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Inkling 2 Mini: thinkingmachines/Inkling-2-Mini's generation_config.json
+    "inkling2_loop": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
 }
 
 

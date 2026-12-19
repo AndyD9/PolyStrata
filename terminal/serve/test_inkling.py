@@ -31,7 +31,7 @@ from serve import frontend  # noqa: E402
 from serve.frontend import (FUNC_START, INK_TEXT_OPEN, ChatTemplate, InklingOutputParser,  # noqa: E402
                             anthropic_to_messages, forced_call, inkling_forced_call, openai_to_messages)
 from serve.server import (ByteTokenizer, MockEngine, Service, StrataEngine,  # noqa: E402
-                          clean_shared_defaults, parse_strata_pin)
+                          clean_shared_defaults, openai_chunks, parse_strata_pin)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GOLDEN = json.loads((FIXTURES / "inkling2_golden.json").read_text(encoding="utf-8"))
@@ -259,17 +259,79 @@ class ServiceForInkling(unittest.TestCase):
     def test_the_thinking_budget_closes_the_thinking_block(self):
         # #273: the budget used to be dropped for Inkling 2, so a model that thought in circles wrote until max_tokens
         # and the reply had no answer.  At the budget the server ends the thinking block as the model would and opens
-        # the next one; the model writes the text block.
+        # a text block for the model to answer in.
         ids = self.svc.encode_prompt(self.chat, None, {})
         self.svc.engine = MockEngine(self.tok, ["<|message_model|><|content_thinking|>" + "round and round " * 20,
-                                                "<|content_text|>Rome" + END + STOP])
+                                                "Rome" + END + STOP])
         evs = [e for kind, e in self.svc.run(ids, True, None, 512, {"reasoning_budget_tokens": 40}, threading.Event())
                if kind == "event"]
         written = self.tok.decode(self.svc.engine.last_prompt[len(ids):])
-        self.assertTrue(written.endswith(END + "<|message_model|>"), written[-80:])
+        self.assertTrue(written.endswith(END + INK_TEXT_OPEN), written[-80:])
         self.assertNotIn("</think>", written)
         self.assertEqual(said(evs, "content"), "Rome")
         self.assertNotIn("</think>", said(evs, "reasoning"))
+
+    def test_wrapped_thinking_streams_a_tool_or_retries_an_old_engine_as_text(self):
+        opener = "<|message_model|><|content_thinking|>"
+        think_id = self.tok.encode("<|content_thinking|>", parse_special=True)[0]
+        for bias_capable in (False, True):
+            with self.subTest(bias_capable=bias_capable):
+                scripts = [opener + "round " * 50]
+                if bias_capable:
+                    scripts += [CALL.removeprefix("<|message_model|>") + STOP]
+                else:
+                    scripts += ["<|content_thinking|>unexpected second thought" + END + STOP, "Rome" + END + STOP]
+                engine = self.svc.engine = MockEngine(self.tok, scripts)
+                engine.info = {"logit_bias": 1} if bias_capable else {}
+                req = {"reasoning_budget_tokens": 40, "stream": True}
+                if bias_capable:
+                    req["logit_bias"] = {str(think_id): 30, "65": 5}
+                ids = self.svc.encode_prompt(self.chat, SCHEMA, {})
+                with mock.patch.object(engine, "generate", wraps=engine.generate) as generate:
+                    chunks = list(openai_chunks(self.svc, req, ids, True, SCHEMA, 512, threading.Event()))
+                choices = [chunk["choices"][0] for chunk in chunks if isinstance(chunk, dict)]
+                deltas = [choice["delta"] for choice in choices]
+                reasoning = "".join(delta.get("reasoning_content", "") for delta in deltas)
+                self.assertNotIn("unexpected second thought", reasoning)
+                first, second, *retry = generate.call_args_list
+                self.assertTrue(self.tok.decode(second.args[0]).endswith(END + "<|message_model|>"))
+                if bias_capable:
+                    self.assertFalse(retry)
+                    self.assertEqual(first.args[2]["logit_bias"], req["logit_bias"])
+                    self.assertEqual(second.args[2]["logit_bias"], {think_id: -100, 65: 5})
+                    self.assertEqual(req["logit_bias"][str(think_id)], 30)
+                    calls = [call["function"] for delta in deltas for call in delta.get("tool_calls", [])]
+                    self.assertEqual([call.get("name") for call in calls if "name" in call], ["get_weather"])
+                    self.assertEqual(json.loads("".join(call["arguments"] for call in calls)), {"city": "Rome"})
+                    self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+                else:
+                    self.assertEqual(len(retry), 1)
+                    self.assertTrue(self.tok.decode(retry[0].args[0]).endswith(END + INK_TEXT_OPEN))
+                    self.assertEqual("".join(delta.get("content", "") for delta in deltas), "Rome")
+                    self.assertEqual(choices[-1]["finish_reason"], "stop")
+
+    def test_inkling_sampling_uses_model_default_unless_overridden(self):
+        ids = self.svc.encode_prompt(self.chat, None, {})
+        for profile, req, temperature in (({}, {}, 1.0), ({}, {"temperature": 0}, 0),
+                                          ({"temperature": .75}, {}, .75), ({}, {"temperature": None}, 1.0)):
+            with self.subTest(profile=profile, request=req):
+                self.svc.sampling_defaults = profile
+                self.svc.engine = MockEngine(self.tok, THINK + TEXT + STOP)
+                with mock.patch.object(self.svc.engine, "generate", wraps=self.svc.engine.generate) as generate:
+                    list(self.svc.run(ids, True, None, 128, req, threading.Event()))
+                self.assertEqual(generate.call_args.args[2].get("temperature"), temperature)
+
+    def test_a_second_legacy_reentry_does_not_retry_again(self):
+        reopened = "<|content_thinking|>cannot stream this" + END + STOP
+        self.svc.engine = MockEngine(self.tok, ["<|message_model|><|content_thinking|>" + "round " * 50,
+                                                reopened, reopened])
+        ids = self.svc.encode_prompt(self.chat, SCHEMA, {})
+        chunks = list(openai_chunks(self.svc, {"reasoning_budget_tokens": 40}, ids, True, SCHEMA,
+                                    512, threading.Event()))
+        choices = [chunk["choices"][0] for chunk in chunks if isinstance(chunk, dict)]
+        self.assertNotIn("cannot stream this", json.dumps(choices))
+        self.assertEqual(choices[-1]["finish_reason"], "length")
+        self.assertEqual(self.svc.engine.turns, 3)
 
     def test_reasoning_tokens_are_the_thinking_block_s(self):
         # PR 212: the text block's tokens are not thinking tokens (usage's reasoning_tokens)
@@ -758,7 +820,7 @@ class Pictures(unittest.TestCase):
             self.assertEqual((ids.count(200054), svc.embeddings.pad), (5, 200054))
             rows = svc.embeddings.path
             list(svc.run(ids, False, None, 8, {}, threading.Event()))
-            self.assertEqual(svc.engine.asked, (" image_pad=200054", rows))
+            self.assertEqual(svc.engine.asked, (" temperature=1.0 image_pad=200054", rows))
 
     def test_two_pictures_back_to_back(self):
         with tempfile.TemporaryDirectory() as d:

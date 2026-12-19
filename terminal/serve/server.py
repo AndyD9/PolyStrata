@@ -8300,6 +8300,11 @@ class Service:
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
+    @property
+    def sampling_arch(self) -> str | None:
+        # Inkling's tokenizer identifies both GGUF layouts, including older profiles that omit "arch".
+        return "inkling2_loop" if self.call_format == "inkling" else self.model_arch
+
     _force_text = None
 
     def force_text(self, force):
@@ -12524,7 +12529,7 @@ class Service:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
         mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
         card = {} if mtp_greedy else model_card_sampling(
-            self.model_arch, thinking,
+            self.sampling_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
         defaults = {**card, **self.sampling_defaults, **self.shared}
@@ -12629,6 +12634,9 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         loop_recovery = self.reasoning_loop_recovery
         wrap_loops = loop_recovery == "wrap"
+        inkling = self.call_format == "inkling"
+        wrap_recovery = wrap_loops or (inkling and loop_recovery == "recover")
+        closed_inkling_thinking_id = None
         loop_check_step = LOOP_WRAP_CHECK_EVERY if wrap_loops else LOOP_CHECK_EVERY
         looped, next_loop_check = False, loop_check_step        # #728: reasoning that loops
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
@@ -12920,17 +12928,19 @@ class Service:
                                           and getattr(self.engine, "split_engine", False) is not True)
                         sb = (script_vocab.bias_dict(script_guard.banned_mask, script_guard.hard_ban)
                               if (script_guard.on and engine_bias_ok and script_vocab is not None) else None)
-                        tool_ban_ids = self.tool_call_ban_ids if (suppress_tools and engine_bias_ok) else ()
-                        if sb or tool_ban_ids:
+                        ban_ids = self.tool_call_ban_ids if (suppress_tools and engine_bias_ok) else ()
+                        if engine_bias_ok and closed_inkling_thinking_id is not None:
+                            ban_ids += (closed_inkling_thinking_id,)
+                        if sb or ban_ids:
                             n_vocab = len(getattr(self.tok, "tokens", ())) or None
                             user_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"), n_vocab)
-                            if sb and not user_bias and not tool_ban_ids:
+                            if sb and not user_bias and not ban_ids:
                                 merged_bias = sb
                             else:
                                 merged_bias = dict(sb) if sb else {}
                                 for tok_id, bval in user_bias.items():
                                     merged_bias[tok_id] = max(-100.0, min(100.0, merged_bias.get(tok_id, 0.0) + bval))
-                                for tok_id in tool_ban_ids:
+                                for tok_id in ban_ids:
                                     if n_vocab is not None and tok_id >= n_vocab:
                                         continue
                                     if (n_vocab is not None and merged_bias.get(tok_id, 0.0) > -100.0
@@ -13072,6 +13082,13 @@ class Service:
                                     if n >= max_new:
                                         stop_gen = True
                                         break
+                                    if t == closed_inkling_thinking_id:
+                                        # An older engine can emit the thinking tag after the open model header.
+                                        # Keep it out of the stream and retry with the text header already in place.
+                                        if not seg and parser.state == "header" and parser.clean:
+                                            force, opens = INK_TEXT_OPEN.removeprefix(INK_MSG), True
+                                        stop_gen = True
+                                        break
                                     n += 1
                                     if first_engine_token_s is None:
                                         first_engine_token_s = round(time.perf_counter() - waiting, 3)
@@ -13187,11 +13204,11 @@ class Service:
                                                 break
                                     if (loop_recovery and not recovery_count and parser.state == "reasoning"
                                             and n >= next_loop_check and not parser.buf and not parser.pending
-                                            and not detok.pending() and (not wrap_loops or parser.clean)):
+                                            and not detok.pending() and (not wrap_recovery or parser.clean)):
                                         next_loop_check = n + loop_check_step
                                         repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                        if wrap_loops:
-                                            hesitation_score = reasoning_hesitation_score(reasoning_text)
+                                        if wrap_recovery:
+                                            hesitation_score = reasoning_hesitation_score(reasoning_text) if wrap_loops else 0.0
                                             if (repeat_coverage >= LOOP_COVERAGE
                                                     or hesitation_score >= LOOP_HESITATION_THRESHOLD):
                                                 loop_wrap_score = hesitation_score
@@ -13399,20 +13416,19 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            if self.call_format == "inkling":
-                                # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
-                                # the next one, whose kind (text, or a call's tool name) the model writes; a forced
-                                # call's opening starts with that INK_MSG itself.  Under constrained decoding, open the
-                                # text block directly so Pass 2 starts immediately in "text" state with active grammar.
-                                if grammar_spec is not None and not is_tool_grammar and not force:
-                                    text = REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END + INK_TEXT_OPEN
-                                else:
-                                    text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
-                                            + (force or INK_MSG))
+                            if inkling:
+                                # The next block can be text or a tool call. A text-only request can open it now.
+                                thinking_ids = self.tok.encode("<|content_thinking|>", parse_special=True)
+                                if len(thinking_ids) == 1:
+                                    closed_inkling_thinking_id = thinking_ids[0]
+                                text_only = ((not tools and not parser_deferred)
+                                             or (grammar_spec is not None and not is_tool_grammar))
+                                text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
+                                        + (force or (INK_TEXT_OPEN if text_only else INK_MSG)))
                             else:
                                 text = closed_with(REASONING_WRAP_UP, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
-                        elif self.call_format == "inkling":     # a block of its own: no blank line before it
+                        elif inkling:                          # a block of its own: no blank line before it
                             text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
@@ -13427,7 +13443,7 @@ class Service:
                                                                 hesitation_score=loop_wrap_score)
                                 print(f"[strata] reasoning loop detected at {n} tokens "
                                       f"(ngram={repeat_coverage:.3f}, hesitation={loop_wrap_score:.3f}): "
-                                      "wrapping up thinking (reasoning_loop_recovery: \"wrap\")", flush=True)
+                                      f"wrapping up thinking (reasoning_loop_recovery: {loop_recovery!r})", flush=True)
                             elif wrap_reason:
                                 print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
                                 wrap_reason = ""
@@ -15238,7 +15254,7 @@ def make_handler(svc: Service):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
             card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
-                model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+                model_card_sampling(svc.sampling_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card_defaults,
                         **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}

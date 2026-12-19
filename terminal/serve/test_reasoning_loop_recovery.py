@@ -4,10 +4,13 @@ import threading
 import unittest
 from itertools import islice
 from pathlib import Path
+from unittest.mock import patch
 
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOOP_HESITATION_THRESHOLD,
                           LOOP_WRAP_CHECK_EVERY, REASONING_WRAP_UP, focused_recovery_prompt, model_settings,
                           reasoning_hesitation_score, reasoning_repeat_coverage, run_config)
+from serve import test_inkling as inkling_tests
+from serve.frontend import use_family
 
 
 ACTION_STUBS = "\n\n".join([
@@ -63,6 +66,34 @@ class ReasoningLoopRecovery(unittest.TestCase):
         counted = 'Digits: ' + ''.join(str(i) for i in range(1000))     # 2,893 chars that never repeat
         self.assertEqual(reasoning_repeat_coverage(counted), 0)
         self.assertEqual(reasoning_repeat_coverage('58747693387' * 100), 0)   # a tail too short to judge
+
+    def test_inkling_recovers_a_39_token_reasoning_loop_with_a_picture(self):
+        self.addCleanup(use_family, None)
+        tok = inkling_tests.subset_tokenizer()
+        passage = " I need to run the whole answer again, just to be sure."
+        passage_ids = tok.encode(passage)
+        self.assertEqual(len(passage_ids), 39)
+        self.assertEqual(len(tok.encode(passage * 3)), 3 * len(passage_ids))
+        engine = RecordingEngine(tok, ["<|message_model|><|content_thinking|>" + passage * 100,
+                                       "A cat." + inkling_tests.END + inkling_tests.STOP], burst_size=16)
+        with tempfile.TemporaryDirectory() as d:
+            service = Service(engine, tok, inkling_tests.model_template(), vision=inkling_tests.Pictures.FakeVision(d, (3,)))
+            service.apply_settings(model_settings({"reasoning_loop_recovery": "recover", "answer_room": False}))
+            msgs = [{"role": "user", "content": [{"type": "image", "source": "cat.png"},
+                                                 {"type": "text", "text": "What is in this photo?"}]}]
+            ids, thinking, limit = service.prepare(msgs, None, {"reasoning_effort": "high"}, 4200)
+            self.assertTrue(thinking)
+            self.assertEqual(ids.count(200054), 3)
+            with patch.object(engine, "generate", wraps=engine.generate) as generate:
+                events = list(service.run(ids, thinking, None, limit, {}, threading.Event()))
+        self.assertEqual(generate.call_count, 2)
+        first, second = generate.call_args_list
+        self.assertEqual(second.args[0][:len(ids)], ids)
+        self.assertEqual(second.kwargs["embeddings"], first.kwargs["embeddings"])
+        self.assertIsNotNone(first.kwargs["embeddings"])
+        self.assertEqual("".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content"), "A cat.")
+        self.assertEqual(service.status["reasoning_recoveries"], 1)
+        self.assertGreaterEqual(service.status["reasoning_repeat_coverage"], .25)
 
     def test_user_instruction_is_never_rewritten(self):
         ids = self.tok.encode('<|im_start|>user\n' + HIGH_EFFORT, parse_special=True)
