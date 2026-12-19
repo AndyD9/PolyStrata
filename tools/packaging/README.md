@@ -94,3 +94,16 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 - **Mac packaging tests:** the first DMG self-test (8/8) and the engine's 17 kernel-parity suites ran on an Apple M4 GPU in a 16 GiB Mac, with service stand-ins for signing.
   Later inference measurements on larger Macs are in [MAC.md](../../docs/MAC.md).
 - **Intel Arc:** official since 0.1.40.2. The 2026-10 B70 tests used the source build, not the engine package. `sycl/setup_intel.py` (Docker) remains the source-build route.
+
+### Windows AMD HIP incremental engine archive
+
+Keep publishing the full ZIP for each Windows AMD GPU family. When two full ZIPs for the same family differ
+only in `strata-poly.exe` and `BUILD.json`, make an optional delta for the target release:
+
+```sh
+python terminal/tools/make_poly_hip_delta.py previous.zip strata-poly-windows-x64-hip-rdna4-SOURCE.zip --out-dir dist
+```
+
+The tool checks the contents of all reused files. Attach its `.delta.zip` beside the target full ZIP so GitHub
+publishes a SHA-256 for each. The installer needs the published digest and the exact previous engine files.
+A runtime change requires the full ZIP. Users opt in with `STRATA_POLY_HIP_DELTA=1`.

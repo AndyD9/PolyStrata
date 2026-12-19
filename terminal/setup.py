@@ -11076,6 +11076,47 @@ def _safe_extract_poly_archive(z: Path, tmp: Path) -> None:
                 f.extractall(tmp)
 
 
+def _poly_hip_matches(folder: Path, src: str, cards: set[str]) -> tuple[dict, set[str], bool]:
+    try:
+        meta = json.loads((folder / "BUILD.json").read_text(encoding="utf-8"))
+        archs = {str(x).lower() for x in meta.get("archs", [])}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}, set(), False
+    return meta, archs, (meta.get("backend") == "hip" and meta.get("src") == src
+                         and (folder / POLY_EXE).exists() and cards <= archs)
+
+
+def _update_poly_hip_delta(eng: Path, base: str, full: str, src: str, cards: set[str]) -> bool:
+    import tempfile
+
+    from strata_control import poly_hip_delta, transfer
+
+    asset = poly_hip_delta.asset_name(full)
+    want = engine_digest(asset, base)
+    if want is None or want[0] <= 0:
+        return False
+    acquisition.require("incremental AMD HIP strata-poly engine")
+    with tempfile.TemporaryDirectory(prefix="_delta-", dir=eng) as path:
+        work = Path(path)
+        staging = work / "staged"
+        try:
+            z = transfer.download(base + asset, work / asset, size=want[0], sha256=want[1],
+                                  what="the incremental AMD HIP engine", say=say)
+            poly_hip_delta.stage(z, eng, staging)
+            meta, _, matches = _poly_hip_matches(staging, src, cards)
+            if not matches or (meta.get("source"), meta.get("platform")) != ("release-hip", "windows-x64"):
+                raise ValueError("the incremental engine is for a different source or GPU")
+        except transfer.ChecksumMismatch:
+            warn("the incremental AMD HIP engine does not match the release checksum; downloading the full engine")
+            return False
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, transfer.TransferError) as error:
+            warn(f"the incremental AMD HIP engine cannot be used ({error}); downloading the full engine")
+            return False
+        install_unpacked(staging, eng)
+    ok("incremental AMD HIP engine installed")
+    return True
+
+
 def get_poly_prebuilt_hip(gpu) -> bool:
     """The ready-made AMD HIP strata-poly of this checkout's source in engine-poly/, split by GPU family
     (POLY_HIP_FAMILIES).  False when the selected cards span multiple families or an unsupported arch, when no release
@@ -11103,6 +11144,10 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         return False
     base = POLY_PREBUILT_URL if POLY_PREBUILT_URL.endswith(("/", "\\")) else POLY_PREBUILT_URL + "/"
     asset = poly_hip_asset(fam)
+    if (WIN and os.environ.get("STRATA_POLY_HIP_DELTA") == "1" and os.environ.get("STRATA_SKIP_SHA256") != "1"
+            and meta.get("source") == "release-hip" and cards <= built and (eng / POLY_EXE).is_file()
+            and _update_poly_hip_delta(eng, base, asset, src, cards)):
+        return True
     try:
         if is_local(base):
             if not Path(base[7:] if base.lower().startswith("file://") else base, asset).exists():
@@ -11133,12 +11178,8 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         return False
     finally:
         drop_archive(z)
-    try:
-        new = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        new = {}
-    archs = {str(x).lower() for x in new.get("archs", [])}
-    if new.get("backend") != "hip" or new.get("src") != src or not (tmp / POLY_EXE).exists() or not cards <= archs:
+    new, archs, matches = _poly_hip_matches(tmp, src, cards)
+    if not matches:
         warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
              f"{', '.join(sorted(cards - archs)) or 'this source'}")
         shutil.rmtree(tmp, ignore_errors=True)
