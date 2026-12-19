@@ -97,13 +97,22 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 
 ### Windows AMD HIP incremental engine archive
 
-Keep publishing the full ZIP for each Windows AMD GPU family. When two full ZIPs for the same family differ
-only in `strata-poly.exe` and `BUILD.json`, make an optional delta for the target release:
+The Windows HIP release builder takes the last published full ZIPs in a separate directory:
 
-```sh
-python terminal/tools/make_poly_hip_delta.py previous.zip strata-poly-windows-x64-hip-rdna4-SOURCE.zip --out-dir dist
+```powershell
+python terminal/tools/make_poly_hip_release.py dist --delta-from previous-release
 ```
 
-The tool checks the contents of all reused files. Attach its `.delta.zip` beside the target full ZIP so GitHub
-publishes a SHA-256 for each. The installer needs the published digest and the exact previous engine files.
-A runtime change requires the full ZIP. Users opt in with `STRATA_POLY_HIP_DELTA=1`.
+For full ZIPs already built, add `--delta-only` to run this packaging step on any OS. The output directory must
+hold one target full ZIP per GPU family. Use `--families rdna4,rdna3` to work on a subset.
+
+The builder emits `.from-<source>.delta.zip` companions next to each full ZIP when the family and architectures
+match and every file except `strata-poly.exe` and `BUILD.json` is identical. It leaves the full ZIP available
+for new installs, older bases, runtime changes, or a failed delta. Attach the full ZIPs and the listed companions
+to the same GitHub release. Setup selects the companion for the installed source from GitHub's asset list and
+verifies its published size and SHA-256.
+
+For an offline rehearsal, serve the output directory over loopback HTTP (or point `STRATA_POLY_PREBUILT_URL` at
+the local directory). The builder's `release-assets.json` provides the same asset name, size, and checksum fields
+as GitHub. That file is for local rehearsal. GitHub releases use GitHub's own metadata. The builder does not upload
+or publish any files.

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -12,10 +14,51 @@ from .transfer import sha256_file
 PAYLOAD = ("BUILD.json", "strata-poly.exe")
 MANIFEST = "DELTA.json"
 MANIFEST_LIMIT = 1 << 20
+RELEASE_INDEX = "release-assets.json"
+FULL_ASSET = re.compile(r"strata-poly-windows-x64-hip-([a-z0-9]+)-([0-9a-f]{16})\.zip")
+SOURCE_ID = re.compile(r"[0-9a-f]{16}")
 
 
-def asset_name(full: str) -> str:
-    return full.removesuffix(".zip") + ".delta.zip"
+class IncompatibleDelta(ValueError):
+    """The full archive is needed for this upgrade."""
+
+
+def asset_name(full: str, previous_src: str) -> str:
+    if not SOURCE_ID.fullmatch(previous_src):
+        raise ValueError("invalid previous Windows HIP source ID")
+    return full.removesuffix(".zip") + f".from-{previous_src}.delta.zip"
+
+
+def package_deltas(previous: Path, target: Path) -> list[Path]:
+    """Produce a companion for each compatible previous archive of this target's family."""
+    match = FULL_ASSET.fullmatch(target.name)
+    if not match:
+        raise ValueError(f"not a Windows HIP family ZIP: {target.name}")
+    family, source = match.groups()
+    result = []
+    for old in sorted(previous.glob(f"strata-poly-windows-x64-hip-{family}-*.zip")):
+        old_match = FULL_ASSET.fullmatch(old.name)
+        if old_match is None or old_match[2] == source:
+            continue
+        output = target.with_name(asset_name(target.name, old_match[2]))
+        try:
+            make_delta(old, target, output)
+        except IncompatibleDelta as error:
+            output.unlink(missing_ok=True)
+            print(f"  {old.name}: {error}; keeping the full archive")
+        else:
+            result.append(output)
+    return result
+
+
+def write_release_index(out: Path, assets: list[Path]) -> None:
+    """Describe these files in the same asset format as the GitHub release API."""
+    rows = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:" + sha256_file(p)}
+            for p in sorted(assets)]
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        manifest = Path(folder) / RELEASE_INDEX
+        manifest.write_text(json.dumps({"assets": rows}, indent=2) + "\n", encoding="utf-8")
+        manifest.replace(out / RELEASE_INDEX)
 
 
 def _safe_member(name: str) -> bool:
@@ -54,16 +97,20 @@ def make_delta(previous: Path, target: Path, output: Path) -> None:
         for build in (before, after):
             if (build.get("source"), build.get("backend"), build.get("platform")) != ("release-hip", "hip", "windows-x64"):
                 raise ValueError("two full Windows HIP release archives are required")
+        for build, path in ((before, previous), (after, target)):
+            match = FULL_ASSET.fullmatch(path.name)
+            if match and match.groups() != (build.get("family"), build.get("src")):
+                raise ValueError(f"{path.name} does not match its BUILD.json")
         if (before["family"], before["archs"]) != (after["family"], after["archs"]):
-            raise ValueError("the archives target different GPU families or architectures")
+            raise IncompatibleDelta("the archives target different GPU families or architectures")
         full = _files(new)
         if not set(PAYLOAD) <= full or _files(old) != full or "strata_kq.dll" in full:
-            raise ValueError("the full archives have different file layouts")
+            raise IncompatibleDelta("the full archives have different file layouts")
         unchanged = {}
         for name in sorted(full.difference(PAYLOAD)):
             digest = _digest(new, name)
             if _digest(old, name) != digest:
-                raise ValueError(f"the full archive is needed because {name} changed")
+                raise IncompatibleDelta(f"{name} changed")
             unchanged[name] = digest
         if "rocm/bin/amdhip64_7.dll" not in unchanged:
             raise ValueError("the archived HIP runtime is missing")
@@ -71,11 +118,16 @@ def make_delta(previous: Path, target: Path, output: Path) -> None:
                                "unchanged": unchanged})
         if len(manifest.encode()) > MANIFEST_LIMIT:
             raise ValueError("the delta manifest is too large")
-        with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as delta:
-            delta.writestr(MANIFEST, manifest)
-            for name in PAYLOAD:
-                with new.open(name) as src, delta.open(name, "w") as dst:
-                    shutil.copyfileobj(src, dst)
+        with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+            staged = Path(folder) / output.name
+            with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as delta:
+                delta.writestr(MANIFEST, manifest)
+                for name in PAYLOAD:
+                    with new.open(name) as src, delta.open(name, "w") as dst:
+                        shutil.copyfileobj(src, dst)
+            if staged.stat().st_size >= target.stat().st_size:
+                raise IncompatibleDelta("the delta is no smaller than the full archive")
+            staged.replace(output)
 
 
 def stage(z: Path, installed: Path, staging: Path) -> None:
