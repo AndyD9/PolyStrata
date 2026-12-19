@@ -2964,6 +2964,14 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 #endif
     if (r_fused && gr_up_fused(w, r_fused, out_mixed, out_xq, n)) return;
+#if defined(STRATA_GPU_METAL)
+    if (r_xn && !out_xq && w.up.p && w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+        w.norm.p &&
+        q4_gr_up_mean_mpp_try((int) w.up.type, w.up.p, gr_lo_, r_xn, gr_inv_, fp(w.norm),
+                              out_mixed, n_embd_, hc_, hc_lr_, n, st_)) {
+        return;
+    }
+#endif
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     if (r_xn) {
@@ -4493,9 +4501,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 
 #if defined(STRATA_GPU_METAL)
     if (metal_strided) {
-        conv4_silu_strided(proj, x_stride, S.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-                           snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr, snap_stride_,
-                           snap_bits_, (int) snap_dtype_, d_snap_ovf_);
         const bool wo_takes_half =
             !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&
             mm_rows_active(d_inner_) &&
@@ -4505,6 +4510,21 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) &&
             !prompt_lent_ && !work_lent_;
         if (wo_takes_half) drop_held_x();
+        if (snap_bits_ == 0 && !recording_ && n >= 64 &&
+            gdn_conv4_step_sigmoid_strided_try(proj, x_stride, S.past, fp(B.conv), alpha, beta, ab_stride,
+                                               fp(B.dt), fp(B.a), S.s, z, z_stride, fp(B.o_norm), gated_,
+                                               wo_takes_half ? mqx_ : nullptr, s_dim_, v_heads_, k_heads_, n,
+                                               rms_eps_, st_)) {
+            if (wo_takes_half) {
+                lin_half(B.wo, gated_, ao_, n, mqx_);
+            } else {
+                lin(B.wo, gated_, ao_, n);
+            }
+            return;
+        }
+        conv4_silu_strided(proj, x_stride, S.past, fp(B.conv), qkv_, conv_dim_, n, st_,
+                           snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr, snap_stride_,
+                           snap_bits_, (int) snap_dtype_, d_snap_ovf_);
         gdn_step_sigmoid_strided(qkv_, alpha, beta, ab_stride, fp(B.dt), fp(B.a), S.s, z, z_stride, fp(B.o_norm),
                                  gated_, wo_takes_half ? mqx_ : nullptr, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
                                  snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_,

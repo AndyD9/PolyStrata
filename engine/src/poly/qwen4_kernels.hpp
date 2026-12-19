@@ -430,6 +430,14 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       void* stream,
                       const Q4GrMoeCombine* moe_combine = nullptr);
 
+/// Apple10 Metal 4 fused GR up-projection + sigmoid + hc-stream mean (prefill, rows >= 32, hc == 4, hc_lr == 256,
+/// n_embd % 64 == 0): eliminates the [rows, 4 * n_embd] FP32 gr_gate_ DRAM round-trip.
+/// Supports all quantized w_up formats (via layer_dq_cache FP16 dequant), F16 (type 1), and BF16 (type 30).
+/// Returns true if launched, false to fall back to separate lin(w.up) + q4_gr_gate_mean_r.
+bool q4_gr_up_mean_mpp_try(int w_type, const void* w_up, const float* gr_lo,
+                           const float* r, const float* gr_inv, const float* w_norm,
+                           float* out_mixed, int n_embd, int hc, int hc_lr, int rows, void* stream);
+
 /// Fused Router logits [rows, n_expert] (F32 or BF16 weights) + Shared-Expert scalar gate [rows] (F32 weights)
 /// in a single Metal dispatch (eliminating standalone q4_shexp_gate_mul).
 void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
@@ -442,6 +450,15 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                              float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// Fused Metal 4 MPP conv4+SiLU + Q/K L2-norm + FP16 pack + chunked WY GDN prefill scan (dim == 128, rows >= 64).
+/// Eliminates standalone conv4_silu_strided (and the FP32 qkv_ DRAM round-trip) when Metal 4 GDN MPP is active.
+/// Returns true if launched, false to fall back to separate conv4_silu_strided + gdn_step_sigmoid_strided.
+bool gdn_conv4_step_sigmoid_strided_try(
+    const float* proj, int x_stride, float* conv_state, const float* conv_w,
+    float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+    float* state, const float* z, int z_stride, const float* norm,
+    float* out, void* out_h, int dim, int heads, int keys, int rows, float eps, void* stream);
 #else
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
 /// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
