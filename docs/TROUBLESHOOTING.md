@@ -50,7 +50,7 @@ Stop the model, then run `strata components rollback`. An update keeps one previ
 In a Windows or Linux source checkout, run `python terminal/setup.py --rollback-engine` to swap the installed and
 previous engines. Run it again to go forward. If more than one rollback is available, name the engine folder, for
 example `python terminal/setup.py --rollback-engine engine-poly`. Use `--rollback-engine engine --cuda 12` for a
-CUDA 12 Strata install. See [source setup](SOURCE_INSTALL.md).
+CUDA 12 installation of the Strata project's engine. See [source setup](SOURCE_INSTALL.md).
 
 **Checking what is installed: `strata doctor`.**
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model
