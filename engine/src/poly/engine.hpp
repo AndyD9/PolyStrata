@@ -610,9 +610,13 @@ public:
     bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+    /// Pre-grow the bound sequence's attention caches once for a prompt reaching `end` rows before a multi-chunk
+    /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
+    void prepare_prompt_kv(int64_t end);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
-    /// buffer.  window() and step() do it too, if the caller has not.
-    void end_read();
+    /// buffer.  window() and step() do it too, if the caller has not.  Pass allow_refill=false on paths about to
+    /// yield or reset (e.g. BYIELD / error cleanup) so Metal skips reloading expert slabs from disk.
+    void end_read(bool allow_refill = true);
     /// Synchronize the compute stream across this card and any later layer-split stages.
     void sync_stream(const char* what = "sync");
     bool stage_fit() const {
@@ -645,6 +649,17 @@ public:
                                        size_t ram_avail, size_t ram_headroom) noexcept;
     static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
                                                     size_t min_cut, size_t budget_target) noexcept;
+    struct MetalCoverGrowthItem {
+        size_t old_capacity = 0;
+        size_t new_capacity = 0;
+    };
+    struct MetalCoverSequentialPlan {
+        size_t peak_bytes = 0;
+        size_t net_delta_bytes = 0;
+        size_t transient_freed_bytes = 0;
+    };
+    static MetalCoverSequentialPlan compute_metal_cover_sequential_peak(
+        const std::vector<MetalCoverGrowthItem>& items);
     static bool parse_metal_basinkv_qsa_prefill_env(const char* raw);
     static int compute_metal_agg_rr_cap(int base_rr_cap, int win_rows, int n_used,
                                         uint64_t total_ram_bytes, size_t avail_bytes,
@@ -2148,7 +2163,7 @@ protected:
     }
     void metal_register_slab_indirect();
     void metal_release_all_slabs();
-    size_t metal_compute_target_cache_bytes(bool for_runtime_mind);
+    size_t metal_compute_target_cache_bytes(bool for_runtime_mind, bool force_refill_cushion = false);
     size_t metal_shrink_cache(size_t target_bytes);
     int metal_grow_cache(size_t target_bytes, int max_slabs = 0,
                          const std::function<bool()>& should_yield = {});
