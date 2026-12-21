@@ -7,7 +7,7 @@
 4. **PolyStrata Phase-3 多序列 Batched DFlash2 + `gfx1151` 1–16 行 Q8 GEMV 优化（第 11 节）**：在 `strata-poly` 中完整落地 **多序列并发 DFlash2 草稿推理**（独立每槽位 FP16 KV Ring、Wave32 INT8 WMMA 批处理 GEMM、`hip_q6k_head_mul`、精确因果 `B_eff` 截断、HIP Graph 批缓存、`block-input` tap 与多草稿 PLE 缺陷修复），同时消除目标验证 `R = 9..16` 性能悬崖（`hip_q8_mmvq<1..16>` + `nb == 8` 专核）并内置 `STRATA_POLY_DF2_BATCH_CUT=0.45` 动态置信度截断；在 Strix Halo 上将思考关闭单流拉升至 **`137.5–143.4 tok/s`**（超越 Gufo 0.41 的 `134.6`），**2 并发提升至 `156.6–163.0 tok/s`（单流 `83.6–85.4 tok/s`，较 Phase-2 MTP `+20.6% ~ +25.5%`）**，思考开启 2 并发亦达 **`112.2–112.4 tok/s`** 反超 Phase-2 MTP。
 
 > **修改范围约束**：
-> - `PolyStrata` 仓库：所有改动严格限定在 `engine/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/serve/server.py` 与 `docs/`，对上游 Strata 核心代码保持 **0 字节 diff**（22 个修改文件 + 7 个新增文件，全部仅在 HIP 路径生效或严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关）。
+> - `PolyStrata` 仓库：所有改动严格限定在 `engine/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/serve/server.py` 与 `docs/`，对上游 PolyStrata 既有核心代码保持 **0 字节 diff**（22 个修改文件 + 7 个新增文件，全部仅在 HIP 路径生效或严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关）。
 > - `linger-benchmark` 仓库：BYOK 多槽位自动发现与并发透传修复仅涉及 `apps/computer/local-daemon/internal/localmodels/{byok_probe,library,pi_profile}.go`、`benchmark/runner/local_stack.py` 及对应 Go/Python 单元测试。
 
 ---
