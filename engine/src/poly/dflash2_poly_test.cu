@@ -1562,6 +1562,7 @@ bool run_synthetic_suite() {
                     for (float& x : slot_new[(size_t) s]) x = rng.uniform(-0.35f, 0.35f);
                     cudaMemcpy(d_stmp, slot_pre[(size_t) s].data(),
                                slot_pre[(size_t) s].size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaDeviceSynchronize();
                     if (!df_bat.context_slot(s, d_stmp, pre_lens[s], 0, berr) ||
                         !df_ser.context_slot(s, d_stmp, pre_lens[s], 0, berr)) {
                         std::fprintf(stderr, "FAIL batch_slots context_slot %d: %s\n", s, berr.c_str());
@@ -1583,6 +1584,7 @@ bool run_synthetic_suite() {
                     if (new_lens[s] > 0) {
                         cudaMemcpy(df_ser.landing(), slot_new[(size_t) s].data(),
                                    (size_t) new_lens[s] * TAP_N * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaDeviceSynchronize();
                         tp = df_ser.landing();
                     }
                     if (!df_ser.draft(tp, new_lens[s], pre_lens[s], anchors[s], ser_tok[s], ser_prob[s], berr)) {
@@ -1622,6 +1624,7 @@ bool run_synthetic_suite() {
                         off_rows += new_lens[s];
                     }
                 }
+                cudaDeviceSynchronize();
                 if (!df_bat.draft_slots(items, 4, nd_bat, berr)) {
                     std::fprintf(stderr, "FAIL batch_slots draft_slots: %s\n", berr.c_str());
                     cudaFree(d_stmp);

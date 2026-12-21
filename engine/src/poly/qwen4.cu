@@ -355,11 +355,13 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
 
     float ss = 0.0f;
+#if defined(__HIPCC__)
     // Specialized n_embd == 2048 register fast path (2 scalar float4s -> zero local/LDS array spill, 32 B LDS!)
-    // Handles BOTH !QUANT (with optional inline i8m_quantize4 / XN_F16) AND QUANT (inline 8-lane sub-warp Q8_1!).
-    if (n_embd == 2048 && !rs && xn_row != nullptr &&
+    // Handles BOTH !QUANT (with optional inline i8m_quantize4 / XN_F16) AND QUANT (inline 8-lane sub-warp Q8_1!),
+    // as well as optional rs != nullptr (keeping 0-ULP bitwise parity between q4_gr_norm_quant and q4_gr_norm_rs_quant).
+    if (n_embd == 2048 && (xn_row != nullptr || rs != nullptr) &&
         ((reinterpret_cast<uintptr_t>(r_row) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(xn_row) & 15u) == 0u) &&
+        (xn_row == nullptr || ((reinterpret_cast<uintptr_t>(xn_row) & 15u) == 0u)) &&
         ((reinterpret_cast<uintptr_t>(wn) & 15u) == 0u) &&
         (!WRITE_PREV || ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u))) {
         float4* r4 = reinterpret_cast<float4*>(r_row);
@@ -375,15 +377,12 @@ q4_gr_norm_kernel(float* r, const float* block_out,
             v0.z = fmaf(b0.z, gw, v0.z); v0.w = fmaf(b0.w, gw, v0.w);
             v1.x = fmaf(b1.x, gw, v1.x); v1.y = fmaf(b1.y, gw, v1.y);
             v1.z = fmaf(b1.z, gw, v1.z); v1.w = fmaf(b1.w, gw, v1.w);
-#if defined(__HIPCC__)
             if (!QUANT && (i8m_xq || XN_F16)) {
                 typedef float q4_nt_f4 __attribute__((ext_vector_type(4)));
                 q4_nt_f4* rnt = reinterpret_cast<q4_nt_f4*>(r4);
                 __builtin_nontemporal_store(q4_nt_f4{v0.x, v0.y, v0.z, v0.w}, rnt + tid);
                 __builtin_nontemporal_store(q4_nt_f4{v1.x, v1.y, v1.z, v1.w}, rnt + tid + 256);
-            } else
-#endif
-            {
+            } else {
                 r4[tid] = v0;
                 r4[tid + 256] = v1;
             }
@@ -394,6 +393,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         ss = fmaf(v1.z, v1.z, ss); ss = fmaf(v1.w, v1.w, ss);
         const float total_ss = block_sum_256(ss, part);
         const float inv = rsqrtf(total_ss / 2048.0f + eps);
+        if (rs && tid == 0) rs[b] = inv;
         const float4 w0 = __ldg(wn4 + tid);
         const float4 w1 = __ldg(wn4 + tid + 256);
         const float4 x0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
@@ -416,17 +416,16 @@ q4_gr_norm_kernel(float* r, const float* block_out,
             xh4[tid + 256] = pack4(x1);
             return;
         }
-#if defined(__HIPCC__)
-        if (!QUANT && i8m_xq) {
-            typedef float q4_nt_f4 __attribute__((ext_vector_type(4)));
-            q4_nt_f4* xnt = reinterpret_cast<q4_nt_f4*>(xn4);
-            __builtin_nontemporal_store(q4_nt_f4{x0.x, x0.y, x0.z, x0.w}, xnt + tid);
-            __builtin_nontemporal_store(q4_nt_f4{x1.x, x1.y, x1.z, x1.w}, xnt + tid + 256);
-        } else
-#endif
-        {
-            xn4[tid] = x0;
-            xn4[tid + 256] = x1;
+        if (xn4 != nullptr) {
+            if (!QUANT && i8m_xq) {
+                typedef float q4_nt_f4 __attribute__((ext_vector_type(4)));
+                q4_nt_f4* xnt = reinterpret_cast<q4_nt_f4*>(xn4);
+                __builtin_nontemporal_store(q4_nt_f4{x0.x, x0.y, x0.z, x0.w}, xnt + tid);
+                __builtin_nontemporal_store(q4_nt_f4{x1.x, x1.y, x1.z, x1.w}, xnt + tid + 256);
+            } else {
+                xn4[tid] = x0;
+                xn4[tid + 256] = x1;
+            }
         }
         if constexpr (QUANT) {
             // 8-lane sub-warp Q8_1 quantization directly from float4 registers (0-ULP identical to q8_put, 4x coalesced!).
@@ -492,6 +491,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         }
         return;
     }
+#endif
     (void) i8m_xq;
     (void) rows;
     if (n_embd <= 2048) {
