@@ -1,0 +1,268 @@
+{
+ "base": [
+  {
+   "read": 398.5,
+   "write": 48.37,
+   "vram_pct": 71.8,
+   "cpu_ms": 0.5,
+   "router_ms": 1.0,
+   "acc": "90/121",
+   "gen": 200,
+   "experts": 3486,
+   "out": "3501c3e8",
+   "wall": 18.9
+  },
+  {
+   "read": 401.5,
+   "write": 46.29,
+   "vram_pct": 69.8,
+   "cpu_ms": 0.5,
+   "router_ms": 1.1,
+   "acc": "97/142",
+   "gen": 200,
+   "experts": 3490,
+   "out": "f9d2e6d7",
+   "wall": 18.9
+  },
+  {
+   "read": 392.7,
+   "write": 45.24,
+   "vram_pct": 69.6,
+   "cpu_ms": 0.6,
+   "router_ms": 1.1,
+   "acc": "101/143",
+   "gen": 200,
+   "experts": 3497,
+   "out": "c5a4895a",
+   "wall": 19.2
+  }
+ ],
+ "base-again": [
+  {
+   "read": 398.8,
+   "write": 49.14,
+   "vram_pct": 71.9,
+   "cpu_ms": 0.5,
+   "router_ms": 1.0,
+   "acc": "91/124",
+   "gen": 200,
+   "experts": 3486,
+   "out": "3501c3e8",
+   "wall": 18.7
+  },
+  {
+   "read": 401.6,
+   "write": 49.13,
+   "vram_pct": 71.8,
+   "cpu_ms": 0.5,
+   "router_ms": 1.0,
+   "acc": "93/133",
+   "gen": 200,
+   "experts": 3491,
+   "out": "61abf42c",
+   "wall": 18.7
+  },
+  {
+   "read": 388.0,
+   "write": 48.58,
+   "vram_pct": 73.8,
+   "cpu_ms": 0.5,
+   "router_ms": 1.0,
+   "acc": "91/134",
+   "gen": 200,
+   "experts": 3498,
+   "out": "f9346ae1",
+   "wall": 19.3
+  }
+ ],
+ "no-draft": [
+  {
+   "read": 409.2,
+   "write": 35.33,
+   "vram_pct": 72.2,
+   "cpu_ms": 0.5,
+   "router_ms": 1.6,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3699,
+   "out": "42b04650",
+   "wall": 20.4
+  },
+  {
+   "read": 410.3,
+   "write": 42.46,
+   "vram_pct": 72.2,
+   "cpu_ms": 0.5,
+   "router_ms": 1.4,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3703,
+   "out": "f866cdb9",
+   "wall": 19.4
+  },
+  {
+   "read": 399.8,
+   "write": 33.46,
+   "vram_pct": 70.7,
+   "cpu_ms": 0.6,
+   "router_ms": 1.8,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3513,
+   "out": "f29c46b4",
+   "wall": 20.7
+  }
+ ],
+ "no-graphs": [
+  {
+   "read": 399.5,
+   "write": 41.9,
+   "vram_pct": 70.0,
+   "cpu_ms": 0.6,
+   "router_ms": 1.2,
+   "acc": "82/132",
+   "gen": 200,
+   "experts": 3551,
+   "out": "f29c46b4",
+   "wall": 19.5
+  },
+  {
+   "read": 401.9,
+   "write": 45.04,
+   "vram_pct": 69.8,
+   "cpu_ms": 0.5,
+   "router_ms": 1.1,
+   "acc": "80/112",
+   "gen": 200,
+   "experts": 3554,
+   "out": "5975629d",
+   "wall": 19.3
+  },
+  {
+   "read": 392.2,
+   "write": 45.27,
+   "vram_pct": 70.6,
+   "cpu_ms": 0.5,
+   "router_ms": 1.1,
+   "acc": "94/147",
+   "gen": 200,
+   "experts": 3314,
+   "out": "077f4f6c",
+   "wall": 18.9
+  }
+ ],
+ "cpu-experts-only": [
+  {
+   "read": 75.3,
+   "write": 34.22,
+   "vram_pct": 0.0,
+   "cpu_ms": 11.7,
+   "router_ms": 2.4,
+   "acc": "96/127",
+   "gen": 200,
+   "experts": 0,
+   "out": "6d7a003f",
+   "wall": 37.0
+  },
+  {
+   "read": 83.0,
+   "write": 33.32,
+   "vram_pct": 0.0,
+   "cpu_ms": 10.6,
+   "router_ms": 2.5,
+   "acc": "86/119",
+   "gen": 200,
+   "experts": 0,
+   "out": "fc2391e6",
+   "wall": 34.7
+  },
+  {
+   "read": 82.8,
+   "write": 33.94,
+   "vram_pct": 0.0,
+   "cpu_ms": 10.6,
+   "router_ms": 2.5,
+   "acc": "92/119",
+   "gen": 200,
+   "experts": 0,
+   "out": "13c714f0",
+   "wall": 34.7
+  }
+ ],
+ "threads-8": [
+  {
+   "read": 405.8,
+   "write": 48.85,
+   "vram_pct": 69.9,
+   "cpu_ms": 0.6,
+   "router_ms": 0.9,
+   "acc": "92/134",
+   "gen": 200,
+   "experts": 3491,
+   "out": "e118ac29",
+   "wall": 18.6
+  },
+  {
+   "read": 406.7,
+   "write": 49.62,
+   "vram_pct": 70.1,
+   "cpu_ms": 0.6,
+   "router_ms": 0.9,
+   "acc": "92/137",
+   "gen": 200,
+   "experts": 3491,
+   "out": "b3a92e9f",
+   "wall": 18.5
+  },
+  {
+   "read": 401.3,
+   "write": 49.02,
+   "vram_pct": 70.6,
+   "cpu_ms": 0.6,
+   "router_ms": 0.9,
+   "acc": "91/132",
+   "gen": 200,
+   "experts": 3335,
+   "out": "87207b72",
+   "wall": 18.4
+  }
+ ],
+ "threads-15": [
+  {
+   "read": 362.5,
+   "write": 20.03,
+   "vram_pct": 72.5,
+   "cpu_ms": 1.6,
+   "router_ms": 2.2,
+   "acc": "94/151",
+   "gen": 200,
+   "experts": 3491,
+   "out": "66a5635b",
+   "wall": 25.1
+  },
+  {
+   "read": 367.0,
+   "write": 17.57,
+   "vram_pct": 73.6,
+   "cpu_ms": 1.9,
+   "router_ms": 2.4,
+   "acc": "90/131",
+   "gen": 200,
+   "experts": 3491,
+   "out": "a9ad4621",
+   "wall": 26.7
+  },
+  {
+   "read": 364.7,
+   "write": 20.58,
+   "vram_pct": 70.4,
+   "cpu_ms": 1.3,
+   "router_ms": 2.4,
+   "acc": "96/117",
+   "gen": 200,
+   "experts": 3342,
+   "out": "1deb075d",
+   "wall": 24.7
+  }
+ ]
+}

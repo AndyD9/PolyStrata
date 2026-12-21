@@ -1,0 +1,38 @@
+{
+ "base": {
+  "needles_exit": 0,
+  "tasks": [
+   true,
+   true,
+   false,
+   true
+  ],
+  "recall": true,
+  "long_tokens": 1500,
+  "long_finish": "length",
+  "alive": true,
+  "write_med": 41.0,
+  "write_n": 6,
+  "read_med": 625.2,
+  "read_n": 10,
+  "log_problems": []
+ },
+ "bell+multi": {
+  "needles_exit": 0,
+  "tasks": [
+   true,
+   true,
+   false,
+   true
+  ],
+  "recall": true,
+  "long_tokens": 1500,
+  "long_finish": "length",
+  "alive": true,
+  "write_med": 58.6,
+  "write_n": 6,
+  "read_med": 629.7,
+  "read_n": 10,
+  "log_problems": []
+ }
+}

@@ -328,6 +328,27 @@ a 6,000-token prompt.
   are int8 a 32 values, as on every other card with the kernel. `STRATA_PF_I8MMA=0` or
   `STRATA_AMD_COMMUNITY_TUNING=0` keeps the halves.
 
+## RX 6700 XT / 6750 XT (gfx1031) under Windows: the doorbell is on
+
+This is a change of this fork; upstream keeps the doorbell opt-in on every AMD card.
+
+Without the doorbell the host waits for the card once a layer, 40 times a token, to read the router's choice. With it
+the card routes, and rings the host only for the experts that are not in VRAM. On a gfx1031 card under Windows the
+engine now turns it on by itself (`STRATA_QWEN4_BELL` and `STRATA_POLY_BELL_MULTI`).
+
+Measured on an RX 6750 XT 12 GB (Windows 11, ROCm 10.2.0a20260930, Ryzen 7 5800X, 32 GB) with the Uncensored v6
+IQ3_S-GSQ file, a 32K context and a third of the routed experts in VRAM:
+
+- An answer is written at 59.7 tokens/s where it was at 42.5 (four `--tokens` runs each, 200 tokens), and at 58.6
+  against 41.0 through the server (the median of 6 answers of 100 tokens or more).
+- A prompt is read as before (392 against 391 tokens/s).
+- 9 of 9 needles up to 25,800 tokens were found either way.
+
+The answers are not the same bit for bit: they differ by as much as two runs that hold a few experts more or less in
+VRAM. `STRATA_QWEN4_BELL=0` with `STRATA_POLY_BELL_MULTI=0` gives the path as it was. gfx1030, gfx1032 and Linux were
+not measured and keep upstream's default; the same two variables set to 1 turn the doorbell on there. The data and
+the limits: [2026-12-21-rx6750xt-qwen4-doorbell](../bench-results/2026-12-21-rx6750xt-qwen4-doorbell/README.md).
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a

@@ -1318,6 +1318,9 @@ protected:
     const float* moe_left_scale_ = nullptr;
     /// Opt-in single whole-model graph for full-VRAM decode/window (STRATA_POLY_FULL_GRAPH=1, default OFF on Metal/HIP/SYCL).
     static bool full_graph_enabled() noexcept;
+    /// HIP: the GPU doorbell (STRATA_QWEN4_BELL, STRATA_POLY_BELL_MULTI) is on by default on this card.  True for a
+    /// gfx1031 card (RX 6700 XT / 6750 XT) under Windows, where it is measured faster; false everywhere else.
+    static bool hip_bell_default() noexcept;
     /// Opt-in prefill speedup & Windows pinned-mirror fast path (STRATA_POLY_PREFILL_FAST=1, default OFF).
     static bool prefill_fast_enabled() noexcept;
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).

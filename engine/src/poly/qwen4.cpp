@@ -729,7 +729,7 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         bells_on_ = !(v && v[0] == '0');
 #else
-        bells_on_ = v && v[0] == '1';
+        bells_on_ = (v && *v) ? v[0] == '1' : hip_bell_default();
 #endif
     }
 #else

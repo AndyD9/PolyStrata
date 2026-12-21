@@ -69,6 +69,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "strata/kernels/iq_kernels.hpp"
 #endif
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
@@ -9056,7 +9057,9 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         bell_multi_ = !(v && v[0] == '0');
 #else
-        bell_multi_ = v && v[0] == '1';
+        // unset: on with an architecture whose doorbell is on by default on this card (Qwen4 on gfx1031 under
+        // Windows: hip_bell_default(), bell_optin() says the architecture's own switch is on); else off, as before
+        bell_multi_ = (v && *v) ? v[0] == '1' : (hip_bell_default() && bell_optin());
 #endif
     }
     // STRATA_POLY_BELL_RETAIN: keep device-planned GPU doorbell after elastic-KV eviction on initially all-cached
@@ -23044,6 +23047,29 @@ bool Engine::full_graph_enabled() noexcept {
 #endif
     }();
     return on;
+}
+
+// The doorbell's default on HIP.  Upstream keeps it opt-in on every AMD card, for want of a measurement.  Measured on
+// an RX 6750 XT 12 GB (gfx1031, Windows 11, ROCm 10.2.0a20260930, Ryzen 7 5800X, 32 GB; Qwen4-35B-A3B IQ3_S, 32K
+// context, a third of the routed experts in VRAM): an answer is written at 58.6 tokens/s through the server where it
+// was at 41.0 (median of 6 answers of 100 tokens or more), and at 59.7 against 42.5 in a --tokens run (4 runs each);
+// prompts read as before.  The host no longer waits for the router once a layer, which costs most under Windows.
+// Not measured: gfx1030, gfx1032, Linux, and the other architectures.  They keep upstream's default;
+// STRATA_QWEN4_BELL=1 with STRATA_POLY_BELL_MULTI=1 turns it on there, and =0 turns it off here.
+// docs/bench-results/2026-12-21-rx6750xt-qwen4-doorbell.
+bool Engine::hip_bell_default() noexcept {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // asked of the calling thread's current card each time: load() runs on the engine's own card
+    int dev = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1031");
+#else
+    return false;
+#endif
 }
 
 bool Engine::prefill_fast_enabled() noexcept {

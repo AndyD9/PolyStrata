@@ -1,0 +1,344 @@
+{
+ "base": [
+  {
+   "read": 392.9,
+   "write": 40.95,
+   "vram_pct": 72.4,
+   "cpu_ms": 0.6,
+   "router_ms": 1.3,
+   "acc": "93/151",
+   "gen": 200,
+   "experts": 3382,
+   "out": "6525cab7",
+   "wall": 19.6
+  },
+  {
+   "read": 396.7,
+   "write": 43.89,
+   "vram_pct": 71.9,
+   "cpu_ms": 0.5,
+   "router_ms": 1.2,
+   "acc": "94/137",
+   "gen": 200,
+   "experts": 3395,
+   "out": "8dc8e4e0",
+   "wall": 19.0
+  },
+  {
+   "read": 396.8,
+   "write": 48.28,
+   "vram_pct": 68.7,
+   "cpu_ms": 0.5,
+   "router_ms": 1.0,
+   "acc": "102/156",
+   "gen": 200,
+   "experts": 3395,
+   "out": "0f93e635",
+   "wall": 18.6
+  }
+ ],
+ "bell": [
+  {
+   "read": 387.5,
+   "write": 51.99,
+   "vram_pct": 72.9,
+   "cpu_ms": 0.5,
+   "router_ms": 0.4,
+   "acc": "37/76",
+   "gen": 200,
+   "experts": 3386,
+   "out": "905e448e",
+   "wall": 18.5
+  },
+  {
+   "read": 396.6,
+   "write": 50.76,
+   "vram_pct": 72.3,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "44/69",
+   "gen": 200,
+   "experts": 3390,
+   "out": "fc976750",
+   "wall": 18.4
+  },
+  {
+   "read": 399.9,
+   "write": 50.75,
+   "vram_pct": 72.7,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "50/88",
+   "gen": 200,
+   "experts": 3395,
+   "out": "d033483a",
+   "wall": 18.5
+  }
+ ],
+ "bell+multi": [
+  {
+   "read": 398.6,
+   "write": 65.79,
+   "vram_pct": 72.2,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "88/129",
+   "gen": 200,
+   "experts": 3387,
+   "out": "e959dd60",
+   "wall": 17.5
+  },
+  {
+   "read": 396.4,
+   "write": 65.69,
+   "vram_pct": 72.1,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "88/128",
+   "gen": 200,
+   "experts": 3394,
+   "out": "69ee88d0",
+   "wall": 17.5
+  },
+  {
+   "read": 396.6,
+   "write": 61.97,
+   "vram_pct": 68.9,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "96/157",
+   "gen": 200,
+   "experts": 3390,
+   "out": "45b430bf",
+   "wall": 17.7
+  }
+ ],
+ "bell+fullgraph": [
+  {
+   "read": 394.0,
+   "write": 51.07,
+   "vram_pct": 72.6,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "49/98",
+   "gen": 200,
+   "experts": 3394,
+   "out": "a441fa7c",
+   "wall": 18.4
+  },
+  {
+   "read": 398.4,
+   "write": 53.3,
+   "vram_pct": 72.2,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "61/90",
+   "gen": 200,
+   "experts": 3395,
+   "out": "671e9e18",
+   "wall": 18.3
+  },
+  {
+   "read": 396.2,
+   "write": 52.55,
+   "vram_pct": 72.4,
+   "cpu_ms": 0.5,
+   "router_ms": 0.4,
+   "acc": "43/77",
+   "gen": 200,
+   "experts": 3395,
+   "out": "034984b4",
+   "wall": 18.3
+  }
+ ],
+ "bell+multi+fullgraph": [
+  {
+   "read": 398.6,
+   "write": 65.02,
+   "vram_pct": 71.5,
+   "cpu_ms": 0.5,
+   "router_ms": 0.1,
+   "acc": "95/141",
+   "gen": 200,
+   "experts": 3394,
+   "out": "eef09790",
+   "wall": 17.7
+  },
+  {
+   "read": 397.3,
+   "write": 65.45,
+   "vram_pct": 71.8,
+   "cpu_ms": 0.5,
+   "router_ms": 0.1,
+   "acc": "96/143",
+   "gen": 200,
+   "experts": 3394,
+   "out": "671e9e18",
+   "wall": 17.5
+  },
+  {
+   "read": 395.2,
+   "write": 64.2,
+   "vram_pct": 72.5,
+   "cpu_ms": 0.5,
+   "router_ms": 0.1,
+   "acc": "96/153",
+   "gen": 200,
+   "experts": 3394,
+   "out": "6001887d",
+   "wall": 17.6
+  }
+ ],
+ "bell+multi+tree": [
+  {
+   "read": 394.7,
+   "write": 64.15,
+   "vram_pct": 72.0,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "89/138",
+   "gen": 200,
+   "experts": 3394,
+   "out": "35b476d5",
+   "wall": 17.6
+  },
+  {
+   "read": 398.4,
+   "write": 64.26,
+   "vram_pct": 71.9,
+   "cpu_ms": 0.5,
+   "router_ms": 0.1,
+   "acc": "94/146",
+   "gen": 200,
+   "experts": 3394,
+   "out": "e3a1a355",
+   "wall": 17.7
+  },
+  {
+   "read": 387.9,
+   "write": 56.5,
+   "vram_pct": 72.5,
+   "cpu_ms": 0.6,
+   "router_ms": 0.0,
+   "acc": "88/133",
+   "gen": 200,
+   "experts": 3394,
+   "out": "643cc131",
+   "wall": 18.1
+  }
+ ],
+ "bell+trim": [
+  {
+   "read": 398.1,
+   "write": 49.01,
+   "vram_pct": 72.8,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "38/84",
+   "gen": 200,
+   "experts": 3395,
+   "out": "2c9433fa",
+   "wall": 18.8
+  },
+  {
+   "read": 395.1,
+   "write": 54.76,
+   "vram_pct": 72.5,
+   "cpu_ms": 0.5,
+   "router_ms": 0.5,
+   "acc": "57/77",
+   "gen": 200,
+   "experts": 3395,
+   "out": "e3ef094a",
+   "wall": 18.1
+  },
+  {
+   "read": 395.7,
+   "write": 53.63,
+   "vram_pct": 73.3,
+   "cpu_ms": 0.5,
+   "router_ms": 0.4,
+   "acc": "46/72",
+   "gen": 200,
+   "experts": 3395,
+   "out": "984d92d1",
+   "wall": 18.3
+  }
+ ],
+ "nodraft-base": [
+  {
+   "read": 401.3,
+   "write": 33.51,
+   "vram_pct": 71.6,
+   "cpu_ms": 0.6,
+   "router_ms": 1.8,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3602,
+   "out": "09c683c4",
+   "wall": 20.7
+  },
+  {
+   "read": 408.8,
+   "write": 42.33,
+   "vram_pct": 76.4,
+   "cpu_ms": 0.4,
+   "router_ms": 1.4,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3607,
+   "out": "10c01d60",
+   "wall": 19.3
+  },
+  {
+   "read": 409.0,
+   "write": 43.29,
+   "vram_pct": 76.4,
+   "cpu_ms": 0.4,
+   "router_ms": 1.4,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3607,
+   "out": "10c01d60",
+   "wall": 19.2
+  }
+ ],
+ "nodraft-bell": [
+  {
+   "read": 406.4,
+   "write": 60.23,
+   "vram_pct": 71.0,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3607,
+   "out": "f4ed9f2c",
+   "wall": 18.0
+  },
+  {
+   "read": 406.5,
+   "write": 60.46,
+   "vram_pct": 71.0,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3602,
+   "out": "ec7e67f4",
+   "wall": 17.9
+  },
+  {
+   "read": 405.4,
+   "write": 60.08,
+   "vram_pct": 71.0,
+   "cpu_ms": 0.5,
+   "router_ms": 0.0,
+   "acc": "0/0",
+   "gen": 200,
+   "experts": 3607,
+   "out": "f4ed9f2c",
+   "wall": 17.9
+  }
+ ]
+}
