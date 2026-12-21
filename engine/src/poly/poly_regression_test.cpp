@@ -5966,6 +5966,254 @@ int main() {
         }
     }
 
+    // 22. Qwen4 unsplit GDN state_: save_state()/load_state(), read() 2048-token checkpoint (save_run/save_slots),
+    //     upstream wire-compatible state_format_tag(), and STRATA_POLY_GDN_RO_VERIFY=1/0 speculative parity across 3 GDN layers.
+    {
+        constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 256, kFfSh = 256;
+        constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+        constexpr uint32_t kSDim = 128, kKHeads = 1, kVHeads = 2, kDInner = 256, kConv = 4;
+        constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+        constexpr uint32_t kIdxHeads = 2, kIdxDim = 128, kIdxTopK = 8;
+        constexpr uint32_t kPleNgram = 3, kPlePerGram = 2, kPleConvK = 4, kPleHeadDim = 64, kPleRows = 64;
+
+        const fs::path q4_gdn_ckpt_path = tmp.path / "qwen4_gdn_state_ckpt.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 1u, 1u, 0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u, 0u, 4u, 0u});
+            m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+            m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+            m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+            m.add_u32_arr("qwen4exp.ple.layers", {3u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 9500;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 3) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.2f);
+                    m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                    m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                    m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                    m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+                }
+                if (il < 3) {
+                    m.add_q8_0_tensor(p + "attn_qkv_gate.weight", {kEmbd, kConvDim + kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta_alpha.weight", {kEmbd, 2 * kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.15f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.4f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.02f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.write(q4_gdn_ckpt_path);
+        }
+
+        constexpr int kCkpt = 2048;
+        constexpr int kSuffix = 64;
+        constexpr int kPrompt = kCkpt + kSuffix;
+        std::vector<int32_t> prompt((size_t) kPrompt);
+        for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = (i * 17 + 5) % (int) kVocab;
+
+        auto run_case = [&](const char* ro_val, const char* label, std::vector<float>& out_end_logits) {
+            bool ok = false;
+            try {
+                ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", ro_val);
+                Options o;
+                o.model = q4_gdn_ckpt_path.string();
+                o.max_context = 2560;
+                o.prompt_batch = 512;
+                o.graphs = true;
+                o.kv_grow = false;
+                o.kv_format = KvFmt::kQ8_0;
+                auto eng = Engine::open(o);
+                const bool tag_ok = eng->state_bytes() > 0;
+
+                std::vector<uint8_t> ckpt_state(eng->state_bytes(), 0);
+                std::vector<uint8_t> ckpt_rows((size_t) kCkpt * eng->row_bytes(), 0);
+                Engine::Mark mark{kCkpt, ckpt_state.data()};
+                const bool read_ok = eng->read(prompt.data(), kPrompt - 1, &mark, 1);
+                eng->end_read();
+                eng->save_rows(0, kCkpt, ckpt_rows.data());
+                eng->eval(&prompt[(size_t) (kPrompt - 1)], 1, true);
+
+                std::vector<int32_t> ref_toks;
+                int32_t cur = most_likely(eng->logits(), eng->n_vocab());
+                ref_toks.push_back(cur);
+                std::vector<float> ref_mid_logits;
+                for (int s = 0; s < 4; ++s) {
+                    const int32_t w[3] = {cur, (cur + 7) % (int) kVocab, (cur + 13) % (int) kVocab};
+                    eng->window(w, 3);
+                    const int32_t next0 = most_likely(eng->logits_of(0), eng->n_vocab());
+                    const int keep_n = (s % 2 == 0) ? 1 : 2;
+                    const float* kept_lg = eng->logits_of(keep_n - 1);
+                    const int32_t next_tok = (keep_n == 2) ? most_likely(kept_lg, eng->n_vocab()) : next0;
+                    if (s == 3) ref_mid_logits.assign(kept_lg, kept_lg + eng->n_vocab());
+                    eng->keep(keep_n);
+                    cur = next_tok;
+                    ref_toks.push_back(cur);
+                }
+
+                const int64_t mid_pos = eng->pos();
+                std::vector<uint8_t> mid_state(eng->state_bytes(), 0);
+                std::vector<uint8_t> mid_rows((size_t) mid_pos * eng->row_bytes(), 0);
+                eng->save_state(mid_state.data());
+                eng->save_rows(0, mid_pos, mid_rows.data());
+
+                std::vector<int32_t> post_mid_toks;
+                int32_t post_cur = cur;
+                for (int s = 0; s < 4; ++s) {
+                    eng->eval(&post_cur, 1, true);
+                    post_cur = most_likely(eng->logits(), eng->n_vocab());
+                    post_mid_toks.push_back(post_cur);
+                }
+                const std::vector<float> ref_post_mid_logits(eng->logits(), eng->logits() + eng->n_vocab());
+                out_end_logits = ref_post_mid_logits;
+
+                // Recovery A: restore from 2048-token read() checkpoint (save_run/save_slots), replay suffix + 4 steps
+                eng->reset();
+                eng->load_rows(ckpt_rows.data(), 0, kCkpt, 0, kCkpt);
+                eng->load_state(ckpt_state.data(), kCkpt);
+                const bool suffix_ok = eng->read(prompt.data() + kCkpt, kSuffix - 1);
+                eng->end_read();
+                eng->eval(&prompt[(size_t) (kPrompt - 1)], 1, true);
+                std::vector<int32_t> ckpt_toks;
+                int32_t c_cur = most_likely(eng->logits(), eng->n_vocab());
+                ckpt_toks.push_back(c_cur);
+                std::vector<float> ckpt_mid_logits;
+                for (int s = 0; s < 4; ++s) {
+                    const int32_t w[3] = {c_cur, (c_cur + 7) % (int) kVocab, (c_cur + 13) % (int) kVocab};
+                    eng->window(w, 3);
+                    const int32_t next0 = most_likely(eng->logits_of(0), eng->n_vocab());
+                    const int keep_n = (s % 2 == 0) ? 1 : 2;
+                    const float* kept_lg = eng->logits_of(keep_n - 1);
+                    const int32_t next_tok = (keep_n == 2) ? most_likely(kept_lg, eng->n_vocab()) : next0;
+                    if (s == 3) ckpt_mid_logits.assign(kept_lg, kept_lg + eng->n_vocab());
+                    eng->keep(keep_n);
+                    c_cur = next_tok;
+                    ckpt_toks.push_back(c_cur);
+                }
+                double ckpt_md = 0.0;
+                for (int v = 0; v < eng->n_vocab(); ++v)
+                    ckpt_md = std::max(ckpt_md, std::fabs((double) ckpt_mid_logits[(size_t) v] - (double) ref_mid_logits[(size_t) v]));
+
+                // Recovery B: restore from post-speculative save_state(), replay 4 eval steps -> exact match
+                eng->reset();
+                eng->load_rows(mid_rows.data(), 0, mid_pos, 0, mid_pos);
+                eng->load_state(mid_state.data(), mid_pos);
+                std::vector<int32_t> mid_toks;
+                int32_t m_cur = cur;
+                for (int s = 0; s < 4; ++s) {
+                    eng->eval(&m_cur, 1, true);
+                    m_cur = most_likely(eng->logits(), eng->n_vocab());
+                    mid_toks.push_back(m_cur);
+                }
+                double mid_md = 0.0;
+                for (int v = 0; v < eng->n_vocab(); ++v)
+                    mid_md = std::max(mid_md, std::fabs((double) eng->logits()[v] - (double) ref_post_mid_logits[(size_t) v]));
+
+                ok = tag_ok && read_ok && suffix_ok && ckpt_toks == ref_toks && mid_toks == post_mid_toks &&
+                     std::isfinite(ckpt_md) && ckpt_md < 1e-3 && std::isfinite(mid_md) && mid_md < 1e-4 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) failed: tag=%d read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
+                                 label, tag_ok ? 1 : 0, read_ok ? 1 : 0, suffix_ok ? 1 : 0,
+                                 ckpt_toks == ref_toks ? 1 : 0, mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) threw: %s\n", label, e.what());
+            }
+            expect(ok, label);
+        };
+
+        std::vector<float> logits_ro_on, logits_ro_off;
+        run_case("1", "Qwen4 unsplit GDN state_: 2048-tok read() checkpoint + save/load_state parity (RO_VERIFY=1)", logits_ro_on);
+        run_case("0", "Qwen4 unsplit GDN state_: 2048-tok read() checkpoint + save/load_state parity (RO_VERIFY=0)", logits_ro_off);
+        double cross_md = 0.0;
+        bool cross_ok = !logits_ro_on.empty() && logits_ro_on.size() == logits_ro_off.size();
+        if (cross_ok) {
+            for (size_t v = 0; v < logits_ro_on.size(); ++v)
+                cross_md = std::max(cross_md, std::fabs((double) logits_ro_on[v] - (double) logits_ro_off[v]));
+            cross_ok = std::isfinite(cross_md) && cross_md < 1e-3;
+        }
+        if (!cross_ok) std::fprintf(stderr, "  Qwen4 RO_VERIFY=1 vs 0 cross parity failed: md=%g\n", cross_md);
+        expect(cross_ok, "Qwen4 unsplit GDN state_: RO_VERIFY=1 vs RO_VERIFY=0 end-to-end logits parity");
+    }
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

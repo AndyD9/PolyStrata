@@ -16121,6 +16121,90 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_UMA_SHARED_COHERENT",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6902,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Coherent host-mapped Shared UMA expert slabs on AMD iGPUs (default ON when STRATA_HIP_UMA_SHARED_EXPERTS=1; =0 uses non-coherent hipHostMallocMapped).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HIP_UMA_SHARED_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6287,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hip/poly",
+   "note": "Opt-in zero-copy hipHostMallocMapped Shared UMA overflow expert tier on AMD iGPUs (default OFF; =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HIP_UMA_SHARED_MIB",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6866,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hip/poly",
+   "note": "Optional cap in MiB for the opt-in Shared UMA overflow expert tier (used when STRATA_HIP_UMA_SHARED_EXPERTS=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_VALUE_SPLIT",
    "backends": [
     "hip"
@@ -37119,6 +37203,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PINNED_UPLOAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6273,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:620"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Double-buffered 64 MiB pinned host staging ring for batched expert cache uploads (default ON on Windows HIP, OFF elsewhere; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PIN_BY_NEED",
    "backends": [
     "cuda-hip"
@@ -40858,6 +40972,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_HIP_WMMA_MIN_COLS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dflash2_poly.cu",
+     "line": 5006,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "9",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:601"
+   ],
+   "status": "opt-in",
+   "owner": "hip/poly",
+   "note": "Minimum batch column threshold for DFlash2 HIP WMMA GEMM kernel (default 9).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_KV_BF16",
    "backends": [
     "cuda-hip",
@@ -42215,6 +42359,95 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_DENSE_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dense_tc.cu",
+     "line": 322,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:116",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:182"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "HIP DenseTc BF16 WMMA GEMM fast path (default ON on HIP; =0 falls back to rocBLAS cublasGemmEx).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_F16_MASK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 1652,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "15",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hip/poly",
+   "note": "Bitmask selecting active RDNA3/3.5 HIP F16 WMMA paths (default 15 = all dense/GR/MoE paths).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_F16_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 1642,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:522"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD RDNA3/3.5/4 Wave32 F16 WMMA Dense/MoE/GR/HC kernels (default ON on HIP; =0 rolls back to MMQ/INT8 paths).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_GROUPED",
    "backends": [
     "cuda-hip"
@@ -42244,6 +42477,154 @@
    "status": "rollback",
    "owner": "poly",
    "note": "[reviewed] strata-poly's prompt expert products on AMD's matrix cores (gemm_iq_f16_grouped). Unset: on for gfx11 (RDNA3), off for gfx12 (RDNA4); 1/true/yes/on: on for both (gfx12's opt-in); any other value (0, off, ...): off for both (the per-expert rocBLAS loop) (engine/src/poly/mmq_own.cu:133)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_I8_K128",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_wmma.cu",
+     "line": 904,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:179",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:76"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD HIP Wave32 K=128 INT8 grouped GEMM and GR up+gate+mean fast path (default ON on HIP; =0 rolls back to stock gemm_iq_i8_grouped).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_Q6K_HEAD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 2429,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD HIP Wave32 Q6_K LM head GEMV (n=1..2) and INT8 WMMA (n=3..64) (default ON on HIP; =0 rolls back to MMVQ/MMQ).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_Q8_GEMV",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 2122,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD HIP 1-pass load-ahead Q8_0 decode GEMV for n=1..16 (default ON on HIP; =0 rolls back to stock native_mmvq).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_QSA_PACKED",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_hip.cu",
+     "line": 1313,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD HIP 4-query x 8-head packed FP16 WMMA sparse QSA and dense causal prompt attention (default ON on HIP; =0 rolls back to standard QSA/rocBLAS).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_UMA_DROP",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 242,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:144",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:188",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:198",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:199"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Linux AMD iGPU UMA duplicate GGUF page-cache eviction mode (default 1 = auto madvise + posix_fadvise below 16 GiB MemAvailable; =0 disables; =2 forces posix_fadvise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44397,7 +44778,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44432,7 +44813,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50626,6 +51007,67 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_HIP_FAST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_hip.cu",
+     "line": 71,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:100"
+   ],
+   "status": "opt-in",
+   "owner": "hip/poly",
+   "note": "Opt-in fast FP16 path for AMD HIP QSA prompt attention (default OFF; =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_HIP_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_hip.cu",
+     "line": 63,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:100",
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:180"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD RDNA3/3.5/4 Wave32 WMMA QSA block scoring and sparse attention (default ON on HIP; =0 rolls back to scalar HIP kernels).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_ROWS",
    "backends": [
     "cuda-hip"
@@ -54488,6 +54930,36 @@
    "status": "rollback",
    "owner": "",
    "note": "Single-sync fused verify+draft for DFlash2 is on by default on CUDA (=0 disables) and opt-in on Metal (=1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SLAB_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6314,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:620"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Chunked 512 MiB expert VRAM slabs with O(delta) in-place shrink/grow (default ON on Windows HIP and whenever !vmm_, OFF on Metal or --vram-pool; =0 forces monolithic allocation).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64203,6 +64675,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_WDDM_SHARED_GUARD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/device.cu",
+     "line": 321,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:620"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Windows AMD UMA WDDM Shared spill guard in hip_compat::mem_get_info() (default ON; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_WDDM_SHARED_RESERVE_MIB",
    "backends": [
     "cuda-hip"
@@ -64331,6 +64833,36 @@
    "status": "research",
    "owner": "program",
    "note": "Research switch: =0 turns off the window warm-up (one dummy verify window per allowed width, once, before the first request is read, so a width the policy picks inside a long request does not pay its first-run graph or pipeline build there); default on, changes nothing a request can see.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WIN_DIRECT_UPLOAD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6296,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_IGPU_QWEN4_OPTIMIZATION.md:620"
+   ],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Windows HIP Win32 FILE_FLAG_NO_BUFFERING direct NVMe staging for expert cache uploads (default ON on Windows HIP; =0 falls back to MapViewOfFile memcpy).",
    "retire_after": "",
    "retired_in": ""
   },

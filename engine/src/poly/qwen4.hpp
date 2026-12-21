@@ -209,6 +209,7 @@ protected:
     bool pick_guess(Likeliest* out) override;   // 2-bit shortlist screen / head2 / Leviathan MTP sampler; not on Metal
     void on_draft_picked(int i) override;       // publishes MTP stochastic top-16 slot into dflash2_draw_context()
     void prepare_lm_head() override;            // q8_planes in-place repack + opt-in SM120 bit-plane LM head
+    bool bitplane_picks_ready() const override { return lm_head_sm120_ != nullptr; }
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
@@ -508,7 +509,8 @@ private:
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm.  r_fused (CUDA):
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const float* r_xn = nullptr, const float* r_fused = nullptr);
+                   const float* r_xn = nullptr, const float* r_fused = nullptr,
+                   bool i8m_first_ready = false, bool gr_f16_ready = false);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;

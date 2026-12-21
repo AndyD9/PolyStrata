@@ -411,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 38;
+constexpr uint32_t kPolyEngineAbiRev = 39;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -748,6 +748,8 @@ public:
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
+    /// True when an active bit-plane LM head fast path is ready for exact greedy argmax picks.
+    bool has_bitplane_picks() const { return next_ ? next_->has_bitplane_picks() : bitplane_picks_ready(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
     bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
     /// Native multi-concurrency batched DFlash2 speculative decoding (Metal step_multi or CUDA step_batch).
@@ -1128,6 +1130,7 @@ protected:
     /// Optional post-dense-upload hook (before alloc() / fill_expert_cache()) to build architecture-specific LM head
     /// views (e.g., opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane head for Qwen4).
     virtual void prepare_lm_head() {}
+    virtual bool bitplane_picks_ready() const { return false; }
     /// Opt-in exact greedy argmax fast path for eval_picks() / window() / step_picks(). Writes `{token, 1.0f}` into
     /// `out[0..rows-1]` (device memory) on `st_` without materializing full logits. Returns false to fall back to
     /// standard `lin(output_, ...) + finish_logits(...) + likeliest_rows(...)`.
@@ -1955,6 +1958,33 @@ protected:
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
+    /// Chunked hipMalloc expert slabs (in-place O(delta) shrink & delta grow without VMM readdress penalties)
+    /// plus opt-in GPU-mapped zero-copy Shared UMA slabs and batched Win32 O_DIRECT pinned staging uploads.
+    struct ExpSlab {
+        uint8_t* ptr = nullptr;    ///< device-accessible base pointer
+        void* host_ptr = nullptr;  ///< host base pointer when shared_host==true (hipHostFree)
+        size_t cap = 0;            ///< usable bytes (excluding trailing 256B kTail guard)
+        size_t alloc = 0;          ///< total allocated bytes
+        size_t used = 0;           ///< occupied bytes inside this slab
+        bool shared_host = false;
+    };
+    struct ExpertUploadItem {
+        int il = 0;
+        int e = 0;
+        uint8_t* dst = nullptr;
+        size_t slot_bytes = 0;
+    };
+    bool slab_experts_enabled() const;
+    bool used_direct_expert_upload() const;
+    size_t slab_total_cap() const;
+    size_t slab_total_used() const;
+    size_t shared_slab_total_used() const;
+    void free_exp_slabs();
+    void free_shared_exp_slabs();
+    void upload_experts_batched(const std::vector<ExpertUploadItem>& items, bool allow_drop_pages);
+    void slab_shrink_to(size_t target_bytes);
+    int slab_grow_to(size_t target_bytes);
+    int fill_shared_uma_experts();
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
@@ -2390,8 +2420,11 @@ protected:
 
     uint8_t* dense_ = nullptr;   ///< the dense weights' arena
     size_t dense_bytes_ = 0, dense_at_ = 0;
-    uint8_t* exp_ = nullptr;     ///< the routed experts' arena
+    uint8_t* exp_ = nullptr;     ///< the routed experts' arena (or first slab ptr when exp_slabs_ is active)
     size_t exp_at_ = 0;
+    std::vector<ExpSlab> exp_slabs_;        ///< chunked 512 MiB Dedicated VRAM slabs for O(delta) shrink/grow
+    std::vector<ExpSlab> shared_exp_slabs_; ///< opt-in zero-copy hipHostMallocMapped Shared UMA overflow slabs
+    bool direct_expert_upload_used_ = false; ///< true once Win32 FILE_FLAG_NO_BUFFERING uploaded cached experts
     Mapped arena_;               ///< its VRAM, when the card maps VRAM a piece at a time
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
@@ -2546,6 +2579,10 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to iGPU VRAM
+    void drop_uma_uploaded_pages(bool include_cached_experts);
+#endif
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
@@ -2879,6 +2916,9 @@ protected:
     void pool_drain();
 #endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
+    uint32_t *d_f16_tiles_ = nullptr, *h_f16_tiles_ = nullptr;   ///< HIP F16 WMMA MoE tile descriptors (g | (tb << 16))
+    int f16_tiles_cap_ = 0;
+    int hip_xn_f16_rows_ = 0;            ///< >0 iff mqx_[0..rows*n_embd_) holds valid F16 copy of xn_
     std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
     std::vector<uint8_t> sent_;
     // A call that copies only the experts it routes to leaves some of those outside VRAM to the CPU (moe_rows()).

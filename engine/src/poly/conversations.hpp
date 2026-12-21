@@ -1958,7 +1958,45 @@ public:
         size_t flushed = 0;
         size_t skipped = 0;
         bool timed_out = false;
+        size_t evicted = 0;
+        size_t freed_bytes = 0;
     };
+
+    struct EvictResult {
+        size_t evicted = 0;
+        size_t freed_bytes = 0;
+    };
+
+    /// Release RAM parked slots (`i != cur_`) that are already durably persisted in the active
+    /// conversation disk tier (`.bcs` store and/or non-pending `POLYCNV1` store). Never touches
+    /// `cur_`, `pinned_`, or `auto_prefixes_`, and never drops slots not safely present on disk.
+    EvictResult evict_persisted_parked_ram() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_disk_convs_locked();
+        EvictResult res;
+        const size_t held_before = held(slots_.size()).bytes;
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (prefault_) prefault_->drain();
+#endif
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == cur_ || slots_[i].seq.empty()) continue;
+            if (!slot_persisted_on_disk_locked(slots_[i])) continue;
+            slots_[i] = Slot{};
+            ++evictions_;
+            ++res.evicted;
+        }
+        if (res.evicted > 0) {
+            const Held h = held(slots_.size());
+            res.freed_bytes = held_before > h.bytes ? held_before - h.bytes : 0;
+            if (o_.log) {
+                std::fprintf(o_.log,
+                             "strata-poly: conversation cache: flush-evicted %zu parked (%zu MiB) from RAM; "
+                             "parked=%zu bytes=%zu evictions=%zu\n",
+                             res.evicted, res.freed_bytes >> 20, h.count, h.bytes, evictions_);
+            }
+        }
+        return res;
+    }
 
     /// Whether `cur_` is non-empty and a token prefix of `seq` (used by `--batch` `FLUSH_CACHE` to avoid
     /// flushing a redundant pure-prompt prefix on `seq 0` right after flushing a full idle batch slot).
@@ -1971,9 +2009,12 @@ public:
 
     /// Persist completed conversations currently resident in VRAM (`cur_`) and RAM (`parked`) to the
     /// active conversation disk tier (`--conversation-cache-disk-dir` `.bcs` block store and/or
-    /// legacy `--conversation-cache-dir` `POLYCNV1` store) without evicting or mutating live state.
+    /// legacy `--conversation-cache-dir` `POLYCNV1` store). By default (`evict_ram=false`) does not
+    /// evict or mutate live state; when `evict_ram=true` (and `drain_disk_tier=true`), immediately
+    /// releases RAM parked slots that are durably persisted on disk after draining disk writes.
     /// Most recently used conversations are saved first so bounded shutdown flushes keep the hottest sessions.
-    FlushResult flush_to_disk(int64_t timeout_ms = 0, bool skip_current = false, bool drain_disk_tier = true) {
+    FlushResult flush_to_disk(int64_t timeout_ms = 0, bool skip_current = false, bool drain_disk_tier = true,
+                              bool evict_ram = false) {
         FlushResult out;
         const bool has_deadline = timeout_ms > 0;
         const Clock::time_point deadline =
@@ -2068,6 +2109,11 @@ public:
             }
         }
 #endif
+        if (evict_ram && drain_disk_tier) {
+            const EvictResult er = evict_persisted_parked_ram();
+            out.evicted = er.evicted;
+            out.freed_bytes = er.freed_bytes;
+        }
         return out;
     }
 
@@ -5246,6 +5292,26 @@ private:
         if (disk_->write(direct, err)) {
             say_disk("parked", end, t0, slots_.size(), " (disk, flush)");
             return true;
+        }
+        return false;
+    }
+
+    bool slot_persisted_on_disk_locked(const Slot& s) const {
+        if (s.seq.empty()) return false;
+        const int64_t end = s.marks.empty() ? len(s) : s.marks.back().pos;
+        if (end <= 0 || end > (int64_t) s.seq.size()) return false;
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) {
+            std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+            if (disk_->holds(cut_seq)) return true;
+        }
+#endif
+        for (const DiskConvEntry& d : disk_convs_) {
+            if (d.pending) continue;
+            if ((int64_t) d.seq.size() >= end &&
+                std::equal(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end, d.seq.begin())) {
+                return true;
+            }
         }
         return false;
     }

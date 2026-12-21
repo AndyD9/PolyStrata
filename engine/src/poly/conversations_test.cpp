@@ -4560,6 +4560,58 @@ static void flush_to_disk_store_review_regressions() {
         }
     }
 
+    // 5. P2 `evict_ram=true`: flush `.bcs` then immediately release persisted RAM parked slots while keeping
+    //    `cur_` intact, preserving short unpersisted slots (< disk_min_tokens), and restoring evicted slots
+    //    seamlessly from `.bcs` SSD on the next turn (zero cold prefill).
+    {
+        const fs::path d = base / "evict_ram";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> long_a = seq_of(1200, 300);
+        std::vector<int32_t> short_b = seq_of(2200, 30);   // < disk_min_tokens (64)
+        std::vector<int32_t> live_c = seq_of(3200, 220);
+
+        PosFake e;
+        CacheOptions o = make_opts(d);
+        o.disk_min_tokens = 64;
+        o.park_min = 16;
+        Conversations<PosFake> kept(e, o);
+
+        ask_pos(e, kept, long_a, 0);    // 300 prompt tokens; last parked checkpoint is at 299 (before final token)
+        const int64_t long_a_parked = (int64_t) long_a.size() - 1;
+        ask_pos(e, kept, short_b, 4);   // parks long_a in RAM
+        ask_pos(e, kept, live_c, 8);    // parks short_b in RAM; live_c is cur_
+        check(kept.parked() == 2, "evict_ram setup: both long_a and short_b are parked in RAM");
+        const size_t bytes_before = kept.parked_bytes();
+        check(bytes_before > 0, "evict_ram setup: parked RAM bytes > 0");
+
+        // Default evict_ram=false preserves parked RAM slots.
+        const auto fr_keep = kept.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true,
+                                                /*evict_ram=*/false);
+        check(fr_keep.flushed == 2 && fr_keep.evicted == 0 && fr_keep.freed_bytes == 0,
+              "evict_ram=false: flushes cur_ + long_a without evicting RAM");
+        check(kept.parked() == 2 && kept.parked_bytes() == bytes_before,
+              "evict_ram=false: parked count and RAM bytes unchanged");
+
+        // Explicit evict_ram=true releases persisted long_a from RAM, preserves unpersisted short_b and cur_.
+        const auto fr_evict = kept.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true,
+                                                 /*evict_ram=*/true);
+        check(fr_evict.evicted == 1 && fr_evict.freed_bytes > 0,
+              "evict_ram=true: evicted persisted long_a and freed RAM bytes");
+        check(kept.parked() == 1 && kept.parked_bytes() < bytes_before,
+              "evict_ram=true: short unpersisted slot preserved, RAM usage dropped");
+
+        // Next turn on long_a restores from SSD `.bcs` with zero cold prefill and bit-exact state.
+        std::vector<int32_t> next_a = long_a;
+        next_a.push_back(99999);
+        const uint64_t disk_before = kept.disk_stats().restored;
+        const int64_t got = kept.resume(next_a);
+        check(got == long_a_parked, "evict_ram=true: evicted long_a restores completely from SSD");
+        check(kept.disk_stats().restored == disk_before + 1, "evict_ram=true: restore came from .bcs disk tier");
+        PosFake ref;
+        ref.eval(long_a.data(), long_a_parked);
+        check(e.h == ref.h && e.at == ref.at, "evict_ram=true: SSD-restored state matches bit-for-bit");
+    }
+
     fs::remove_all(base, ec);
 }
 #endif

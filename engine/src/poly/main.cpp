@@ -1452,8 +1452,8 @@ struct Session {
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
         // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
+                                (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -4283,8 +4283,13 @@ int serve(Session& ss) {
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
         if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
             (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
-            static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg =
-                strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
+            static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg = [] {
+                const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+                if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+                return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+            }();
             const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
             const int n_act = (int) which.size();
             std::vector<size_t> idle_pad;
@@ -5620,20 +5625,29 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
-        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
-        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // FLUSH_CACHE [timeout_ms=N] [evict_ram=0|1] (or alias FLUSH_CONV): persist all completed conversations
+        // resident in VRAM (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier
+        // (`.bcs` DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // When `evict_ram=1` is passed, also release RAM parked slots that are durably persisted on disk after drain.
         // Never touches actively decoding `--batch` slots (skips them).
         if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
             line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             int64_t timeout_ms = 2500;
+            bool evict_ram = false;
             const size_t sp = line.find(' ');
             if (sp != std::string::npos) {
-                const std::string opt = line.substr(sp + 1);
-                if (opt.rfind("timeout_ms=", 0) == 0) {
-                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
-                    timeout_ms = parsed > 0 ? parsed : 2500;
+                std::istringstream iss(line.substr(sp + 1));
+                std::string opt;
+                while (iss >> opt) {
+                    if (opt.rfind("timeout_ms=", 0) == 0) {
+                        const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                        timeout_ms = parsed > 0 ? parsed : 2500;
+                    } else if (opt == "evict_ram=1" || opt == "evict_ram=true") {
+                        evict_ram = true;
+                    } else if (opt == "evict_ram=0" || opt == "evict_ram=false") {
+                        evict_ram = false;
+                    }
                 }
             }
             const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
@@ -5719,7 +5733,14 @@ int serve(Session& ss) {
                 if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
             }
 #endif
-            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            if (evict_ram) {
+                const auto er = ss.kept.evict_persisted_parked_ram();
+                const double freed_mib = (double) er.freed_bytes / (1024.0 * 1024.0);
+                std::printf("FLUSHED %zu %zu %d %.1f evicted=%zu freed_mib=%.1f\n", total_flushed, total_skipped,
+                            timed_out ? 1 : 0, ms_since(t0), er.evicted, freed_mib);
+            } else {
+                std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            }
             std::fflush(stdout);
             continue;
         }
@@ -6334,8 +6355,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     // Native batched DFlash2: multi-slot draft_slots() + fixed-graph {2,4,6,8} bucketing + RO verify.
     const bool guessing = engine.steps_guesses();
     const bool use_batch_df2 = !guessing && engine.batch_df2_active();
-    const strata::poly::PolyDf2BucketConfig df2_cfg =
-        strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
+    const strata::poly::PolyDf2BucketConfig df2_cfg = [] {
+        const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+        if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+        return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+    }();
     const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
     long long steps = 0, offered = 0, right = 0;
     std::vector<int> live, kept, draft_live;
