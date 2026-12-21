@@ -1,8 +1,10 @@
 #include "engine.hpp"
+#include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -11,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -67,6 +71,154 @@ public:
     static int test_adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                             uint64_t min_free_bytes, int in_flight = 0) noexcept {
         return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
+    void set_pos_and_max_context(int64_t pos, int max_ctx) {
+        pos_ = pos;
+        opt_.max_context = max_ctx;
+    }
+    int test_room(int n) const { return room(n); }
+    int test_room_key(int n) const { return room_key(n); }
+    void set_draft_state(bool draft, float boost, bool explicit_boost, int expert_cap = -1) {
+        draft_ = draft;
+        opt_.draft_cache_boost = boost;
+        opt_.draft_cache_boost_explicit = explicit_boost;
+        expert_cap_ = expert_cap;
+    }
+    float test_effective_draft_cache_boost() const noexcept { return effective_draft_cache_boost(); }
+
+    void test_pool_read_fused_and_unfused_parity() {
+        namespace fs = std::filesystem;
+        const fs::path tmp = fs::temp_directory_path() / "polystrata_prefill_ttft_pool_read_test.bin";
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() {
+                std::error_code ec;
+                fs::remove(p, ec);
+            }
+        } cleanup{tmp};
+
+        constexpr int ne = 4;
+        constexpr size_t gu = 192;
+        constexpr size_t u_same = 192;
+        constexpr size_t u_mixed = 128;
+        constexpr size_t dn = 160;
+        // Build a synthetic file holding:
+        //   [0 .. fused_gu_end): fused gate|up (4 experts * (192 + 192) = 1536 bytes)
+        //   [off_gate ..):       unfused gate  (4 experts * 192 = 768 bytes)
+        //   [off_up ..):         unfused up    (4 experts * 192 = 768 bytes)
+        //   [off_up_mix ..):     mixed up      (4 experts * 128 = 512 bytes)
+        //   [off_down ..):       down          (4 experts * 160 = 640 bytes)
+        const size_t off_fused = 0;
+        const size_t off_gate = off_fused + (size_t) ne * (gu + u_same);
+        const size_t off_up = off_gate + (size_t) ne * gu;
+        const size_t off_up_mix = off_up + (size_t) ne * u_same;
+        const size_t off_down = off_up_mix + (size_t) ne * u_mixed;
+        const size_t total = off_down + (size_t) ne * dn;
+
+        std::vector<uint8_t> backing(total, 0);
+        for (int e = 0; e < ne; ++e) {
+            for (size_t i = 0; i < gu; ++i) {
+                const uint8_t b = (uint8_t) ((e * 37 + i * 3 + 11) & 0xFF);
+                backing[off_fused + (size_t) e * (gu + u_same) + i] = b;
+                backing[off_gate + (size_t) e * gu + i] = b;
+            }
+            for (size_t i = 0; i < u_same; ++i) {
+                const uint8_t b = (uint8_t) ((e * 53 + i * 5 + 29) & 0xFF);
+                backing[off_fused + (size_t) e * (gu + u_same) + gu + i] = b;
+                backing[off_up + (size_t) e * u_same + i] = b;
+            }
+            for (size_t i = 0; i < u_mixed; ++i) {
+                backing[off_up_mix + (size_t) e * u_mixed + i] = (uint8_t) ((e * 71 + i * 7 + 43) & 0xFF);
+            }
+            for (size_t i = 0; i < dn; ++i) {
+                backing[off_down + (size_t) e * dn + i] = (uint8_t) ((e * 97 + i * 11 + 61) & 0xFF);
+            }
+        }
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(backing.data()), (std::streamsize) backing.size());
+            require(out.good(), "failed to write temp backing file for pool_read parity test");
+        }
+
+        views_.clear();
+        views_.push_back(FileView{backing.data(), backing.size(), tmp.string()});
+        const size_t slot_sz = gu + u_same + dn;
+        std::vector<uint8_t> pool_buf(2 * slot_sz, 0xA5);
+        pool_base_ = pool_buf.data();
+        pool_sizes_.assign(1, PoolSize{slot_sz, 0, 0, 2, 0, 0, 0});
+        pool_uncached_ = false;
+
+        Layer L_fused{};
+        L_fused.exp_gate = backing.data() + off_fused;
+        L_fused.exp_up = L_fused.exp_gate + gu;
+        L_fused.exp_down = backing.data() + off_down;
+        L_fused.gu_bytes = gu;
+        L_fused.u_bytes = u_same;
+        L_fused.d_bytes = dn;
+        L_fused.gu_stride = gu + u_same;
+        L_fused.u_stride = gu + u_same;
+        require(L_fused.fused_gate_up(), "fused gate+up layer must report fused_gate_up() == true");
+
+        Layer L_unfused{};
+        L_unfused.exp_gate = backing.data() + off_gate;
+        L_unfused.exp_up = backing.data() + off_up;
+        L_unfused.exp_down = backing.data() + off_down;
+        L_unfused.gu_bytes = gu;
+        L_unfused.u_bytes = u_same;
+        L_unfused.d_bytes = dn;
+        L_unfused.gu_stride = gu;
+        L_unfused.u_stride = u_same;
+        require(!L_unfused.fused_gate_up(), "unfused gate+up layer must report fused_gate_up() == false");
+
+        for (size_t e : {size_t(0), size_t(1), size_t(3)}) {
+            std::fill(pool_buf.begin(), pool_buf.end(), 0xCC);
+            PoolRead r_fused{e, 0, false};
+            PoolRead r_unfused{e, 1, false};
+            pool_read(L_fused, r_fused);
+            pool_read(L_unfused, r_unfused);
+            require(r_fused.ok && r_unfused.ok, "pool_read must succeed for both fused and unfused layouts");
+            require(std::memcmp(pool_buf.data(), pool_buf.data() + slot_sz, slot_sz) == 0,
+                    "fused pool_read must be bit-identical to unfused pool_read");
+        }
+
+        // Mixed-size unfused layout (u_bytes != gu_bytes, u_stride != gu_stride)
+        Layer L_mixed{};
+        L_mixed.exp_gate = backing.data() + off_gate;
+        L_mixed.exp_up = backing.data() + off_up_mix;
+        L_mixed.exp_down = backing.data() + off_down;
+        L_mixed.gu_bytes = gu;
+        L_mixed.u_bytes = u_mixed;
+        L_mixed.d_bytes = dn;
+        L_mixed.gu_stride = gu;
+        L_mixed.u_stride = u_mixed;
+        require(!L_mixed.fused_gate_up(), "mixed gate+up layer must report fused_gate_up() == false");
+        {
+            std::fill(pool_buf.begin(), pool_buf.end(), 0x5A);
+            PoolRead r_mix{2, 0, false};
+            pool_read(L_mixed, r_mix);
+            require(r_mix.ok, "mixed pool_read must succeed");
+            require(std::memcmp(pool_buf.data(), backing.data() + off_gate + 2 * gu, gu) == 0,
+                    "mixed pool_read gate bytes mismatch");
+            require(std::memcmp(pool_buf.data() + gu, backing.data() + off_up_mix + 2 * u_mixed, u_mixed) == 0,
+                    "mixed pool_read up bytes mismatch");
+            require(std::memcmp(pool_buf.data() + gu + u_mixed, backing.data() + off_down + 2 * dn, dn) == 0,
+                    "mixed pool_read down bytes mismatch");
+        }
+
+        // Guard edge cases for fused_gate_up(): adjacent 1-expert unfused (gu_stride < gu2()), null, zero bytes
+        Layer L_adj = L_unfused;
+        L_adj.exp_up = L_adj.exp_gate + L_adj.gu_bytes;   // adjacent in memory, but gu_stride == gu_bytes < gu2()
+        require(!L_adj.fused_gate_up(), "adjacent unfused layout with gu_stride < gu2() must not fuse");
+        Layer L_null = L_fused;
+        L_null.exp_gate = nullptr;
+        require(!L_null.fused_gate_up(), "null exp_gate must not fuse");
+        Layer L_zero = L_fused;
+        L_zero.gu_bytes = 0;
+        require(!L_zero.fused_gate_up(), "zero gu_bytes must not fuse");
+
+        pool_base_ = nullptr;
+        pool_sizes_.clear();
+        views_.clear();
     }
     float test_eff_skip(bool pb) const { return effective_prefill_skip_weight(pb); }
     int64_t test_prune(int n, int32_t* ids, float* w, float thresh = -1.f) const {
@@ -126,6 +278,422 @@ public:
         // Verify sorted scratch order is ascending by expert_id.
         for (size_t i = 1; i < scratch.size(); ++i)
             require(scratch[i - 1].expert <= scratch[i].expert, "stage_order not sorted ascending");
+    }
+
+    void test_stage_copy_fused_and_coalesced() {
+        using strata::poly::kTail;
+        using strata::poly::pad;
+
+        struct TempFile {
+            std::string path;
+            explicit TempFile(const std::vector<uint8_t>& data) {
+                char tmpl[] = "/tmp/strata_stage_test_XXXXXX";
+                const int fd = ::mkstemp(tmpl);
+                require(fd >= 0, "mkstemp failed for stage copy test");
+                path = tmpl;
+                size_t done = 0;
+                while (done < data.size()) {
+                    const ssize_t w = ::write(fd, data.data() + done, data.size() - done);
+                    require(w > 0, "write failed for stage copy test");
+                    done += (size_t) w;
+                }
+                ::close(fd);
+            }
+            ~TempFile() {
+                if (!path.empty()) ::unlink(path.c_str());
+            }
+        };
+
+        auto fill_pattern = [](uint8_t* dst, size_t n, uint8_t tag, uint8_t seed) {
+            for (size_t i = 0; i < n; ++i) dst[i] = (uint8_t) ((tag * 37u + seed * 17u + (i * 13u) + (i >> 8)) & 0xFFu);
+        };
+
+        Workers w1(1), w4(4);
+        std::vector<StageCopyItem> scratch;
+
+        // 1. Fused contiguous gate_up layout (half-16KiB gu_bytes=24KiB -> gu2=48KiB aligned, d_bytes=16KiB):
+        //    Test BOTH real uncached file-backed coalesced reads (distinct from mmap sentinel) AND fallback path.
+        {
+            Layer& L = layers_[0];
+            const int ne = 12;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 24576;   // 1.5 * 16 KiB (unaligned alone; gu2 = 48 KiB = 3 * 16 KiB)
+            L.u_bytes = 24576;
+            L.d_bytes = 16384;
+            L.gu_stride = L.gu2();
+            L.u_stride = L.gu2();
+            L.gu_step = L.gu2();
+            const size_t gu_region = (size_t) ne * L.gu_stride;
+            const size_t down_off = gu_region;
+            const size_t file_size = down_off + (size_t) ne * L.d_bytes;
+
+            std::vector<uint8_t> file_bytes(file_size, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x11, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x22, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x33, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            // Distinct sentinel in mapped backing proves uncached read_file() actually read from the temp file.
+            std::vector<uint8_t> mapped_sentinel(file_size, 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            opt_.ram_experts_mib = -1;
+            bounded_pinned_ = false;
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            // Contiguous runs {0,1,2,3} and {6,7,8,9} + single {11}
+            const int32_t experts[] = {0, 1, 2, 3, 6, 7, 8, 9, 11};
+            const int m = (int) (sizeof(experts) / sizeof(experts[0]));
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t used_bytes = down_at + (size_t) m * L.d_bytes;
+            const size_t total = used_bytes + kTail;
+
+            // Allocate 16 KiB-aligned staging buffers to exercise zero-bounce direct read_uncached().
+            std::vector<uint8_t> raw_unsorted(total + 16384, 0xCC);
+            std::vector<uint8_t> raw_sorted(total + 16384, 0xDD);
+            auto align16k = [](uint8_t* p) -> uint8_t* {
+                const uintptr_t u = (uintptr_t) p;
+                return reinterpret_cast<uint8_t*>((u + 16383u) & ~uintptr_t(16383u));
+            };
+            uint8_t* dst_unsorted = align16k(raw_unsorted.data());
+            uint8_t* dst_sorted = align16k(raw_sorted.data());
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_unsorted, w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_sorted, w4, scratch);
+
+            require(std::memcmp(dst_unsorted, dst_sorted, used_bytes) == 0,
+                    "fused contiguous unsorted vs sorted/coalesced must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_sorted + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "fused contiguous gate_up must match uncached file bytes (not mmap sentinel)");
+                require(std::memcmp(dst_sorted + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "fused contiguous down must match uncached file bytes");
+            }
+            for (size_t k = 0; k < kTail; ++k) {
+                require(dst_unsorted[used_bytes + k] == 0 && dst_sorted[used_bytes + k] == 0,
+                        "fused contiguous kTail must be zeroed");
+            }
+
+            // Fallback path when read_file() returns false (empty views_): must still match bit-for-bit.
+            views_.clear();
+            L.exp_gate = file_bytes.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = file_bytes.data() + down_off;
+            std::vector<uint8_t> dst_fb_unsorted(total, 0xAA);
+            std::vector<uint8_t> dst_fb_sorted(total, 0xBB);
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_fb_unsorted.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_fb_sorted.data(), w4, scratch);
+            require(std::memcmp(dst_fb_unsorted.data(), dst_sorted, used_bytes) == 0 &&
+                        std::memcmp(dst_fb_sorted.data(), dst_sorted, used_bytes) == 0,
+                    "fused coalesced read_file()==false fallback must be bit-identical");
+        }
+
+        // 2a. Fused layout with destination inter-expert padding (gu_step > gu2()):
+        //     single-expert fused read works and does NOT erroneously coalesce across padding.
+        {
+            Layer& L = layers_[0];
+            const int ne = 8;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 128;   // == gu2()
+            L.u_stride = 128;
+            L.gu_step = 192;     // > gu2() (64 bytes of inter-expert padding in dst)
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x41, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x42, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x43, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            std::vector<uint8_t> mapped_sentinel(file_bytes.size(), 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            const int32_t experts[] = {0, 1, 2, 3};
+            const int m = 4;
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+            std::vector<uint8_t> dst_u(total, 0xA5);
+            std::vector<uint8_t> dst_s(total, 0xA5);
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_u.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_s.data(), w4, scratch);
+
+            require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0,
+                    "gu_step > gu2() unsorted vs sorted must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "gu_step > gu2() gate_up bytes mismatch");
+                for (size_t p = L.gu2(); p < L.gu_step; ++p)
+                    require(dst_s[(size_t) j * L.gu_step + p] == 0xA5,
+                            "gu_step > gu2() must not overwrite destination inter-expert padding");
+                require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "gu_step > gu2() down bytes mismatch");
+            }
+            views_.clear();
+        }
+
+        // 2b. Fused layout with source inter-expert stride padding (gu_stride > gu2()):
+        //     single-expert fused read works and does NOT erroneously coalesce across source padding.
+        {
+            Layer& L = layers_[0];
+            const int ne = 8;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 192;   // > gu2() (64 bytes of inter-expert padding in source)
+            L.u_stride = 192;
+            L.gu_step = 128;     // == gu2()
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0x77);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x51, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x52, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x53, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            std::vector<uint8_t> mapped_sentinel(file_bytes.size(), 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            const int32_t experts[] = {0, 1, 2, 3};
+            const int m = 4;
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+            std::vector<uint8_t> dst_u(total, 0xC1);
+            std::vector<uint8_t> dst_s(total, 0xC2);
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_u.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_s.data(), w4, scratch);
+
+            require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0,
+                    "gu_stride > gu2() unsorted vs sorted must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "gu_stride > gu2() must read each expert without coalescing across stride padding");
+                require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "gu_stride > gu2() down bytes mismatch");
+            }
+            views_.clear();
+        }
+
+        // 3. Contiguous runs mixed with non-contiguous gaps, pooled experts, kept experts, and non-monotonic inputs.
+        {
+            Layer& L = layers_[0];
+            const int ne = 16;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 128;
+            L.u_stride = 128;
+            L.gu_step = 128;
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            std::vector<uint8_t> mmap_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x61, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x62, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x63, (uint8_t) e);
+
+                fill_pattern(mmap_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x71, (uint8_t) e);
+                fill_pattern(mmap_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x72, (uint8_t) e);
+                fill_pattern(mmap_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x73, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            L.exp_gate = mmap_bytes.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mmap_bytes.data() + down_off;
+            views_ = {{mmap_bytes.data(), mmap_bytes.size(), tf.path}};
+            stage_uncached_ = true;
+
+            // Mark expert 10 as kept_ (uses mmap_bytes and breaks uncached coalescing).
+            kept_.assign((size_t) ne, 0);
+            kept_[10] = 1;
+
+            // Populate pool_ with experts 3 (slot 0) and 8 (slot 1) using distinct bytes in [gate, up, down] layout.
+            const size_t slot_bytes = (L.gu2() + L.d_bytes + 63) / 64 * 64;
+            pool_ = std::make_unique<uint8_t[]>(2 * slot_bytes);
+            pool_base_ = pool_.get();
+            pool_sizes_ = {{slot_bytes, 0, 0, 2, 0, 0, 0}};
+            pool_size_of_.assign(layers_.size(), 0);
+            pool_of_.assign((size_t) ne, -1);
+            pool_of_[3] = 0;
+            pool_of_[8] = 1;
+            pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(2);
+            pool_state_[0].store(0, std::memory_order_relaxed);
+            pool_state_[1].store(0, std::memory_order_relaxed);
+            fill_pattern(pool_at(0), L.gu_bytes, 0x81, 3);
+            fill_pattern(pool_at(0) + L.gu_bytes, L.u_bytes, 0x82, 3);
+            fill_pattern(pool_at(0) + L.gu2(), L.d_bytes, 0x83, 3);
+            fill_pattern(pool_at(1), L.gu_bytes, 0x81, 8);
+            fill_pattern(pool_at(1) + L.gu_bytes, L.u_bytes, 0x82, 8);
+            fill_pattern(pool_at(1) + L.gu2(), L.d_bytes, 0x83, 8);
+
+            auto verify_list = [&](const std::vector<int32_t>& ex_list, const char* label) {
+                const int m = (int) ex_list.size();
+                const size_t down_at = pad((size_t) m * L.gu_step);
+                const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+                std::vector<uint8_t> dst_u(total, 0xCC);
+                std::vector<uint8_t> dst_s(total, 0xDD);
+
+                metal_stage_sort_ = false;
+                metal_stage_copy(L, 0, ex_list.data(), m, dst_u.data(), w1, scratch);
+                metal_stage_sort_ = true;
+                metal_stage_copy(L, 0, ex_list.data(), m, dst_s.data(), w4, scratch);
+
+                require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0, label);
+                for (int j = 0; j < m; ++j) {
+                    const int e = ex_list[(size_t) j];
+                    const uint8_t* exp_gu = nullptr;
+                    const uint8_t* exp_dn = nullptr;
+                    if (const uint8_t* p = pool_has(0, e)) {
+                        exp_gu = p;
+                        exp_dn = p + L.gu2();
+                    } else if (kept_[(size_t) e]) {
+                        exp_gu = mmap_bytes.data() + (size_t) e * L.gu_stride;
+                        exp_dn = mmap_bytes.data() + down_off + (size_t) e * L.d_bytes;
+                    } else {
+                        exp_gu = file_bytes.data() + (size_t) e * L.gu_stride;
+                        exp_dn = file_bytes.data() + down_off + (size_t) e * L.d_bytes;
+                    }
+                    require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step, exp_gu, L.gu2()) == 0,
+                            "mixed runs gate_up byte mismatch");
+                    require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes, exp_dn, L.d_bytes) == 0,
+                            "mixed runs down byte mismatch");
+                }
+            };
+
+            // Ascending list with coalesced runs {1,2}, {11,12}, pooled {3,8}, kept {10}, and gaps.
+            verify_list({1, 2, 3, 4, 7, 8, 9, 10, 11, 12},
+                        "mixed contiguous/gaps/pooled/kept unsorted vs sorted must be bit-identical");
+            // Non-monotonic order where sorted experts are adjacent but destination indices j are not.
+            verify_list({12, 11, 4, 2, 3, 1, 8, 10},
+                        "non-monotonic mixed experts unsorted vs sorted must be bit-identical");
+
+            views_.clear();
+            pool_.reset();
+            pool_base_ = nullptr;
+            pool_sizes_.clear();
+            pool_of_.clear();
+            pool_state_.reset();
+            kept_.clear();
+            stage_uncached_ = false;
+        }
+
+        // 4. plan_ahead() with non-monotonic prior_ weights:
+        //    Half 0 holds exact top-half hottest experts sorted ascending by ID;
+        //    Half 1 holds exact next hottest experts sorted ascending by ID;
+        //    non-ring mode holds exact top-cap hottest experts sorted ascending by ID.
+        {
+            PrefillTestEngine pa;
+            const int ne = 16;
+            const size_t gu = 1024, d = 2048;   // step = 2048, down = 2048
+            const size_t one_half_4 = pad(pad(4 * (2 * gu)) + 4 * d + kTail);
+            const size_t stage_bytes = 2 * one_half_4;
+            pa.init_ring_test(gu, d, stage_bytes, /*metal_ring=*/true);
+            pa.n_expert_ = ne;
+            Layer& L = pa.layers_[0];
+            L.slot.assign((size_t) ne, nullptr);
+            pa.dummy_vram_.assign(2, 1);
+            L.slot[0] = &pa.dummy_vram_[0];   // VRAM-cached
+            L.slot[5] = &pa.dummy_vram_[1];   // VRAM-cached
+            pa.create_ring_events(/*with_up=*/false);
+            int half = 0;
+            require(pa.ring_plan_for(L, &half) && half == 4, "plan_ahead test expects half == 4");
+
+            // Non-monotonic weights across the 14 uncached experts:
+            // Top 4 (Half 0): 14(1000), 2(900), 11(800), 6(700) -> sorted ascending: {2, 6, 11, 14}
+            // Next 4 (Half 1): 15(600), 3(500), 12(400), 1(300) -> sorted ascending: {1, 3, 12, 15}
+            // Cooler 6: 4(60), 13(50), 7(40), 10(30), 8(20), 9(10)
+            pa.prior_.assign((size_t) ne, 0);
+            pa.prior_[0] = 9999;   // cached -> excluded
+            pa.prior_[5] = 8888;   // cached -> excluded
+            pa.prior_[14] = 1000;
+            pa.prior_[2] = 900;
+            pa.prior_[11] = 800;
+            pa.prior_[6] = 700;
+            pa.prior_[15] = 600;
+            pa.prior_[3] = 500;
+            pa.prior_[12] = 400;
+            pa.prior_[1] = 300;
+            pa.prior_[4] = 60;
+            pa.prior_[13] = 50;
+            pa.prior_[7] = 40;
+            pa.prior_[10] = 30;
+            pa.prior_[8] = 20;
+            pa.prior_[9] = 10;
+
+            pa.plan_ahead(L, 0);
+            const std::vector<int32_t> expected_ring = {2, 6, 11, 14, 1, 3, 12, 15};
+            require(L.ahead == expected_ring,
+                    "plan_ahead ring mode must place top-half in Half 0 and next-half in Half 1, each sorted ascending");
+
+            // Partial Half 1 (only 6 uncached experts remaining): Half 0 has top 4 ascending, Half 1 has remaining 2 ascending.
+            pa.dummy_vram_.assign(10, 1);
+            L.slot[0] = &pa.dummy_vram_[0];
+            L.slot[5] = &pa.dummy_vram_[1];
+            for (int e : {4, 7, 8, 9, 10, 13, 1, 12}) L.slot[(size_t) e] = &pa.dummy_vram_[2];
+            pa.plan_ahead(L, 0);
+            const std::vector<int32_t> expected_partial = {2, 6, 11, 14, 3, 15};
+            require(L.ahead == expected_partial,
+                    "plan_ahead partial Half 1 must keep Half 0 and partial Half 1 each sorted ascending");
+
+            // Non-ring mode (single staging buffer): entire top-cap sorted ascending by expert ID.
+            L.slot.assign((size_t) ne, nullptr);
+            L.slot[0] = &pa.dummy_vram_[0];
+            L.slot[5] = &pa.dummy_vram_[1];
+            pa.set_metal_stage_ring(false);
+            pa.set_opt_stage_ring(false);
+            pa.set_stage_bytes(6 * (L.gu_step + L.d_bytes));   // cap = 6
+            pa.plan_ahead(L, 0);
+            // Top 6 hottest: 14, 2, 11, 6, 15, 3 -> sorted ascending: {2, 3, 6, 11, 14, 15}
+            const std::vector<int32_t> expected_non_ring = {2, 3, 6, 11, 14, 15};
+            require(L.ahead == expected_non_ring,
+                    "plan_ahead non-ring mode must sort all top-cap experts ascending by ID");
+        }
+
+        std::printf("  [PASS] test_stage_copy_fused_and_coalesced\n");
     }
 
 #if defined(STRATA_HAS_METAL_SME)
@@ -510,6 +1078,39 @@ public:
     void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
     size_t pending_freed_bytes() const { return metal_pending_free_.freed_bytes; }
 
+    size_t run_fit_metal_stage_case(uint64_t ram_bytes, int n_exp, int n_cached, size_t step, size_t down,
+                                    bool ring_on, size_t stage_min, size_t fit_cap) {
+        mock_total_ram = ram_bytes;
+        mock_vm = {0, 0, 0, 0, true, 1, 0};
+        opt_.metal_balanced = true;
+        opt_.stage_fit = true;
+        opt_.stage_mib = 0;
+        opt_.stage_ring = ring_on;
+        metal_stage_ring_ = ring_on;
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        moe_tiles_ = true;
+        stage_ = nullptr;
+        stage_bytes_ = stage_narrow_ = stage_wide_ = stage_min;
+        metal_stage_fit_cap_ = fit_cap;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        cached_ = n_cached;
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_step = step;
+        L.d_bytes = down;
+        L.slot.assign((size_t) n_exp, nullptr);
+        dummy_slots_.assign((size_t) std::max(0, n_cached), 1);
+        for (int e = 0; e < n_cached && e < n_exp; ++e) L.slot[(size_t) e] = &dummy_slots_[(size_t) e];
+        fit_metal_stage();
+        return stage_bytes_;
+    }
+
+private:
+    std::vector<uint8_t> dummy_slots_;
+
 protected:
     MetalVmStats metal_vm_stats() const override { return mock_vm; }
     uint64_t metal_now_ms() const override { return mock_now_ms; }
@@ -825,6 +1426,10 @@ int main() {
         require(threw, "invalid stagers must throw");
     }
     eng.test_stage_copy_parity();
+    {
+        PrefillTestEngine fused_eng;
+        fused_eng.test_stage_copy_fused_and_coalesced();
+    }
 
 #if defined(STRATA_HAS_METAL_SME)
     // 5. Cold-only STRATA_METAL_SME_LONG=1 on top of upstream STRATA_POLY_SME_PREFILL
@@ -980,44 +1585,73 @@ int main() {
         constexpr uint64_t GiB = uint64_t(1) << 30;
         constexpr size_t kLegacyRead = size_t(2048) << 20;
 
-        // 8a. compute_metal_read_bytes_cap: auto proportional scaling + floor/ceiling clamp + explicit overrides
+        // 8a. compute_metal_read_bytes_cap: auto proportional scaling (Apple9/older: RAM/64; Apple10: RAM/32) + floor/ceiling clamp + explicit overrides
         for (const char* auto_v : {static_cast<const char*>(nullptr), "", "auto", "AUTO", "Auto"}) {
+            // Default (is_apple10 = false): Apple9 and older keep total_ram / 64
             require(Engine::compute_metal_read_bytes_cap(auto_v, 0) == kLegacyRead,
-                    "auto with unknown total RAM keeps legacy 2048 MiB");
+                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple9/older)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB) == 64 * MiB,
-                    "auto clamps tiny RAM to 64 MiB floor");
+                    "auto clamps tiny RAM to 64 MiB floor (Apple9/older)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB) == 128 * MiB,
-                    "auto on 8 GiB -> 128 MiB");
+                    "auto on 8 GiB Apple9/older -> 128 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB) == 256 * MiB,
-                    "auto on 16 GiB -> 256 MiB");
+                    "auto on 16 GiB Apple9/older -> 256 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB) == 384 * MiB,
-                    "auto on 24 GiB -> 384 MiB");
+                    "auto on 24 GiB Apple9/older -> 384 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB) == 512 * MiB,
-                    "auto on 32 GiB -> 512 MiB");
+                    "auto on 32 GiB Apple9/older -> 512 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB) == 1024 * MiB,
-                    "auto on 64 GiB -> 1024 MiB");
+                    "auto on 64 GiB Apple9/older -> 1024 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB) == kLegacyRead,
-                    "auto on 128 GiB -> 2048 MiB");
+                    "auto on 128 GiB Apple9/older -> 2048 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB) == kLegacyRead,
-                    "auto on 256 GiB clamps to 2048 MiB");
+                    "auto on 256 GiB Apple9/older clamps to 2048 MiB");
+
+            // Apple10 (is_apple10 = true): widens auto cap to total_ram / 32
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 0, kLegacyRead, true) == kLegacyRead,
+                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple10)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB, kLegacyRead, true) == 64 * MiB,
+                    "auto clamps tiny RAM to 64 MiB floor (Apple10)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB, kLegacyRead, true) == 256 * MiB,
+                    "auto on 8 GiB Apple10 -> 256 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB, kLegacyRead, true) == 512 * MiB,
+                    "auto on 16 GiB Apple10 -> 512 MiB (16K Qwen4 Layer-Outer)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB, kLegacyRead, true) == 768 * MiB,
+                    "auto on 24 GiB Apple10 -> 768 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB, kLegacyRead, true) == 1024 * MiB,
+                    "auto on 32 GiB Apple10 -> 1024 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 64 GiB Apple10 -> 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 128 GiB Apple10 -> 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 256 GiB Apple10 clamps to 2048 MiB");
         }
-        require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB) == kLegacyRead,
-                "STRATA_METAL_MAX_READ_MIB=0 rolls back to full 2048 MiB");
-        require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB) == 64 * MiB,
-                "explicit 64 MiB cap");
-        require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB) == 128 * MiB,
-                "explicit 128 MiB cap");
-        require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB) == 2048 * MiB,
-                "explicit 2048 MiB cap");
-        for (const char* bad_cap :
-             {"32", "4096", "-1", "abc", "256m", " 128", "+128", "00", "99999999999999999999999"}) {
-            bool threw = false;
-            try {
-                (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB);
-            } catch (const std::runtime_error&) {
-                threw = true;
+        for (bool apple10 : {false, true}) {
+            require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB, kLegacyRead, apple10) == kLegacyRead,
+                    "STRATA_METAL_MAX_READ_MIB=0 rolls back to full 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB, kLegacyRead, apple10) == 64 * MiB,
+                    "explicit 64 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB, kLegacyRead, apple10) == 128 * MiB,
+                    "explicit 128 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("256", 16 * GiB, kLegacyRead, apple10) == 256 * MiB,
+                    "explicit 256 MiB cap rolls back 16 GiB to 8K");
+            require(Engine::compute_metal_read_bytes_cap("512", 16 * GiB, kLegacyRead, apple10) == 512 * MiB,
+                    "explicit 512 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("1024", 16 * GiB, kLegacyRead, apple10) == 1024 * MiB,
+                    "explicit 1024 MiB cap enables 32K FP32 Layer-Outer on 16 GiB");
+            require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB, kLegacyRead, apple10) == 2048 * MiB,
+                    "explicit 2048 MiB cap");
+            for (const char* bad_cap :
+                 {"32", "4096", "-1", "abc", "256m", " 128", "+128", "00", "99999999999999999999999"}) {
+                bool threw = false;
+                try {
+                    (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB, kLegacyRead, apple10);
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                require(threw, "invalid STRATA_METAL_MAX_READ_MIB must throw std::runtime_error");
             }
-            require(threw, "invalid STRATA_METAL_MAX_READ_MIB must throw std::runtime_error");
         }
 
         // 8b. compute_read_rows invariants
@@ -1025,6 +1659,10 @@ int main() {
         require(r_q4_256 == 8192 && r_q4_256 > 256, "4-stream 32 KiB/tok rows=256 under 256 MiB -> 8192 (co_reads ok)");
         require(Engine::compute_read_rows(1024, 65536, 32768, 256 * MiB) == 8192,
                 "4-stream 32 KiB/tok rows=1024 under 256 MiB -> 8192");
+        require(Engine::compute_read_rows(512, 262144, 32768, 512 * MiB) == 16384,
+                "4-stream 32 KiB/tok rows=512 under 512 MiB (16 GiB auto) -> 16384 (2x 8K Layer-Outer)");
+        require(Engine::compute_read_rows(512, 262144, 32768, 1024 * MiB) == 32768,
+                "4-stream 32 KiB/tok rows=512 under 1024 MiB (opt-in 32K) -> 32768 (4x 8K Layer-Outer)");
         // Single-buffer invariant: when read_rows_ == rows_ (e.g. STRATA_METAL_MAX_READ_MIB=64 with rows=2048),
         // shared_scratch() allocates only one r_ buffer and Engine::read() routes n_marks >= 1 through eval().
         require(Engine::compute_read_rows(2048, 65536, 32768, 64 * MiB) == 2048,
@@ -1144,6 +1782,51 @@ int main() {
         su_eng.set_stage_uncached(true);
         require(su_eng.test_stage_expert_uncached(0, 0), "stage_uncached=true -> unkept expert uses uncached I/O");
         require(!su_eng.test_stage_expert_uncached(0, 1), "stage_uncached=true -> kept expert stays cached/mapped");
+
+#if defined(STRATA_GPU_METAL)
+        // 8g. fit_metal_stage() small-RAM ring sizing prevents n_round=3 cliff when 256K KV shrinks VRAM experts
+        {
+            MetalCoverBudgetTestEngine eng;
+            const size_t iq3_step = 802816;
+            const size_t iq3_down = 401408;
+            const size_t min_stage = 128 * MiB;
+            const size_t cap_fit = 512 * MiB;
+
+            // 16 GiB balanced + ring ON + startup 86/256 cached (cold=170): sizes for n_expert=256 so 256K cold=241..256 stays n_round<=2.
+            const size_t got_16g_ring =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, cap_fit);
+            const size_t want_256_ring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 256, true, min_stage, cap_fit);
+            require(got_16g_ring == want_256_ring,
+                    "16 GiB balanced ring fit_metal_stage() must size for n_expert=256");
+            const int h_16g =
+                Engine::metal_ring_half_for_layer(Engine::metal_ring_half_bytes(got_16g_ring), iq3_step, iq3_down);
+            require(2 * h_16g >= 256 && (241 + h_16g - 1) / h_16g <= 2,
+                    "16 GiB fit_metal_stage() must keep n_round<=2 even after 256K KV shrinks experts to cold=241..256");
+
+            // 16 GiB with tight metal_stage_fit_cap_ respects safety cap.
+            const size_t tight_cap = 220 * MiB;
+            const size_t got_16g_cap =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, tight_cap);
+            require(got_16g_cap == tight_cap, "16 GiB fit_metal_stage() must obey metal_stage_fit_cap_");
+
+            // 16 GiB with ring OFF preserves cold + 24 headroom (194).
+            const size_t got_16g_noring =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, false, min_stage, cap_fit);
+            const size_t want_194_noring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 194, false, min_stage, cap_fit);
+            require(got_16g_noring == want_194_noring,
+                    "16 GiB non-ring fit_metal_stage() must preserve cold+24 headroom");
+
+            // 64 GiB (metal_small_ram_cap == SIZE_MAX) preserves startup cold=170 sizing.
+            const size_t got_64g_ring =
+                eng.run_fit_metal_stage_case(64 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, cap_fit);
+            const size_t want_170_ring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 170, true, min_stage, cap_fit);
+            require(got_64g_ring == want_170_ring,
+                    "64 GiB fit_metal_stage() must preserve exact cold sizing");
+        }
+#endif
     }
 
     test_metal_cover_budget_shrink();
@@ -1324,6 +2007,130 @@ int main() {
                 "!all_cached stays 0");
         require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, false, true, 16384) == 0,
                 "non-Apple10 (M4) stays 0");
+    }
+
+    // 11. 32K intermediate room() steps, fused gate+up pool_read, and MTP draft cache boost
+    {
+        // 11a. room() / room_key() powers of 2 <= 128K, 32K steps 128K..256K, doubling > 256K
+        PrefillTestEngine rm_eng;
+        struct RoomCase {
+            int64_t pos;
+            int n;
+            int max_ctx;
+            int want_key;
+            int want_room;
+        };
+        const RoomCase room_cases[] = {
+            {0, 1, 1048576, 0, 1024},
+            {1023, 1, 1048576, 0, 1024},
+            {1024, 1, 1048576, 1, 2048},
+            {65535, 1, 1048576, 6, 65536},
+            {131071, 1, 1048576, 7, 131072},
+            {131072, 1, 1048576, 8, 163840},
+            {163839, 1, 1048576, 8, 163840},
+            {163840, 1, 1048576, 9, 196608},
+            {196607, 1, 1048576, 9, 196608},
+            {199999, 1, 1048576, 10, 229376},   // 200K -> 224K (229,376) instead of 256K
+            {229375, 1, 1048576, 10, 229376},
+            {229376, 1, 1048576, 11, 262144},
+            {262143, 1, 1048576, 11, 262144},
+            {262144, 1, 1048576, 12, 524288},
+            {524287, 1, 1048576, 12, 524288},
+            {524288, 1, 1048576, 13, 1048576},
+            {200000, 1, 210000, 10, 210000},    // clamps to opt_.max_context
+        };
+        int prev_key = -1;
+        int prev_room = 0;
+        for (size_t i = 0; i < sizeof(room_cases) / sizeof(room_cases[0]); ++i) {
+            const RoomCase& c = room_cases[i];
+            rm_eng.set_pos_and_max_context(c.pos, c.max_ctx);
+            const int k = rm_eng.test_room_key(c.n);
+            const int r = rm_eng.test_room(c.n);
+            require(k == c.want_key, "room_key() mismatch");
+            require(r == c.want_room, "room() mismatch");
+            require(k >= 0 && k < 30, "room_key() must stay strictly below BasinKV sentinel 30");
+            if (c.max_ctx == 1048576) {
+                require(k >= prev_key && r >= prev_room, "room_key() and room() must be monotonic");
+                prev_key = k;
+                prev_room = r;
+            }
+        }
+
+        // 11b. Layer::fused_gate_up() & Engine::pool_read() fused/unfused/mixed parity
+        rm_eng.test_pool_read_fused_and_unfused_parity();
+
+        // 11c. Embedded MTP draft cache boost and unprofiled draft seed
+        rm_eng.set_draft_state(/*draft=*/false, 1.0f, false);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "no draft -> boost 1.0");
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/true);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "explicit --draft-cache-boost 1.0 must be honored");
+        rm_eng.set_draft_state(/*draft=*/true, 3.0f, /*explicit=*/true);
+        require(rm_eng.test_effective_draft_cache_boost() == 3.0f, "explicit --draft-cache-boost 3.0 must be honored");
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/false, /*expert_cap=*/2);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "STRATA_GPU_EXPERTS pins default boost to 1.0");
+#if defined(STRATA_GPU_METAL)
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/false, /*expert_cap=*/-1);
+        require(rm_eng.test_effective_draft_cache_boost() == 2.0f, "Metal partial-cache draft auto-boosts to 2.0");
+#endif
+        require(Engine::compute_unprofiled_draft_seed({}) == 0.0, "empty trunk values -> 0 seed");
+        require(Engine::compute_unprofiled_draft_seed({0.0, -1.0, NAN}) == 0.0, "non-positive/NaN trunk -> 0 seed");
+        require(Engine::compute_unprofiled_draft_seed({10.0, 40.0, 20.0, 30.0}) == 40.0,
+                "75th-percentile trunk seed of 4 values");
+        require(Engine::compute_unprofiled_draft_seed({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}) == 7.0,
+                "75th-percentile trunk seed of 8 values");
+
+        // (a) Explicit draft_cache_boost = 1.0f (or non-Metal default 1.0f) disables both boost and unprofiled seeding.
+        constexpr size_t kSlotBytes = 1024;
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/true, 40.0) == 0.0,
+                "draft_boost=1.0 must disable unprofiled p75 draft seeding");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/false, /*draft_unprofiled=*/false, 0.0) == 0.0,
+                "draft_boost=1.0 must disable prior_.empty() 1e-6 draft seeding");
+        require(Engine::compute_draft_candidate_value(100.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/false, 0.0) ==
+                    100.0 / (double) kSlotBytes,
+                "draft_boost=1.0 must keep raw used/bytes");
+
+        // (b) Auto Metal boost (draft_boost=2.0, !explicit_boost) with prior_.empty() seeds ONLY kDraftWarmExperts (16),
+        //     not all 256 draft experts ahead of trunk experts.
+        int auto_empty_seeded = 0;
+        for (int e = 0; e < 256; ++e) {
+            const double v = Engine::compute_draft_candidate_value(0.0, kSlotBytes, e, /*draft_boost=*/2.0,
+                                                                   /*explicit_boost=*/false, /*has_prior=*/false,
+                                                                   /*draft_unprofiled=*/false, 0.0);
+            if (e < Engine::kDraftWarmExperts) {
+                require(v > 0.0, "auto boost with prior_.empty() must seed e < kDraftWarmExperts");
+                ++auto_empty_seeded;
+            } else {
+                require(v == 0.0, "auto boost with prior_.empty() must NOT seed e >= kDraftWarmExperts");
+            }
+        }
+        require(auto_empty_seeded == Engine::kDraftWarmExperts, "expected exactly 16 auto-seeded draft experts");
+
+        // Explicit --draft-cache-boost > 1.0 with prior_.empty() still seeds all draft experts as requested.
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 255, /*draft_boost=*/2.0,
+                                                      /*explicit_boost=*/true, /*has_prior=*/false,
+                                                      /*draft_unprofiled=*/false, 0.0) > 0.0,
+                "explicit draft_cache_boost > 1.0 with prior_.empty() preserves full draft layer tie-breaker");
+
+        // Unprofiled draft with !prior_.empty() under draft_boost > 1.0 seeds only e < kDraftWarmExperts with p75 seed.
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/2.0, /*explicit_boost=*/false,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/true, 40.0) == 40.0,
+                "unprofiled draft e=0 gets trunk p75 seed under draft_boost > 1.0");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, Engine::kDraftWarmExperts - 1,
+                                                      /*draft_boost=*/2.0, /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/true, 40.0) == 40.0,
+                "unprofiled draft e=15 gets trunk p75 seed under draft_boost > 1.0");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, Engine::kDraftWarmExperts,
+                                                      /*draft_boost=*/2.0, /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/true, 40.0) == 0.0,
+                "unprofiled draft e=16 gets 0.0");
+        // Profiled draft counts multiply by draft_boost cleanly.
+        require(Engine::compute_draft_candidate_value(100.0, kSlotBytes, 200, /*draft_boost=*/2.0,
+                                                      /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/false, 0.0) == 200.0 / (double) kSlotBytes,
+                "profiled draft expert multiplies raw_used by draft_boost");
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");
